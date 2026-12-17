@@ -379,6 +379,7 @@ def test_main_runs_restart_loop_and_closes_mirror(
     commands: list[list[str]] = []
     process_results = iter([RESTART_EXIT_CODE, 5])
 
+    monkeypatch.setenv("PULLBOX_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(entrypoint, "_configure_runtime_environment", lambda: mirror.path)
     monkeypatch.setattr(entrypoint, "_install_startup_log_mirror", lambda _path: mirror)
     monkeypatch.setattr(entrypoint, "_run_migrations", lambda: migrations.append("ran"))
@@ -400,6 +401,25 @@ def test_main_runs_restart_loop_and_closes_mirror(
     assert migrations == ["ran", "ran"]
     assert commands == [list(entrypoint.DEFAULT_COMMAND), list(entrypoint.DEFAULT_COMMAND)]
     assert mirror.closed is True
+
+
+def test_supervised_tpb_maintenance_runs_between_server_processes(tmp_path, monkeypatch):
+    import pullbox.docker_entrypoint as entrypoint
+
+    mirror = _Mirror(tmp_path / "startup.log")
+    commands = []
+    results = iter([43, 0, 0])
+    monkeypatch.setenv("PULLBOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(entrypoint, "_configure_runtime_environment", lambda: mirror.path)
+    monkeypatch.setattr(entrypoint, "_install_startup_log_mirror", lambda _: mirror)
+    monkeypatch.setattr(entrypoint, "_run_migrations", lambda: None)
+    monkeypatch.setattr(entrypoint, "_run_process", lambda command: commands.append(command) or next(results))
+    with pytest.raises(SystemExit) as exc:
+        entrypoint.main([])
+    assert exc.value.code == 0
+    assert commands == [list(entrypoint.DEFAULT_COMMAND),
+                        [sys.executable, "-m", "pullbox.services.tpb.automatic"],
+                        list(entrypoint.DEFAULT_COMMAND)]
 
 
 def test_module_entrypoint_runs_default_command_without_real_processes(
@@ -428,6 +448,7 @@ def test_module_entrypoint_runs_default_command_without_real_processes(
 
     monkeypatch.delitem(sys.modules, "pullbox.docker_entrypoint", raising=False)
     monkeypatch.setattr(sys, "argv", ["pullbox.docker_entrypoint"])
+    monkeypatch.setenv("PULLBOX_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("PULLBOX_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("PULLBOX_TEMP_DIR", str(tmp_path / "tmp"))
     monkeypatch.setenv("PULLBOX_BACKUP_DIR", str(tmp_path / "backups"))

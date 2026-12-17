@@ -17,18 +17,22 @@ async function tpbRequest(path, method = "GET", data) {
 
 function tpbPreferences() {
   return {
-    options: {}, reader: "", message: "", ready: false,
+    options: {}, reader: "", message: "", ready: false, supervised:false,
     async init() {
       try {
         const data = await tpbRequest("settings");
         this.options = data.options;
         this.reader = data.reader;
+        this.supervised = data.supervised;
         this.message = data.publication.status || "";
         this.ready = true;
       } catch (e) { this.message = e.message; }
     },
     async saveTPB() {
-      if (!confirm("Apply TPB settings? Changes can replace or retire managed reader copies. Original issues stay in place.")) return;
+      const warning = this.options.in_place ?
+        "Enable in-place publication? Complete TPBs can replace individual files after verified backups. Pullbox briefly restarts automatically when idle. No other application may write to the comics library." :
+        "Apply TPB settings? Changes can replace or retire managed reader copies. Previously transferred issues remain in their TPBs until restored.";
+      if (!confirm(warning)) return;
       try {
         await tpbRequest("settings", "PUT", this.options);
         this.message = "TPB settings saved.";

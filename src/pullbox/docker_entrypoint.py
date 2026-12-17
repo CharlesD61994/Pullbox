@@ -166,6 +166,7 @@ def _run_process(command: list[str]) -> int:
     if forwarded_signal is signal.Signals.SIGTERM and exit_code in {
         0,
         -int(signal.Signals.SIGTERM),
+        43,
     }:
         raise SystemExit(0)
 
@@ -179,27 +180,35 @@ def _main(argv: list[str] | None = None) -> None:
     mirror = _install_startup_log_mirror(startup_log)
     try:
         print(render_bootstrap_summary(build_startup_summary(startup_log=str(startup_log))))
-        _run_migrations()
-        print(render_launching(), flush=True)
+        from pullbox.services.tpb.maintenance import runtime_lease
 
+        data_dir = Path(os.environ.get("PULLBOX_DATA_DIR", "/data"))
+        supervised = command == list(DEFAULT_COMMAND)
+        if supervised:
+            os.environ["PULLBOX_TPB_SUPERVISED"] = "1"
         while True:
-            exit_code = _run_process(command)
+            with runtime_lease(data_dir):
+                _run_migrations()
+                print(render_launching(), flush=True)
+                exit_code = _run_process(command)
+            if exit_code == 43 and supervised:
+                # The old server process has exited, so its background tasks and
+                # shared lease are gone before the maintenance subprocess starts.
+                code = _run_process([sys.executable, "-m", "pullbox.services.tpb.automatic"])
+                if code:
+                    print("[tpb] Maintenance failed; restarting with automation suspended.", flush=True)
+                    os.environ.pop("PULLBOX_TPB_SUPERVISED", None)
+                    supervised = False
+                continue
             if exit_code != RESTART_EXIT_CODE:
                 sys.exit(exit_code)
-
             print(render_restart_requested(RESTART_EXIT_CODE), flush=True)
-            _run_migrations()
-            print(render_launching(), flush=True)
     finally:
         mirror.close()
 
 
 def main(argv: list[str] | None = None) -> None:
-    from pullbox.services.tpb.maintenance import runtime_lease
-
-    data_dir = Path(os.environ.get("PULLBOX_DATA_DIR", "/data"))
-    with runtime_lease(data_dir):
-        _main(argv)
+    _main(argv)
 
 
 if __name__ == "__main__":

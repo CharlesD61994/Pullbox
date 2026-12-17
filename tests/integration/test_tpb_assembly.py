@@ -274,6 +274,37 @@ def test_exclusive_tpb_maintenance_lease(tmp_path):
         pass
 
 
+async def test_supervised_automatic_transfer_and_mode_restore(library):
+    from pullbox.services.tpb import automatic
+
+    factory, settings = library
+    settings.tpb_reader_root = None
+    async with factory() as db:
+        await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+        await put(db, "settings", Preferences(enabled=True, automatic=True, in_place=True, mode="latest").model_dump())
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        assert await automatic.queue(db, settings)
+        queued = await state(db, automatic.KEY)
+        assert queued["phase"] == "queued"
+        assert (settings.library_root / "1.cbz").exists()
+        assert await automatic.queue(db, settings)
+        result = await automatic.apply_pending(db, settings)
+        assert result["phase"] == "completed"
+        assert not (settings.library_root / "1.cbz").exists()
+        assert (settings.library_root / "3.cbz").exists()
+        assert (await db.get(Issue, 1)).status == IssueStatus.OWNED
+        assert not await automatic.queue(db, settings)
+        await put(db, "settings", Preferences(enabled=True, in_place=True, mode="issues").model_dump())
+        await db.commit()
+        assert await automatic.queue(db, settings)
+        assert (await automatic.apply_pending(db, settings))["phase"] == "completed"
+        assert (settings.library_root / "1.cbz").exists()
+        assert not await automatic.queue(db, settings)
+
+
 async def test_reviewed_series_batch_latest_restore_and_resume(library, monkeypatch):
     from pullbox.services.tpb import series_transfer, transfer
 

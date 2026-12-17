@@ -9,6 +9,7 @@ The persistent host secret is still generated into config.xml on first run.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from pullbox.core.https_runtime import (
@@ -67,6 +68,32 @@ def _serve(uvicorn, settings) -> None:
     https_settings = resolve_https_runtime_settings(settings=settings)
     validate_https_runtime_settings(https_settings)
 
+    from pullbox.services.tpb.automatic import EXIT_CODE, SUPERVISED, set_restart_callback
+
+    kwargs = dict(
+        host=settings.bind_address,
+        port=settings.port,
+        factory=True,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+        **uvicorn_ssl_kwargs(https_settings),
+    )
+    if os.environ.get(SUPERVISED) == "1":
+        server = uvicorn.Server(uvicorn.Config("pullbox.app:create_app", **kwargs))
+        requested = False
+
+        def request_maintenance():
+            nonlocal requested
+            requested = True
+            server.should_exit = True
+
+        set_restart_callback(request_maintenance)
+        try:
+            server.run()
+        finally:
+            set_restart_callback(None)
+        if requested and not server.force_exit:
+            raise SystemExit(EXIT_CODE)
+        return
     uvicorn.run(
         "pullbox.app:create_app",
         host=settings.bind_address,

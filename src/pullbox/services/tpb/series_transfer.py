@@ -15,7 +15,7 @@ from .scan_guard import active_transfers
 async def preview(db, settings, sid: int, mode: str) -> Record:
     if mode not in {"legacy", "issues", "tpbs", "latest"}:
         raise ValueError("Unsupported in-place mode")
-    plan = await db.get(TPBPlan, sid)
+    plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
     if not plan:
         raise ValueError("No TPB boundaries for this series")
     active = [
@@ -81,7 +81,7 @@ async def apply(db, settings, sid: int, mode: str, token: str) -> Record:
             raise ValueError("Invalid batch journal")
         if row["phase"] == "completed":
             return row
-        plan = await db.get(TPBPlan, sid)
+        plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
         if not plan or plan.revision != review["revision"]:
             raise ValueError("Boundaries changed during batch; manual recovery required")
     else:

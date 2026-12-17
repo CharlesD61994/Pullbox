@@ -367,6 +367,10 @@ async def cycle(
             continue
         except Exception:
             log.exception("tpb_work_failed", series_id=sid)
+    if lane == "build" and not settings.tpb_reader_root:
+        from .automatic import reconcile as reconcile_automatic
+
+        await reconcile_automatic(factory, settings)
     if lane == "build" and settings.tpb_reader_root:
         try:
             async with factory() as db:

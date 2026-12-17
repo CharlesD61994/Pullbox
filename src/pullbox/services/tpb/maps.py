@@ -27,6 +27,7 @@ class Strict(BaseModel):
 class Preferences(Strict):
     enabled: bool = False
     automatic: bool = False
+    in_place: bool = False
     mode: Mode = "legacy"
     staging: str = Field("tpb", pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     discover: bool = False

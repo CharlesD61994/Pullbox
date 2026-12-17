@@ -976,7 +976,7 @@ jobs:
         run: node --check src/pullbox/ui/static/js/tpb.js
 
       - name: Run TPB integration and container configuration tests
-        run: python -m pytest -q tests/integration/test_tpb_assembly.py tests/unit/test_tpb_container.py
+        run: python -m pytest -q tests/integration/test_tpb_assembly.py tests/unit/test_tpb_container.py tests/unit/test_docker_entrypoint.py tests/unit/test_main_entry.py
 
   tpb-image:
     name: Publish tested TPB image to GHCR
