@@ -1,6 +1,6 @@
 ---
 # Pullbox Docker Validation Pipeline
-# PR/manual Docker checks prove that image changes build, scan, and smoke-test
+# PR/manual Docker checks and TPB branch pushes build, scan, and smoke-test
 # without publishing anything to GHCR or Docker Hub.
 #
 # Trusted pull requests run the full production Docker Hardened Images build on
@@ -11,6 +11,9 @@
 name: Docker Validate
 
 on:
+  push:
+    branches:
+      - feature/tpb-assembly
   pull_request:
     branches:
       - develop
@@ -36,7 +39,7 @@ env:
 
 jobs:
   release_sync_check:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox') }}
+    if: ${{ !((github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox') }}
     name: Release Sync Check
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -71,7 +74,7 @@ jobs:
           python /tmp/pullbox-release-sync-validator.py
 
   full_ci_check:
-    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox') }}
+    if: ${{ !((github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox') }}
     name: Full Docker Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -265,7 +268,7 @@ jobs:
       - full_ci_check
       - untrusted-sanity
       - trusted-production-validate
-    if: always() && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox')
+    if: always() && !((github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox')
     timeout-minutes: 5
     permissions:
       contents: read
@@ -336,7 +339,7 @@ jobs:
 
   tpb-image:
     name: Validate TPB production image
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox'
+    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
