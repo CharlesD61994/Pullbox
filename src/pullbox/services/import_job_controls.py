@@ -100,8 +100,7 @@ async def raise_if_job_cancelled_immediately(
             await raise_if_cancelled(session, job_id)
         return
 
-    bind_url = str(bind.sync_engine.url)
-    if ":memory:" in bind_url:
+    if ":memory:" in (bind.sync_engine.url.database or ""):
         with session.no_autoflush:
             await raise_if_cancelled(session, job_id)
         return

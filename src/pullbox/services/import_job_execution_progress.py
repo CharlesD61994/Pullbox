@@ -151,8 +151,7 @@ def progress_session_factory_for_runtime(
     bind = session.bind
     if bind is None:
         return None
-    bind_url = str(bind.sync_engine.url)
-    if ":memory:" in bind_url:
+    if ":memory:" in (bind.sync_engine.url.database or ""):
         return None
     return async_sessionmaker(
         bind,

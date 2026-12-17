@@ -583,9 +583,8 @@ async def _spool_grouped_cohort_rows(
         await session.commit()
         await raise_if_cancelled(session, job_id)
         bind = session.bind
-        bind_url = str(bind.sync_engine.url) if bind is not None else ""
         execution_options = {"pullbox_cohort_scan": scan_name}
-        if bind is None or ":memory:" in bind_url:
+        if bind is None or ":memory:" in (bind.sync_engine.url.database or ""):
             result = await session.execute(query.execution_options(**execution_options))
             for rows in result.partitions(size):
                 await raise_if_cancelled(session, job_id)
