@@ -5,6 +5,7 @@ import json
 import os
 import zipfile
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -254,6 +255,44 @@ async def test_membership_recovery_rejects_incomplete_or_corrupt_tpb(library):
     with pytest.raises(ValueError, match="checksum"):
         archive.verified_archive(root, manifest)
     assert original.read_bytes() == before
+
+
+async def test_in_place_transfer_staging_is_verified_and_non_destructive(library):
+    from pullbox.services.tpb import transfer
+
+    factory, settings = library
+    async with factory() as db:
+        b = await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    original = settings.library_root / "1.cbz"
+    before = original.read_bytes()
+    async with factory() as db:
+        review = await transfer.preview(db, settings, 1, 1)
+        assert len(review["sources"]) == 2
+        assert review["sources"][0]["sha256"] == archive.checksum(original)
+        assert not Path(review["destination"]).exists()
+        with pytest.raises(ValueError, match="preview changed"):
+            await transfer.stage(db, settings, 1, 1, "wrong")
+        original.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="changed since assembly"):
+            await transfer.preview(db, settings, 1, 1)
+        original.write_bytes(before)
+        result = await transfer.stage(db, settings, 1, 1, review["token"])
+        assert result["phase"] == "staged"
+        assert archive.checksum(Path(review["destination"])) == review["sha256"]
+        assert original.read_bytes() == before
+        assert Path(result["backups"][0]["path"]).read_bytes() == before
+        assert (await db.get(Issue, 1)).status == IssueStatus.OWNED
+        assert await db.scalar(select(LibraryFile.id).where(LibraryFile.issue_id == 1))
+        assert await transfer.stage(db, settings, 1, 1, review["token"]) == result
+        assert (await state(db, "transfer:" + review["token"])) == result
+        f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == 1))
+        from pullbox.models.library import LibraryFileStorageMode
+        f.storage_mode = LibraryFileStorageMode.REFERENCED
+        await db.commit()
+        with pytest.raises(ValueError, match="Referenced"):
+            await transfer.preview(db, settings, 1, 1)
 
 
 async def test_tpb_sources_rebuild_and_wanted_search_exclusions(library, monkeypatch):

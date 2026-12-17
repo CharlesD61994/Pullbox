@@ -231,6 +231,8 @@ def assemble(
                             ref=book["issues"][i],
                             label=refs[i],
                             source_name=source.name,
+                            source_sha256=checksum(source),
+                            source_size=original[i][2],
                             original_count=original_count,
                             first_page=first + 1,
                             last_page=len(expected),

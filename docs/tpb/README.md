@@ -223,3 +223,7 @@ Les relances recouvrent des tests de la suite générale. Aucun échec persistan
 Le commit du build et son tag local identifient l’essai. Utiliser le tag réellement indiqué dans le résumé GitHub Actions pour un déploiement GHCR.
 
 Le contrôle de débordement du menu **Colon Replacement** échouait aussi sur la version amont `ff8ebd5`. Le test attend désormais l’affichage des exemples de nommage et centre le bouton, pour exercer l’ouverture vers le bas avant de mesurer le menu. Les assertions et le comportement de l’application sont conservés. Le test du convertisseur compare maintenant les styles calculés à un élément de référence CSS. Chromium 160 renvoie `flow-end` pour la déclaration `justify-content: flex-end`.
+
+### Préparation de la conversion sur place
+
+Le service interne `transfer` prépare un aperçu exact des fichiers à remplacer, vérifie leurs empreintes enregistrées lors de l’assemblage, refuse les fichiers référencés, les dossiers multiples, les crossovers et les collisions, puis peut copier les originaux dans `/data/tpb-recovery` et publier le CBZ vérifié dans le dossier de série. L’intention et les sauvegardes sont journalisées. Ce service n’est pas encore accessible depuis l’interface ni appelé automatiquement : aucun original n’est retiré, et l’intégration aux scans doit précéder son activation. Les anciens manifestes sans empreinte de source nécessitent un nouvel assemblage.
