@@ -3388,3 +3388,42 @@ class TestMigrationChain:
             "ck_direct_resolver_timeout",
             "ck_direct_resolver_concurrency",
         }.issubset(check_constraints)
+
+
+def test_tpb_upgrade_preserves_existing_issue_tracking(alembic_cfg):
+    cfg, url = alembic_cfg
+    command.upgrade(cfg, "n5h6i7j8k901")
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO series (id, title, sort_title, status, issue_count, monitored, "
+                    "series_type, alternate_names, created_at, updated_at) VALUES "
+                    "(42, 'Fixture', 'fixture', 'CONTINUING', 1, 1, 'STANDARD', '[]', "
+                    "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO issues (series_id, issue_number, issue_number_text, status, "
+                    "issue_type, "
+                    "manual_skip, created_at, updated_at) VALUES "
+                    "(42, 1, '1', 'SKIPPED', 'ANNUAL', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                )
+            )
+        command.upgrade(cfg, "head")
+        with engine.connect() as conn:
+            for table in ("tpb_plans", "tpb_state"):
+                assert conn.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 0
+                assert {"id", "revision", "created_at", "updated_at"} <= _get_columns(url, table)
+            assert conn.execute(text("SELECT status, manual_skip FROM issues")).one() == (
+                "SKIPPED",
+                1,
+            )
+        command.downgrade(cfg, "n5h6i7j8k901")
+        assert "tpb_plans" not in inspect(engine).get_table_names()
+        with engine.connect() as conn:
+            assert conn.execute(text("SELECT monitored FROM series")).scalar_one() == 1
+    finally:
+        engine.dispose()
