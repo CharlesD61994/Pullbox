@@ -98,7 +98,11 @@ RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certifica
 
 COPY --from=native /artifacts/ /
 COPY --from=builder /opt/venv /opt/venv
-COPY --chmod=u=rwX,go=rX alembic/ alembic/
+# BuildKit 0.20 ignores X in symbolic assignments, leaving versions/ unsearchable.
+# Keep the complete migration tree root-owned and read-only for the service user.
+COPY --chown=0:0 alembic/ /app/alembic/
+RUN find /app/alembic -type d -exec chmod 0755 {} + \
+    && find /app/alembic -type f -exec chmod 0644 {} +
 
 VOLUME /data
 
