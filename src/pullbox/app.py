@@ -859,8 +859,8 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
-        for task in tpb_tasks:
-            task.cancel()
+        for tpb_task in tpb_tasks:
+            tpb_task.cancel()
         await asyncio.gather(*tpb_tasks, return_exceptions=True)
 
     remaining_startup_tasks = [task for task in _startup_background_tasks if not task.done()]

@@ -10,21 +10,23 @@ from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from pullbox.config import PullboxSettings
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.library import LibraryFile, LibraryRoot
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import checksum, safe, stamp, temporary
-from .maps import build_key, digest, put, state
+from .maps import Preferences, Record, build_key, digest, put, state
 
 
-def title(name):
+def title(name: str) -> str:
     return re.sub(r"[^\w .()-]", "_", name)[:60].strip(". ") or "Untitled"
 
 
-def source_path(path, base):
+def source_path(path: str, base: str) -> Path:
     if not Path(path).is_relative_to(base) or Path(path).suffix.lower() not in {
         ".cbz",
         ".cbr",
@@ -37,21 +39,24 @@ def source_path(path, base):
     return Path(path)
 
 
-async def projection(db, prefs, settings):
+type Projection = dict[str, tuple[Path, str | None]]
+
+
+async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSettings) -> Projection:
     root = settings.tpb_reader_root
     if not root:
         return {}
-    for base in [
+    for directory in [
         settings.data_dir,
         settings.library_root,
-        *(await db.scalars(select(LibraryRoot.path))).all(),
+        *map(Path, (await db.scalars(select(LibraryRoot.path))).all()),
     ]:
-        if root.is_relative_to(Path(base).resolve()) or Path(base).resolve().is_relative_to(root):
+        if root.is_relative_to(directory.resolve()) or directory.resolve().is_relative_to(root):
             raise ValueError("Reader and source directories must be disjoint.")
     plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
     modes = {p.series_id: p.mode or prefs.mode for p, _ in plans}
-    wanted = {}
-    collected = set()
+    wanted: Projection = {}
+    collected: set[int] = set()
     keys = {
         build_key(p.series_id, b): (p.series_id, name, b)
         for p, name in plans
@@ -87,10 +92,10 @@ async def projection(db, prefs, settings):
             .join(LibraryRoot)
             .where(Issue.status == IssueStatus.OWNED, LibraryRoot.enabled.is_(True))
         )
-        for sid, name, i, num, path, base in rows:
+        for sid, name, i, num, issue_path, base in rows:
             mode = modes.get(sid, prefs.mode)
             if mode == "issues" or (mode == "latest" and i not in collected):
-                source = source_path(path, base)
+                source = source_path(issue_path, base)
                 folder = f"{title(name)} ({sid})"
                 name = f"{folder}/Issue {title(num or str(i))} ({i}){source.suffix.lower()}"
                 if name in wanted:
@@ -99,7 +104,9 @@ async def projection(db, prefs, settings):
     return wanted
 
 
-def prepare(root, relative, src, expected, previous):
+def prepare(
+    root: Path, relative: str, src: Path, expected: str | None, previous: Record | None
+) -> Record | None:
     dest = safe(root, "live/" + relative)
     before = stamp(src)
     if dest.exists():
@@ -114,7 +121,7 @@ def prepare(root, relative, src, expected, previous):
     return {"pending": sha, "source": before, "sha": previous.get("sha") if previous else None}
 
 
-def publish(root, relative, src, record):
+def publish(root: Path, relative: str, src: Path, record: Record) -> Record:
     dest = safe(root, "live/" + relative)
     sha = record["pending"]
     with temporary(dest.parent) as (tmp, out):
@@ -133,7 +140,7 @@ def publish(root, relative, src, record):
     return {"source": record["source"], "sha": sha, "target": stamp(dest)}
 
 
-def retire(root, relative, record):
+def retire(root: Path, relative: str, record: Record) -> None:
     dest = safe(root, "live/" + relative)
     if dest.exists():
         if checksum(dest) not in {record.get("sha"), record.get("pending")}:
@@ -143,7 +150,9 @@ def retire(root, relative, record):
         os.rename(dest, target)
 
 
-async def sync_reader(factory, prefs, settings):
+async def sync_reader(
+    factory: async_sessionmaker[AsyncSession], prefs: Preferences, settings: PullboxSettings
+) -> None:
     root = settings.tpb_reader_root
     if not root:
         return

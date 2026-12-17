@@ -5,8 +5,10 @@ import io
 import os
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from typing import BinaryIO
 from zipfile import ZipFile, ZipInfo
 
 from PIL import Image
@@ -18,13 +20,13 @@ from pullbox.core.page_sources.archive import validate_archive_members
 from pullbox.core.page_sources.base import media_type_for_name
 from pullbox.utilities.comicinfo import generate_comicinfo_xml
 
-from .maps import Preferences
+from .maps import Preferences, Record
 
 PAGE_LIMIT = 64 * 1024**2
 LIMITS = ReaderResourceLimits(max_page_bytes=PAGE_LIMIT, max_image_pixels=50_000_000)
 
 
-def stamp(path: Path):
+def stamp(path: Path) -> list[int]:
     if path.resolve() != path or path.is_symlink() or not path.is_file():
         raise ValueError(f"Missing or unsafe file: {path.name}")
     s = path.stat()
@@ -45,7 +47,7 @@ def safe(root: Path, name: str) -> Path:
 
 
 @contextmanager
-def temporary(root: Path):
+def temporary(root: Path) -> Iterator[tuple[Path, BinaryIO]]:
     path = safe(root, f".{uuid.uuid4().hex}.partial")
     root.mkdir(mode=0o750, parents=True, exist_ok=True)
     with path.open("xb") as out:
@@ -55,7 +57,7 @@ def temporary(root: Path):
             path.unlink(missing_ok=True)
 
 
-def install(root, path, out, suffix):
+def install(root: Path, path: Path, out: BinaryIO, suffix: str) -> str:
     out.flush()
     os.fsync(out.fileno())
     sha = checksum(path)
@@ -75,7 +77,7 @@ def store(root: Path, data: bytes, suffix: str) -> str:
         return install(root, path, out, suffix)
 
 
-def metadata(series, book, refs, count, covered):
+def metadata(series: str, book: Record, refs: list[str], count: int, covered: bool) -> bytes:
     published = book.get("published")
     notes = (
         "Locally assembled TPB from individual issues. Not a retail digital edition. "
@@ -105,10 +107,11 @@ def metadata(series, book, refs, count, covered):
         ET.SubElement(xml, "GTIN").text = book["isbn"]
     if covered:
         ET.SubElement(ET.SubElement(xml, "Pages"), "Page", Image="0", Type="FrontCover")
-    return ET.tostring(xml, encoding="utf-8", xml_declaration=True)
+    data: bytes = ET.tostring(xml, encoding="utf-8", xml_declaration=True)
+    return data
 
 
-def pages(reader):
+def pages(reader: ArchiveReader) -> list[str]:
     if detect_comic_format(reader.path).value != reader.format:
         raise ValueError("Archive format mismatch")
     members = reader.list_members()
@@ -140,22 +143,22 @@ def pages(reader):
 def assemble(
     root: Path,
     series: str,
-    book: dict,
+    book: Record,
     sources: list[Path],
     refs: list[str],
     cover: str,
     prefs: Preferences,
-    progress=lambda i: None,
-):
+    progress: Callable[[int], None] = lambda i: None,
+) -> str:
     if len(sources) != len(book["issues"]) or not sources or book["confidence"] == "estimated":
         raise ValueError("Incomplete or estimated mapping")
     original = [stamp(p) for p in sources]
     if len({tuple(x[:2]) for x in original}) != len(original):
         raise ValueError("More than one issue points to the same file.")
-    expected = []
+    expected: list[tuple[str, bytes]] = []
     size = 0
 
-    def append(archive, data, suffix):
+    def append(archive: ZipFile, data: bytes, suffix: str) -> None:
         nonlocal size
         size += len(data)
         if size > 16 * 1024**3 or len(expected) >= 30000:

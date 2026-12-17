@@ -3,13 +3,17 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from itertools import chain
+from pathlib import Path
+from typing import Any
 
 from sqlalchemy import event, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
+from pullbox.config import PullboxSettings
 from pullbox.models.creator import Creator, IssueCreator
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.library import LibraryFile, LibraryRoot
@@ -19,14 +23,23 @@ from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import assemble, stamp
 from .covers import VERIFIED, discover, preview
-from .maps import build_key, digest, edition_key, matches, preferences, put, state
+from .maps import (
+    Record,
+    build_key,
+    digest,
+    edition_key,
+    matches,
+    preferences,
+    put,
+    state,
+)
 from .publication import source_path, sync_reader
 
 log = logging.getLogger(__name__)
 progress: dict[str, int] = {}
 
 
-async def snapshot(db, book):
+async def snapshot(db: AsyncSession, book: Record) -> tuple[list[Path], list[str]]:
     refs = book["issues"]
     rows = await db.execute(
         select(Issue, Series.title, LibraryFile, LibraryRoot.path)
@@ -68,12 +81,12 @@ async def snapshot(db, book):
     return paths, labels
 
 
-async def enrich(db, sid, book):
+async def enrich(db: AsyncSession, sid: int, book: Record) -> Record:
     """Use existing catalog credits without changing the recorded edition or ownership."""
     fields = {
         k.lower(): k for k in ("Writer", "Penciller", "Inker", "Colorist", "Letterer", "Editor")
     }
-    roles = {}
+    roles: dict[str, set[str]] = {}
     for role, creator in await db.execute(
         select(IssueCreator.role, Creator.name)
         .join(Creator)
@@ -91,12 +104,19 @@ async def enrich(db, sid, book):
     return {**book, "publisher": publisher, "creators": {**credits, **book["creators"]}}
 
 
-async def work(factory, settings, sid, series, b, lane):
+async def work(
+    factory: async_sessionmaker[AsyncSession],
+    settings: PullboxSettings,
+    sid: int,
+    series: str,
+    b: Record,
+    lane: str,
+) -> bool | None:
     key = edition_key(sid, b) if lane == "cover" else build_key(sid, b)
     async with factory() as db:
         prefs = await preferences(db)
         if not prefs.enabled:
-            return
+            return None
         root = settings.data_dir / prefs.staging
         row = await db.get(TPBState, key)
         old = row.value if row else {}
@@ -113,11 +133,11 @@ async def work(factory, settings, sid, series, b, lane):
                     )
                 )
             ):
-                return
+                return None
             if not old.get("url") and not any(
                 b[k] for k in ("collection_cv", "isbn", "publisher_cover")
             ):
-                return
+                return None
             await db.commit()
             try:
                 result = await discover(factory, root, series, b, old.get("url", ""))
@@ -138,7 +158,7 @@ async def work(factory, settings, sid, series, b, lane):
                 )
         else:
             if b["confidence"] == "estimated":
-                return
+                return None
             art = await state(db, edition_key(sid, b))
             if art.get("status") not in VERIFIED:
                 art = art.get("previous", {})
@@ -151,7 +171,7 @@ async def work(factory, settings, sid, series, b, lane):
             )
             changed = old.get("file") and old.get("cover") != cover
             if not (prefs.automatic or old.get("queued") or changed):
-                return
+                return None
             signature = None
             try:
                 paths, labels = await snapshot(db, b)
@@ -176,7 +196,7 @@ async def work(factory, settings, sid, series, b, lane):
                     and old.get("signature") == signature
                     and (old.get("error") or (root / old["file"]).is_file())
                 ):
-                    return
+                    return None
                 if cover and art["staging"] != prefs.staging:
                     raise ValueError("Cover belongs to another staging directory")
                 progress[key] = 0
@@ -214,34 +234,38 @@ async def work(factory, settings, sid, series, b, lane):
             row.value = result
         else:
             if await db.get(TPBState, key):
-                return
+                return None
             db.add(TPBState(key=key, value=result))
         await db.commit()
         return lane == "cover" and result.get("status") in VERIFIED
 
 
 @contextmanager
-def import_notifications(wakeup):
+def import_notifications(wakeup: asyncio.Event) -> Iterator[None]:
     """Wake one worker per committed batch. Periodic reconciliation covers bulk SQL."""
     target = AsyncSession.sync_session_class
     loop = asyncio.get_running_loop()
     flag = f"tpb-import-{id(wakeup)}"
 
-    def flushed(session, _context):
+    def flushed(session: Any, _context: Any) -> None:
         for obj in chain(session.new, session.dirty, session.deleted):
             if isinstance(obj, (Issue, LibraryFile, LibraryRoot)):
                 session.info[flag] = True
                 break
 
-    def committed(session):
+    def committed(session: Any) -> None:
         if not session.in_nested_transaction() and session.info.pop(flag, False):
             loop.call_soon_threadsafe(wakeup.set)
 
-    def rollback(session):
+    def rollback(session: Any) -> None:
         if not session.in_nested_transaction():
             session.info.pop(flag, None)
 
-    hooks = {"after_flush": flushed, "after_commit": committed, "after_rollback": rollback}
+    hooks: dict[str, Callable[..., None]] = {
+        "after_flush": flushed,
+        "after_commit": committed,
+        "after_rollback": rollback,
+    }
     for name, hook in hooks.items():
         event.listen(target, name, hook)
     try:
@@ -251,7 +275,12 @@ def import_notifications(wakeup):
             event.remove(target, name, hook)
 
 
-async def cycle(factory, settings, lane, build_signal=None):
+async def cycle(
+    factory: async_sessionmaker[AsyncSession],
+    settings: PullboxSettings,
+    lane: str,
+    build_signal: asyncio.Event | None = None,
+) -> None:
     async with factory() as db:
         prefs = await preferences(db)
         if not prefs.enabled:
@@ -282,7 +311,13 @@ async def cycle(factory, settings, lane, build_signal=None):
             await db.commit()
 
 
-async def run(factory, settings, lane, wakeup, build_signal):
+async def run(
+    factory: async_sessionmaker[AsyncSession],
+    settings: PullboxSettings,
+    lane: str,
+    wakeup: asyncio.Event,
+    build_signal: asyncio.Event,
+) -> None:
     # One local writer, one independent provider queue. Recover committed intents at boot.
     with import_notifications(wakeup) if lane == "build" else nullcontext():
         wakeup.set()

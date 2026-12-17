@@ -5,11 +5,13 @@ import io
 import json
 import re
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pullbox.core.archive import ArchiveReader
 from pullbox.core.comicvine_key import get_comicvine_api_key
@@ -19,6 +21,7 @@ from pullbox.providers.metadata.comicvine import ComicVineError, ComicVineProvid
 from pullbox.services.import_provider_cache import build_persistent_import_metadata_provider
 
 from .archive import pages, stamp, store
+from .maps import Record
 
 LIMIT = 20 * 1024**2
 HOSTS = {
@@ -39,7 +42,7 @@ HOSTS = {
     "www.darkhorse.com",
     "archive.org",
 }
-_cooldown = {}
+_cooldown: dict[str, float] = {}
 _last_request: dict[str, float] = {}
 DISTRIBUTED = {"dark horse comics", "marvel", "marvel comics", "dc comics", "idw publishing"}
 VERIFIED = {
@@ -49,7 +52,7 @@ VERIFIED = {
 }
 
 
-def allowed(url):
+def allowed(url: str) -> httpx.URL:
     u = httpx.URL(url)
     if u.scheme != "https" or u.host not in HOSTS or u.userinfo or u.port not in {None, 443}:
         raise ValueError("Use HTTPS on a supported cover host or upload the image.")
@@ -60,7 +63,7 @@ class LimitedError(Exception):
     pass
 
 
-async def fetch(client, url, limit=LIMIT):
+async def fetch(client: httpx.AsyncClient, url: str, limit: int = LIMIT) -> bytes:
     for _ in range(4):
         u = allowed(url)
         if time.monotonic() < _cooldown.get(u.host, 0):
@@ -91,12 +94,14 @@ async def fetch(client, url, limit=LIMIT):
     raise ValueError("Too many redirects")
 
 
-def candidate(root: Path, data: bytes, provider: str, proof="Manual review required"):
+def candidate(
+    root: Path, data: bytes, provider: str, proof: str = "Manual review required"
+) -> Record:
     if not 0 < len(data) <= LIMIT:
         raise ValueError("Choose a cover up to 20 MiB.")
     with Image.open(io.BytesIO(data)) as image:
         w, h = image.size
-        ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}.get(image.format)
+        ext = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp"}.get(image.format or "")
         if not ext or w * h > 30000000 or getattr(image, "is_animated", False) or min(w, h) < 50:
             raise ValueError("Use a still JPEG, PNG or WebP up to 30 megapixels.")
         image.load()
@@ -134,7 +139,7 @@ def candidate(root: Path, data: bytes, provider: str, proof="Manual review requi
     )
 
 
-def preview(old, result):
+def preview(old: Record, result: Record) -> Record:
     # Never remove approved artwork while its replacement awaits consent.
     if old.get("status") in VERIFIED:
         result["previous"] = {
@@ -145,11 +150,20 @@ def preview(old, result):
     return result
 
 
-def norm(text):
+def norm(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.casefold()))
 
 
-def proof(series, b, title, publisher, year, language, isbn, binding):
+def proof(
+    series: str,
+    b: Record,
+    title: str,
+    publisher: str,
+    year: str,
+    language: str,
+    isbn: str,
+    binding: str,
+) -> str:
     """An ISBN hit alone is insufficient. Require explicit paperback evidence."""
     text = norm(title)
     match = re.search(r"\b(?:vol|volume) 0*(\d+)\b", text)
@@ -189,7 +203,9 @@ def proof(series, b, title, publisher, year, language, isbn, binding):
     return "Manual review required"
 
 
-async def isbn_source(client, series, b, google):
+async def isbn_source(
+    client: httpx.AsyncClient, series: str, b: Record, google: bool
+) -> AsyncIterator[tuple[str, str]]:
     code = b["isbn"]
     url = (
         f"https://www.googleapis.com/books/v1/volumes?q=isbn:{code}"
@@ -239,7 +255,7 @@ async def isbn_source(client, series, b, google):
         )
 
 
-def existing(root, path):
+def existing(root: Path, path: Path) -> Record:
     stamp(path)
     reader = ArchiveReader(path)
     return candidate(
@@ -247,18 +263,22 @@ def existing(root, path):
     )
 
 
-def same_art(root, left, right):
+def same_art(root: Path, left: str, right: str) -> bool:
     """Require an edition-verified reference first. Reject even modest visual differences."""
     samples = []
     for candidate_file in (left, right):
         with Image.open(root / candidate_file) as im:
             samples.append(ImageOps.exif_transpose(im).convert("RGB").resize((72, 108)))
     diff = ImageChops.difference(*samples)
-    return max(ImageStat.Stat(diff).rms) < 5 and max(hi for _, hi in diff.getextrema()) < 45
+    return (
+        max(ImageStat.Stat(diff).rms) < 5 and max(hi for _, hi in ImageStat.Stat(diff).extrema) < 45
+    )
 
 
-async def discover(factory, root, series, b, url=""):
-    results = []
+async def discover(
+    factory: async_sessionmaker[AsyncSession], root: Path, series: str, b: Record, url: str = ""
+) -> Record:
+    results: list[Record] = []
     failures = []
     cv = b["collection_cv"]
     async with httpx.AsyncClient(
@@ -267,7 +287,7 @@ async def discover(factory, root, series, b, url=""):
         trust_env=False,
     ) as client:
 
-        async def lookup(provider, link, verdict="Manual review required"):
+        async def lookup(provider: str, link: str, verdict: str = "Manual review required") -> None:
             if verdict == "Wrong edition":
                 failures.append(verdict)
                 return
@@ -275,7 +295,7 @@ async def discover(factory, root, series, b, url=""):
             if data:
                 results.append(await asyncio.to_thread(candidate, root, data, provider, verdict))
 
-        async def search(source):
+        async def search(source: str) -> None:
             if source == "URL":
                 await lookup(source, url)
             elif source == "PRH":

@@ -1,13 +1,15 @@
 """Interactive TPB controls. Background work is signalled only after commit."""
 
 import asyncio
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from pullbox.api.deps import DbSession, InteractiveOperatorUser, Settings
@@ -37,7 +39,7 @@ from pullbox.services.tpb.worker import progress
 router = APIRouter(prefix="/tpb", tags=["TPB assembly"])
 
 
-async def commit(db, request):
+async def commit(db: AsyncSession, request: Request) -> None:
     try:
         await db.commit()
     except (IntegrityError, StaleDataError) as exc:
@@ -46,7 +48,7 @@ async def commit(db, request):
         signal.set()
 
 
-async def enabled(db):
+async def enabled(db: AsyncSession) -> Preferences:
     prefs = await preferences(db)
     if not prefs.enabled:
         raise HTTPException(409, "Enable TPB assembly in Settings first.")
@@ -54,7 +56,9 @@ async def enabled(db):
 
 
 @router.get("/settings")
-async def get_preferences(_user: InteractiveOperatorUser, db: DbSession, settings: Settings):
+async def get_preferences(
+    _user: InteractiveOperatorUser, db: DbSession, settings: Settings
+) -> dict[str, Any]:
     return dict(
         options=await preferences(db),
         reader=settings.tpb_reader_root,
@@ -69,7 +73,7 @@ async def save_preferences(
     db: DbSession,
     settings: Settings,
     request: Request,
-):
+) -> Preferences:
     if body.mode != "legacy" and not settings.tpb_reader_root:
         raise HTTPException(422, "Configure PULLBOX_TPB_READER_ROOT first.")
     if body.komga and not all(
@@ -88,18 +92,18 @@ async def save_preferences(
     return body
 
 
-async def series_plan(db, sid):
+async def series_plan(db: AsyncSession, sid: int) -> TPBPlan:
     if not await db.get(Series, sid):
         raise HTTPException(404, "Series not found.")
     return await db.get(TPBPlan, sid) or TPBPlan(series_id=sid, revision=0, books=[])
 
 
-async def items_for(db, p):
+async def items_for(db: AsyncSession, p: TPBPlan) -> dict[int, dict[str, Any]]:
     return await catalog(db, p.series_id, [Ref(**r) for b in p.books for r in b["issues"]])
 
 
 @router.get("/{sid}")
-async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession):
+async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict[str, Any]:
     prefs = await preferences(db)
     if not prefs.enabled:
         return {"enabled": False}
@@ -146,7 +150,7 @@ async def boundaries(
     db: DbSession,
     settings: Settings,
     request: Request,
-):
+) -> dict[str, Any]:
     await enabled(db)
     plan = await series_plan(db, sid)
     if plan.revision != body.revision:
@@ -187,7 +191,7 @@ class Action(Strict):
 @router.post("/{sid}/actions")
 async def actions(
     sid: int, body: Action, _user: InteractiveOperatorUser, db: DbSession, request: Request
-):
+) -> dict[str, int]:
     prefs = await enabled(db)
     plan = await series_plan(db, sid)
     if plan.revision != body.revision:
@@ -259,7 +263,7 @@ async def upload(
     db: DbSession,
     settings: Settings,
     request: Request,
-):
+) -> dict[str, Any]:
     prefs = await enabled(db)
     plan = await series_plan(db, sid)
     b = next((b for b in plan.books if b["volume"] == volume), None)
@@ -270,7 +274,7 @@ async def upload(
         result = await asyncio.to_thread(
             covers.candidate, settings.data_dir / prefs.staging, data, "Upload"
         )
-    except (ValueError, OSError, covers.Image.DecompressionBombError) as exc:
+    except (ValueError, OSError, Image.DecompressionBombError) as exc:
         raise HTTPException(
             422, "Invalid cover. Use a detailed JPEG, PNG or WebP up to 20 MiB."
         ) from exc
@@ -289,7 +293,7 @@ async def media(
     _user: InteractiveOperatorUser,
     db: DbSession,
     settings: Settings,
-):
+) -> FileResponse:
     await enabled(db)
     p = await series_plan(db, sid)
     b = next((x for x in p.books if x["volume"] == volume), None)

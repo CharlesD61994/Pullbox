@@ -15,6 +15,7 @@ from pullbox.models.library import LibraryFile, LibraryRoot
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBState
 
+type Record = dict[str, Any]
 Mode = Literal["legacy", "issues", "tpbs", "latest"]
 
 
@@ -99,12 +100,12 @@ def digest(value: Any) -> str:
     ).hexdigest()
 
 
-async def state(db: AsyncSession, key: str) -> dict:
+async def state(db: AsyncSession, key: str) -> Record:
     row = await db.get(TPBState, key)
     return row.value if row else {}
 
 
-async def put(db: AsyncSession, key: str, value: dict) -> None:
+async def put(db: AsyncSession, key: str, value: Record) -> None:
     row = await db.get(TPBState, key)
     if row:
         row.value = value
@@ -116,7 +117,7 @@ async def preferences(db: AsyncSession) -> Preferences:
     return Preferences.model_validate(await state(db, "settings"))
 
 
-async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, dict]:
+async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, Record]:
     ids = {r.issue_id for r in refs if r.issue_id}
     cvs = {r.comicvine_id for r in refs if r.comicvine_id}
     q = (
@@ -163,11 +164,11 @@ async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, dict
     return items
 
 
-def matches(ref: dict, item: dict | None) -> bool:
+def matches(ref: Record, item: Record | None) -> bool:
     return bool(item and all(item[k] == v for k, v in ref.items() if v is not None))
 
 
-def resolve(draft: Draft, sid: int, items: dict[int, dict]) -> list[dict]:
+def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
     cvs = {x["comicvine_id"]: x for x in items.values() if x["comicvine_id"]}
     numbers = {
         x["number"]: x
@@ -195,7 +196,7 @@ def resolve(draft: Draft, sid: int, items: dict[int, dict]) -> list[dict]:
                     raise ValueError(f"Missing regular issue #{num}. Use explicit identifiers.")
                 selected.append(numbers[str(num)])
         for r in b.issues:
-            found = cvs.get(r.comicvine_id) if r.comicvine_id else items.get(r.issue_id)
+            found = cvs.get(r.comicvine_id) if r.comicvine_id else items.get(r.issue_id or -1)
             if not found or not matches(r.model_dump(), found):
                 raise ValueError(
                     f"Unknown or conflicting issue in TPB {b.volume}: "
@@ -213,7 +214,7 @@ def resolve(draft: Draft, sid: int, items: dict[int, dict]) -> list[dict]:
     return result
 
 
-def edition_key(sid: int, book: dict) -> str:
+def edition_key(sid: int, book: Record) -> str:
     return digest(
         [
             sid,
@@ -235,11 +236,11 @@ def edition_key(sid: int, book: dict) -> str:
     )
 
 
-def build_key(sid: int, book: dict) -> str:
+def build_key(sid: int, book: Record) -> str:
     return digest([sid, book])
 
 
-def eligible(book: dict, items: dict) -> bool:
+def eligible(book: Record, items: dict[int, Record]) -> bool:
     return (
         bool(book["issues"])
         and book["confidence"] != "estimated"
