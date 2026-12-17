@@ -257,6 +257,54 @@ async def test_membership_recovery_rejects_incomplete_or_corrupt_tpb(library):
     assert original.read_bytes() == before
 
 
+async def test_transfer_retirement_restart_and_exact_restore(library, monkeypatch):
+    from pullbox.services.tpb import transfer
+
+    factory, settings = library
+    originals = {i: (settings.library_root / f"{i}.cbz").read_bytes() for i in (1, 2)}
+    async with factory() as db:
+        await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        review = await transfer.preview(db, settings, 1, 1)
+        token = review["token"]
+        await transfer.stage(db, settings, 1, 1, token)
+        remove = transfer.remove_checked
+
+        def interrupted(path, sha):
+            if path.name == "2.cbz":
+                raise OSError("simulated interruption")
+            remove(path, sha)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(transfer, "remove_checked", interrupted)
+            with pytest.raises(OSError, match="interruption"):
+                await transfer.retire_sources(db, settings, token)
+        assert (await state(db, "transfer:" + token))["phase"] == "retiring"
+        assert not (settings.library_root / "1.cbz").exists()
+        assert (settings.library_root / "2.cbz").exists()
+    async with factory() as db:
+        result = await transfer.retire_sources(db, settings, token)
+        assert result["phase"] == "retired"
+        assert await transfer.retire_sources(db, settings, token) == result
+        for i in (1, 2):
+            assert not (settings.library_root / f"{i}.cbz").exists()
+            assert (await db.get(Issue, i)).status == IssueStatus.OWNED
+            assert not await db.scalar(select(LibraryFile.id).where(LibraryFile.issue_id == i))
+            assert i in await ownership.verified_sources(db, settings.data_dir, {i})
+        assert Path(review["destination"]).exists()
+        result = await transfer.restore_sources(db, settings, token)
+        assert result["phase"] == "restored"
+        assert not Path(review["destination"]).exists()
+        assert await transfer.restore_sources(db, settings, token) == result
+        for i in (1, 2):
+            assert (settings.library_root / f"{i}.cbz").read_bytes() == originals[i]
+            assert await db.scalar(select(LibraryFile.id).where(LibraryFile.issue_id == i))
+            assert (await db.get(Issue, i)).status == IssueStatus.OWNED
+            assert not await state(db, ownership.PREFIX + str(i))
+
+
 async def test_in_place_transfer_staging_is_verified_and_non_destructive(library):
     from pullbox.services.tpb import transfer
 

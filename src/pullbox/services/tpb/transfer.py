@@ -1,8 +1,8 @@
 """Prepare and stage an explicit in-place TPB conversion.
 
 This internal service is deliberately not called by the background worker yet.
-It never retires a source; the next phase connects the durable journal to
-library scans, ownership registration and reversible source retirement.
+Retirement and rollback are internal operations; do not expose them until
+scanner exclusion and native acquisition integration are complete.
 """
 
 from __future__ import annotations
@@ -10,19 +10,20 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 
 from pullbox.models.issue import Issue, IssueStatus
-from pullbox.models.library import LibraryFile, LibraryFileStorageMode, LibraryRoot
+from pullbox.models.library import FileFormat, LibraryFile, LibraryFileStorageMode, LibraryRoot, MatchConfidence
 from pullbox.models.series import Series
-from pullbox.models.tpb import TPBPlan
+from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import checksum, safe, stamp, temporary
 from .maps import Record, build_key, digest, put, state
-from .ownership import identity, manifest_root, membership, valid_manifest
+from .ownership import PREFIX, identity, manifest_root, membership, register, valid_manifest
 from .publication import source_path, title
 
 if TYPE_CHECKING:
@@ -163,7 +164,12 @@ async def stage(
     previous = await state(db, key)
     if previous and previous.get("review") != review:
         raise ValueError("Conflicting transfer journal")
-    await put(db, key, {"review": review, "phase": "prepared"})
+    if previous.get("phase") == "staged":
+        return previous
+    if previous and previous.get("phase") != "prepared":
+        raise ValueError("Transfer already retired or restored")
+    preexisting = previous.get("preexisting", Path(review["destination"]).exists())
+    await put(db, key, {"review": review, "phase": "prepared", "preexisting": preexisting})
     await db.commit()
     backup_root = safe(settings.data_dir, "tpb-recovery/" + token)
     backups = []
@@ -178,7 +184,206 @@ async def stage(
     src = safe(manifest_root(settings.data_dir, manifest), manifest["archive"])
     dest = Path(review["destination"])
     await asyncio.to_thread(checked_copy, src, dest, review["sha256"])
-    result = {"review": review, "phase": "staged", "backups": backups}
+    result = {"review": review, "phase": "staged", "backups": backups, "preexisting": preexisting}
     await put(db, key, result)
     await db.commit()
     return result
+
+
+def file_record(f: LibraryFile) -> Record:
+    """Capture every mapped file field needed to restore the original association."""
+    result = {}
+    for column in LibraryFile.__table__.columns:
+        value = getattr(f, column.key)
+        result[column.key] = value.isoformat() if isinstance(value, datetime) else value
+    return result
+
+
+def restored_file(record: Record) -> LibraryFile:
+    values = dict(record)
+    for key in ("created_at", "updated_at", "file_modified_at"):
+        if values.get(key):
+            values[key] = datetime.fromisoformat(values[key])
+    values["file_format"] = FileFormat(values["file_format"])
+    values["match_confidence"] = MatchConfidence(values["match_confidence"])
+    values["storage_mode"] = LibraryFileStorageMode(values["storage_mode"])
+    return LibraryFile(**values)
+
+
+async def journal(db: AsyncSession, token: str) -> Record:
+    row = await state(db, "transfer:" + token)
+    review = row.get("review", {})
+    if not row or review.get("token") != token or digest(
+        {k: v for k, v in review.items() if k != "token"}
+    ) != token:
+        raise ValueError("Unknown or invalid transfer journal")
+    return row
+
+
+async def checked_location(db: AsyncSession, item: Record) -> Path:
+    root = await db.get(LibraryRoot, item["root_id"])
+    if not root or not root.enabled or not root.allow_managed_writes:
+        raise ValueError("Managed library root unavailable")
+    path = source_path(item["path"], root.path)
+    if path.resolve() != path or not path.is_relative_to(Path(root.path)):
+        raise ValueError("Unsafe source path")
+    return path
+
+
+def remove_checked(path: Path, expected: str) -> None:
+    """Remove only exact content, never a modified or symlinked archive."""
+    if path.is_symlink() or path.resolve() != path:
+        raise ValueError("Unsafe retirement path")
+    if path.exists():
+        before = stamp(path)
+        if checksum(path) != expected or stamp(path) != before:
+            raise ValueError("Refusing to retire changed file")
+        path.unlink()
+
+
+async def retire_sources(db: AsyncSession, settings: PullboxSettings, token: str) -> Record:
+    """Enroll ownership before removing files; restart from durable intent.
+
+    Caller must serialize library writes and exclude scanner activity. Kept
+    internal until that integration exists.
+    """
+    row = await journal(db, token)
+    review = row["review"]
+    if row["phase"] == "retired":
+        return row
+    if row["phase"] not in {"staged", "retiring"}:
+        raise ValueError("Transfer is not staged")
+    dest = Path(review["destination"])
+    if await asyncio.to_thread(checksum, dest) != review["sha256"]:
+        raise ValueError("Published TPB changed")
+    manifest = await valid_manifest(db, settings.data_dir, review["manifest"], {})
+    if not manifest or manifest["sha256"] != review["sha256"]:
+        raise ValueError("Verified TPB is unavailable")
+    backups = {b["file_id"]: b for b in row["backups"]}
+    if row["phase"] == "staged":
+        current = await preview(db, settings, review["series_id"], review["volume"])
+        if current != review:
+            raise ValueError("Transfer changed; review again")
+        files, previous_ownership = [], {}
+        for item in review["sources"]:
+            f = await db.get(LibraryFile, item["file_id"])
+            issue = await db.get(Issue, item["ref"]["issue_id"])
+            if f is None or issue is None:
+                raise ValueError("Missing source association")
+            backup = backups[item["file_id"]]
+            if await asyncio.to_thread(checksum, Path(backup["path"])) != item["sha256"]:
+                raise ValueError("Recovery backup changed")
+            files.append(file_record(f))
+            previous_ownership[str(issue.id)] = await state(db, PREFIX + str(issue.id))
+            await register(db, settings.data_dir, issue, review["manifest"])
+        row = {
+            **row, "phase": "retiring", "files": files,
+            "previous_ownership": previous_ownership, "retired_ids": [],
+        }
+        await put(db, "transfer:" + token, row)
+        await db.commit()
+    for item in review["sources"]:
+        path = await checked_location(db, item)
+        issue = await db.get(Issue, item["ref"]["issue_id"])
+        if not issue or identity(issue) != item["ref"] or issue.manual_skip:
+            raise ValueError("Issue identity or monitoring changed")
+        backup = backups[item["file_id"]]
+        if await asyncio.to_thread(checksum, Path(backup["path"])) != item["sha256"]:
+            raise ValueError("Recovery backup changed")
+        if await asyncio.to_thread(checksum, dest) != review["sha256"]:
+            raise ValueError("Published TPB changed during retirement")
+        f = await db.get(LibraryFile, item["file_id"])
+        if f is not None and (
+            f.issue_id != issue.id or f.file_path != str(path)
+            or f.library_root_id != item["root_id"]
+            or f.storage_mode != LibraryFileStorageMode.MANAGED
+        ):
+            raise ValueError("Source association changed")
+        other = await db.scalar(
+            select(LibraryFile.id).where(
+                LibraryFile.issue_id == issue.id, LibraryFile.id != item["file_id"]
+            ).limit(1)
+        )
+        if other:
+            raise ValueError("New individual association requires review")
+        if item["file_id"] in row["retired_ids"]:
+            if path.exists() or f is not None:
+                raise ValueError("Retired source reappeared")
+            continue
+        await asyncio.to_thread(remove_checked, path, item["sha256"])
+        if f is not None:
+            await db.delete(f)
+        issue.status = IssueStatus.OWNED
+        row = {**row, "retired_ids": [*row["retired_ids"], item["file_id"]]}
+        await put(db, "transfer:" + token, row)
+        await db.commit()
+    row = {**row, "phase": "retired"}
+    await put(db, "transfer:" + token, row)
+    await db.commit()
+    return row
+
+
+async def restore_sources(db: AsyncSession, settings: PullboxSettings, token: str) -> Record:
+    """Restore exact original archives and associations without clobbering."""
+    row = await journal(db, token)
+    if row["phase"] == "restored":
+        return row
+    if row["phase"] not in {"retiring", "retired", "restoring"}:
+        raise ValueError("Transfer has no retired sources")
+    review = row["review"]
+    backups = {b["file_id"]: b for b in row["backups"]}
+    files = {f["id"]: f for f in row["files"]}
+    row = {**row, "phase": "restoring"}
+    await put(db, "transfer:" + token, row)
+    await db.commit()
+    for item in review["sources"]:
+        path = await checked_location(db, item)
+        issue = await db.get(Issue, item["ref"]["issue_id"])
+        if not issue or identity(issue) != item["ref"] or issue.manual_skip:
+            raise ValueError("Issue changed; manual restoration required")
+        original = files[item["file_id"]]
+        existing = await db.get(LibraryFile, item["file_id"])
+        if existing and (
+            existing.issue_id != issue.id or existing.file_path != str(path)
+            or existing.library_root_id != item["root_id"]
+            or existing.storage_mode != LibraryFileStorageMode.MANAGED
+        ):
+            raise ValueError("Original file identifier has been reused")
+        other = await db.scalar(
+            select(LibraryFile.id).where(
+                LibraryFile.id != item["file_id"],
+                (LibraryFile.issue_id == issue.id) | (LibraryFile.file_path == str(path)),
+            ).limit(1)
+        )
+        if other:
+            raise ValueError("Restoration conflicts with existing library association")
+        backup = backups[item["file_id"]]
+        await asyncio.to_thread(checked_copy, Path(backup["path"]), path, item["sha256"])
+        if existing is None:
+            db.add(restored_file(original))
+        issue.status = IssueStatus.OWNED
+        # Remove only the enrollment created by this transfer; preserve any
+        # unrelated TPB associations added in the meantime.
+        own_key = PREFIX + str(issue.id)
+        current = await state(db, own_key)
+        previous = row["previous_ownership"].get(str(issue.id), {})
+        keys = list(dict.fromkeys([
+            *previous.get("manifests", []),
+            *(k for k in current.get("manifests", []) if k != review["manifest"]),
+        ]))
+        if keys:
+            await put(db, own_key, {"ref": identity(issue), "manifests": keys})
+        else:
+            own = await db.scalar(select(TPBState).where(TPBState.key == own_key))
+            if own is not None:
+                await db.delete(own)
+        await db.commit()
+    # Original issues and their associations are durable before hiding the TPB.
+    if not row.get("preexisting"):
+        await asyncio.to_thread(
+            remove_checked, Path(review["destination"]), review["sha256"]
+        )
+    row = {**row, "phase": "restored"}
+    await put(db, "transfer:" + token, row)
+    await db.commit()
+    return row
