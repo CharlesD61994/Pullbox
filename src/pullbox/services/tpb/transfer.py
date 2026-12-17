@@ -168,7 +168,11 @@ async def stage(
         return previous
     if previous and previous.get("phase") not in {"prepared", "restored"}:
         raise ValueError("Transfer already retiring or retired")
-    preexisting = previous.get("preexisting", Path(review["destination"]).exists())
+    preexisting = (
+        previous.get("preexisting", False)
+        if previous.get("phase") == "prepared"
+        else Path(review["destination"]).exists()
+    )
     await put(db, key, {"review": review, "phase": "prepared", "preexisting": preexisting})
     await db.commit()
     backup_root = safe(settings.data_dir, "tpb-recovery/" + token)

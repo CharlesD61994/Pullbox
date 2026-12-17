@@ -80,7 +80,14 @@ async def apply(db, settings, sid: int, mode: str, token: str) -> Record:
         if digest({k: v for k, v in review.items() if k != "token"}) != token:
             raise ValueError("Invalid batch journal")
         if row["phase"] == "completed":
-            return row
+            # A completed request is idempotent, except when restoration has
+            # recreated the same reviewed conversion as a new operation.
+            current = await preview(db, settings, sid, mode)
+            if current != review or not current["actions"]:
+                return row
+            row = {"review": review, "phase": "running", "done": []}
+            await put(db, key, row)
+            await db.commit()
         plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
         if not plan or plan.revision != review["revision"]:
             raise ValueError("Boundaries changed during batch; manual recovery required")

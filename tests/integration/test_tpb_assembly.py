@@ -303,6 +303,11 @@ async def test_supervised_automatic_transfer_and_mode_restore(library):
         assert (await automatic.apply_pending(db, settings))["phase"] == "completed"
         assert (settings.library_root / "1.cbz").exists()
         assert not await automatic.queue(db, settings)
+        await put(db, "settings", Preferences(enabled=True, in_place=True, mode="latest").model_dump())
+        await db.commit()
+        assert await automatic.queue(db, settings)
+        assert (await automatic.apply_pending(db, settings))["phase"] == "completed"
+        assert not (settings.library_root / "1.cbz").exists()
 
 
 async def test_reviewed_series_batch_latest_restore_and_resume(library, monkeypatch):

@@ -178,6 +178,7 @@ def _main(argv: list[str] | None = None) -> None:
     command = list(argv if argv is not None else sys.argv[1:]) or list(DEFAULT_COMMAND)
     startup_log = _configure_runtime_environment()
     mirror = _install_startup_log_mirror(startup_log)
+    previous_supervised = os.environ.pop("PULLBOX_TPB_SUPERVISED", None)
     try:
         print(render_bootstrap_summary(build_startup_summary(startup_log=str(startup_log))))
         from pullbox.services.tpb.maintenance import runtime_lease
@@ -204,6 +205,10 @@ def _main(argv: list[str] | None = None) -> None:
                 sys.exit(exit_code)
             print(render_restart_requested(RESTART_EXIT_CODE), flush=True)
     finally:
+        if previous_supervised is None:
+            os.environ.pop("PULLBOX_TPB_SUPERVISED", None)
+        else:
+            os.environ["PULLBOX_TPB_SUPERVISED"] = previous_supervised
         mirror.close()
 
 
