@@ -8,7 +8,7 @@
       <strong x-text="(r.series_id===sid ? '' : (r.series || 'Unknown')+' ')+'#'+r.number+'  '+(r.title || '')"></strong>
       <small x-text="(r.kind || 'issue').replace('_',' ') + ' · ' + (r.monitored ? 'Monitored series' : 'Unmonitored') + (r.comicvine_id ? ' · CV '+r.comicvine_id : '')"></small>
     </div>
-    <span class="tp-state" :class="{ok:r.owned}" x-text="r.ambiguous ? 'Multiple files' : r.status"></span>
+    <span class="tp-state" :class="{ok:r.owned,warn:r.status==='wanted'}" x-text="r.ambiguous ? 'Multiple files' : (r.status==='owned' && !r.owned ? 'Check file' : r.status)"></span>
     <button class="tp-icon" aria-label="Search issue" @click="openIssueManualSearch({issueId:r.issue_id,issueNum:r.number,seriesTitle:r.series,seriesYear:''})">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
   </div>
 </template>
@@ -16,15 +16,19 @@
 <div class="tp" x-data="tpbShelf({{ series.id }})" x-cloak x-show="shelf.enabled" :class="{grouped:shelf.enabled && !classic}">
   <div class="tp-bar">
     <h2 x-text="'TPBs · '+groups.length"></h2>
-    <button @click="edit()" x-text="selected.length ? 'Create from '+selected.length+' selected' : 'TPB Boundaries'"></button>
+    <button class="tp-boundaries" @click="edit()" x-text="selected.length ? 'Create from '+selected.length+' selected' : 'TPB Boundaries'"></button>
+    <button @click="menu=!menu" :aria-expanded="menu" aria-label="More TPB options" class="tp-icon">{{ icon('M4 6h16M4 12h16M4 18h16') }}</button>
+  </div>
+  <div class="tp-bar" x-show="menu">
     <button @click="classic=!classic" x-text="classic ? 'Grouped issues' : 'All issues'"></button>
     <button @click="reload()" class="tp-icon" aria-label="Refresh TPBs">{{ icon('M20 11a8 8 0 1 0-2 6M20 4v7h-7') }}</button>
   </div>
-  <div class="tp-bar" x-show="shelf.batch && groups.length && !classic">
+  <div class="tp-bar" x-show="menu && shelf.batch && groups.length && !classic">
     <button @click="execute('assemble')">Assemble eligible</button>
     <button @click="execute('find')">Find missing covers</button>
-    <small x-text="shelf.publication?.status"></small>
   </div>
+  <small :class="{warn:shelf.publication?.status?.includes('failed')}" x-text="shelf.publication?.status"></small>
+  <div class="tp-bar" x-show="selected.length"><span x-text="selected.length+' selected'"></span><button @click="selected=[]">Clear selection</button></div>
   <p role="status" x-show="notice" x-text="notice"></p>
   <div x-show="!classic">
     <template x-for="g in groups" :key="g.volume">
@@ -40,7 +44,7 @@
             <small><span :class="{ok:g.eligible}" x-text="g.owned+' owned · '+(g.rows.length-g.owned)+' missing'"></span> · <span x-text="g.confidence"></span></small>
           </button>
           <div class="tp-info">
-            <span :class="{ok:g.build.file && !g.build.error, warn:g.build.error}" x-text="g.status"></span>
+            <span class="tp-badge" :class="{ok:g.build.file && !g.build.error, warn:g.build.error}" x-text="g.status"></span>
             <small x-text="g.cover.queued ? 'Finding cover…' : g.cover.status || 'Cover missing'"></small>
             <small class="warn" x-show="g.missing_extras" x-text="'Missing extras: '+g.missing_extras"></small>
           </div>
@@ -72,8 +76,10 @@
         <small>Assembled from individual issues. Collection extras may be absent.</small>
         <h3>Official TPB cover</h3>
         <template x-if="group.cover.file"><img class="tp-preview" :src="media(group,'cover')" alt="Cover preview"></template>
-        <p x-text="[group.cover.queued?'Searching…':group.cover.status || 'Cover missing',group.cover.provider,group.cover.dimensions,group.cover.last_search].filter(Boolean).join(' · ')"></p>
+        <small x-text="[group.publisher,group.published,group.language,group.edition,group.isbn].filter(Boolean).join(' · ')"></small>
+        <p x-text="[group.cover.queued?'Searching…':group.cover.status || 'Cover missing',group.cover.provider,group.cover.dimensions,group.cover.quality,group.cover.last_search].filter(Boolean).join(' · ')"></p>
         <button x-show="group.cover.file && !group.approved" @click="execute('approve',group)">Keep and approve existing cover</button>
+        <button x-show="group.can_restore" @click="execute('restore',group)">Discard preview and restore approved cover</button>
         <div class="tp-bar">
           <button @click="execute('find',group)">Find official cover</button>
           <label class="tp-upload">Upload cover<input class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" @change="upload($el)"></label>

@@ -42,7 +42,7 @@ function tpbShelf(sid) {
   const empty = () => ({volume:1,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
   let generation = 0, timer, active = true;
   return {
-    sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false,
+    sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false, menu:false,
     selected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
     raw:"", review:null, issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
@@ -71,6 +71,7 @@ function tpbShelf(sid) {
         this.loose = Object.values(data.items).filter(r => r.series_id === sid && !assigned.has(r.issue_id))
           .sort((a,b) => Number(a.number)-Number(b.number));
         this.shelf = data;
+        if (this.current && !this.group) this.$refs.actions.close();
         const pending = this.groups.some(g => g.cover.queued || g.build.queued || g.progress != null);
         timer = setTimeout(() => this.reload(),pending ? 3000 : 45000);
       } catch(e) { this.notice = e.message; }
@@ -111,6 +112,7 @@ function tpbShelf(sid) {
     },
     async upload(input) {
       if (!input.files.length) return;
+      if (input.files[0].size > 20*1024*1024) {this.error="Cover must be at most 20 MiB."; return;}
       const body = new FormData();
       body.append("file",input.files[0]);
       this.error = "";
@@ -128,7 +130,7 @@ function tpbShelf(sid) {
       this.draft = copy(this.shelf.books);
       this.index = Math.max(0,this.draft.findIndex(b => b.volume === volume));
       if (!this.draft.length || (!volume && this.selected.length)) this.addBook();
-      this.$refs.editor.showModal();
+      this.$refs.editor.showModal(); this.$refs.editor?.scrollTo(0,0);
     },
     addBook() {
       const volume = Math.max(0,...this.draft.map(b => +b.volume)) + 1;
@@ -158,7 +160,11 @@ function tpbShelf(sid) {
       } catch(e) { this.error=e.message; }
     },
     exportJSON() {
-      this.raw = JSON.stringify({books:this.draft},null,2);
+      const books = copy(this.draft);
+      for (const book of books) {
+        if (book.issues) book.issues = book.issues.map(r => r.comicvine_id ? {comicvine_id:r.comicvine_id} : r);
+      }
+      this.raw = JSON.stringify({books},null,2);
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([this.raw],{type:"application/json"}));
       a.download = "series-"+sid+"-tpbs.json"; a.click();
@@ -174,6 +180,7 @@ function tpbShelf(sid) {
       try {
         const data = await tpbRequest(sid+"/boundaries","POST",body);
         this.review = {...data,body};
+        const editor = this.$refs.editor; this.$nextTick(() => editor?.scrollTo(0,0));
       } catch(e) { this.error=e.message; }
       finally { this.busy=false; }
     },
@@ -183,7 +190,7 @@ function tpbShelf(sid) {
       this.notice="Saving boundaries…";
       try {
         await tpbRequest(sid+"/boundaries","POST",{...body,token});
-        this.notice="TPB boundaries saved."; await this.reload();
+        this.review=null; this.notice="TPB boundaries saved."; this.selected=[]; await this.reload();
       } catch(e) { this.notice=e.message; this.error=e.message; this.$refs.editor.showModal(); }
     }
   };
