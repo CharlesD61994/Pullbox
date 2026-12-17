@@ -1,6 +1,7 @@
 """Interactive TPB controls. Background work is signalled only after commit."""
 
 import asyncio
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -152,6 +153,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
             continue
         transfers.setdefault(review["volume"], []).append(dict(
             phase=row["phase"],
+            single_copy=bool(row.get("single_copy")),
             token=review["token"],
             destination=review["destination"],
             manifest=row.get("current_manifest", review["manifest"]),
@@ -396,6 +398,16 @@ async def media(
         name = record.get("thumb" if kind == "thumb" else "file")
         if name and name == v:
             path = safe(settings.data_dir / record["staging"], name)
+            if kind == "cbz":
+                from pullbox.services.tpb.ownership import valid_manifest
+
+                manifest = await valid_manifest(
+                    db, settings.data_dir, record.get("manifest", ""), {}
+                )
+                if manifest.get("archive") != name:
+                    raise HTTPException(404, "Verified TPB not available.")
+                if "_published" in manifest:
+                    path = Path(manifest["_published"])
             if path.is_file():
                 return FileResponse(
                     path,

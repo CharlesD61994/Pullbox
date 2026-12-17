@@ -39,7 +39,7 @@
         <div class="tp-stack">
           <strong x-text="seriesTransferReview.actions.length+' planned transfers'"></strong>
           <template x-for="item in seriesTransferReview.actions" :key="item.action+'-'+(item.issue_id || item.volume)">
-            <small x-text="item.action+(item.issue_id ? ' issue #'+item.number : ' TPB '+item.volume)+(item.issue_count ? ' · '+item.issue_count+' issues' : '')"></small>
+            <small x-text="item.action+(item.issue_id ? ' issue #'+item.number : ' TPB '+item.volume)+(item.issue_count ? ' · '+item.issue_count+' issues' : '')+(item.single_copy ? ' · original files will be deleted after verification' : '')"></small>
           </template>
           <template x-for="(item,i) in seriesTransferReview.blocked" :key="'blocked-'+i">
             <small class="warn" x-text="(item.volume ? 'TPB '+item.volume+': ' : '')+item.reason"></small>
@@ -117,10 +117,10 @@
             <div class="tp-stack">
               <strong x-text="tr.phase==='retired' ? 'In-place transfer recorded' : 'Transfer · '+tr.phase"></strong>
               <small x-text="tr.destination"></small>
-              <small x-text="tr.issue_count+' original issues recorded in recovery journal'"></small>
+              <small x-text="tr.issue_count+(tr.single_copy ? ' issues indexed in this TPB · no separate issue copies' : ' issues with separate recovery copies')"></small>
               <label>Recovery token<input readonly :value="tr.token" @focus="$el.select()"></label>
               <small x-show="tr.manifest!==group.build.manifest" class="warn">Published file is from an earlier assembly. Background publication requires an identical issue sequence and verified content.</small>
-              <small>Select Issues Only or Legacy to restore originals with in-place publication enabled.</small>
+              <small x-text="tr.single_copy ? 'Issues Only or Legacy will reconstruct CBZs from this TPB. Keep an external backup.' : 'Select Issues Only or Legacy to restore originals with in-place publication enabled.'"></small>
             </div>
           </template>
           <button x-show="group.build.file && !(group.transfers || []).length"
@@ -130,7 +130,7 @@
             <div class="tp-stack">
               <strong>Verified conversion preview</strong>
               <small x-text="transferReview.destination"></small>
-              <small x-text="transferReview.sources.length+' individual files would be backed up and retired.'"></small>
+              <small x-text="transferReview.sources.length+(transferReview.single_copy ? ' original issue archives will be deleted after page verification. Only the TPB will remain.' : ' individual files would be backed up and retired.')"></small>
               <template x-for="file in transferReview.sources" :key="file.file_id">
                 <small x-text="file.path"></small>
               </template>

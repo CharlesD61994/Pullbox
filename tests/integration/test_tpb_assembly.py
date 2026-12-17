@@ -350,8 +350,11 @@ async def test_supervised_automatic_transfer_and_mode_restore(library):
         assert (await automatic.apply_pending(db, settings))["phase"] == "completed"
         assert (settings.library_root / "1.cbz").exists()
         assert not await automatic.queue(db, settings)
-        await put(db, "settings", Preferences(enabled=True, in_place=True, mode="latest").model_dump())
+        await put(db, "settings", Preferences(enabled=True, automatic=True, in_place=True, mode="latest").model_dump())
         await db.commit()
+    # There is no second TPB to republish. Build it again from the restored issues.
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
         assert await automatic.queue(db, settings)
         assert (await automatic.apply_pending(db, settings))["phase"] == "completed"
         assert not (settings.library_root / "1.cbz").exists()
@@ -1142,14 +1145,48 @@ async def test_online_private_issues_reversible_and_collectible(library, monkeyp
         await worker.cycle(factory, settings, "build")
         assert not list(folder.glob("TPB*.cbz"))
         for i in (1, 2):
-            assert (folder / f"{i}.cbz").read_bytes() == originals[i]
-        assert list((settings.data_dir / "tpb-recovery").rglob("*.cbz"))
+            assert_rebuilt(folder / f"{i}.cbz", originals[i])
+        assert not list(settings.data_dir.rglob("*.cbz"))
+
+
+def assert_rebuilt(path, original):
+    with zipfile.ZipFile(io.BytesIO(original)) as before, zipfile.ZipFile(path) as after:
+        names = sorted(
+            (n for n in before.namelist() if n.endswith(".png")), key=lambda n: int(Path(n).stem)
+        )
+        assert after.namelist() == [f"{i:06}.png" for i in range(1, len(names) + 1)] + [
+            "ComicInfo.xml"
+        ]
+        assert after.testzip() is None
+        assert after.read("ComicInfo.xml") == before.read("ComicInfo.xml")
+        for i, name in enumerate(names, 1):
+            assert after.read(f"{i:06}.png") == before.read(name)
+
+
+async def publish_legacy_copy(factory, settings):
+    """Simulate an existing pre-index transfer with its original private backup."""
+    from pullbox.services.tpb import transfer
+
+    async with factory() as db:
+        await put(db, "settings", Preferences(enabled=True, automatic=True).model_dump())
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        review = await transfer.preview(db, settings, 1, 1)
+        assert not review.get("single_copy")
+        await transfer.stage(db, settings, 1, 1, review["token"])
+        await transfer.retire_sources(db, settings, review["token"])
+        await put(
+            db, "settings", Preferences(enabled=True, in_place=True, mode="latest").model_dump()
+        )
+        await db.commit()
 
 
 async def test_online_repair_missing_and_refuse_corrupt(library):
     from pullbox.services.tpb import automatic, maintenance
 
     factory, settings, _ = await online_setup(library)
+    await publish_legacy_copy(factory, settings)
     with maintenance.serving(settings):
         await worker.cycle(factory, settings, "build")
         (dest,) = settings.library_root.glob("TPB*.cbz")
@@ -1325,6 +1362,7 @@ async def test_online_links_original_from_older_transfer_journal(library):
     from pullbox.services.tpb import maintenance
 
     factory, settings, b = await online_setup(library)
+    await publish_legacy_copy(factory, settings)
     with maintenance.serving(settings):
         await worker.cycle(factory, settings, "build")
         async with factory() as db:
@@ -1335,6 +1373,7 @@ async def test_online_links_original_from_older_transfer_journal(library):
             await db.commit()
             build = await state(db, build_key(1, b))
             (settings.data_dir / "tpb" / build["file"]).unlink()
+        await set_mode(factory, "latest")
         await worker.cycle(factory, settings, "build")
         async with factory() as db:
             issue = await db.get(Issue, 1)
@@ -1400,4 +1439,325 @@ async def test_online_replans_when_import_changed_queued_sources(library):
         assert not path.exists()
         await set_mode(factory, "issues")
         await worker.cycle(factory, settings, "build")
-        assert path.read_bytes() == changed
+        assert_rebuilt(path, changed)
+
+
+async def test_single_copy_index_restore_rebuild_and_download(library, monkeypatch):
+    import hashlib
+
+    from pullbox.api.v1.tpb import media
+    from pullbox.services.tpb import maintenance
+    from pullbox.services.tpb.scan_guard import reserved_paths
+
+    factory, settings, b = await online_setup(library)
+    monkeypatch.setattr("pullbox.config.get_settings", lambda: settings)
+    folder = settings.library_root
+    originals = {i: (folder / f"{i}.cbz").read_bytes() for i in (1, 2)}
+    async with factory() as db:
+        cover = covers.candidate(settings.data_dir / "tpb", image(55, 800), "Test")
+        await put(db, edition_key(1, b), dict(cover, staging="tpb"))
+        await db.commit()
+        await actions(
+            1, Action(action="approve", revision=1, volume=1, file=cover["file"]), None, db, REQUEST
+        )
+
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = folder.glob("TPB*.cbz")
+        sha = archive.checksum(dest)
+        with zipfile.ZipFile(dest) as volume:
+            index = json.loads(volume.read("Pullbox.json"))
+            assert index["cover_pages"] == 1
+            assert volume.read("000001.png") == image(55, 800)
+            for i, entry in enumerate(index["issues"], 1):
+                assert entry["ref"]["issue_id"] == i
+                assert (entry["first_page"], entry["last_page"]) == (2 * i, 2 * i + 1)
+                for page in entry["pages"]:
+                    assert hashlib.sha256(volume.read(page["member"])).hexdigest() == page["sha256"]
+        assert not list(settings.data_dir.rglob("*.cbz"))
+        assert not (folder / "1.cbz").exists() and not (folder / "2.cbz").exists()
+        async with factory() as db:
+            assert dest in await reserved_paths(db)
+            assert set(await ownership.verified_sources(db, settings.data_dir)) == {1, 2}
+            assert (await shelf(1, None, db))["details"][1]["transfers"][0]["single_copy"]
+            response = await media(1, 1, "cbz", sha + ".cbz", None, db, settings)
+            assert Path(response.path) == dest
+            await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+        await worker.cycle(factory, settings, "build")
+        assert archive.checksum(dest) == sha
+        assert not list(settings.data_dir.rglob("*.cbz"))
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        await worker.cycle(factory, settings, "build")
+        assert not dest.exists()
+        assert not list(settings.data_dir.rglob("*.cbz"))
+        async with factory() as db:
+            for i in (1, 2):
+                path = folder / f"{i}.cbz"
+                assert_rebuilt(path, originals[i])
+                f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+                assert f.file_size == path.stat().st_size and f.file_hash == archive.checksum(path)
+                assert (await db.get(Issue, i)).status == IssueStatus.OWNED
+                assert not await state(db, ownership.PREFIX + str(i))
+        await set_mode(factory, "latest")
+        await worker.cycle(factory, settings, "build")
+        assert dest.exists() and not (folder / "1.cbz").exists()
+        assert not list(settings.data_dir.rglob("*.cbz"))
+
+
+@pytest.mark.parametrize("failure", ["missing", "corrupt"])
+async def test_single_copy_lost_or_damaged_is_not_recreated_from_phantom_files(library, failure):
+    from pullbox.services.tpb import automatic, maintenance
+    from pullbox.services.tpb.scan_guard import reserved_paths
+
+    factory, settings, _ = await online_setup(library)
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = settings.library_root.glob("TPB*.cbz")
+        if failure == "missing":
+            dest.unlink()
+        else:
+            dest.write_bytes(b"foreign")
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            assert not await ownership.verified_sources(db, settings.data_dir)
+            assert failure in (await state(db, automatic.KEY))["status"].lower()
+            assert dest in await reserved_paths(db)
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        assert not (settings.library_root / "1.cbz").exists()
+        if failure == "corrupt":
+            assert dest.read_bytes() == b"foreign"
+        else:
+            assert not dest.exists()
+
+
+async def test_single_copy_rejects_invalid_mapping_before_first_retirement(library):
+    from pullbox.services.tpb import transfer
+
+    factory, settings, b = await online_setup(library)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        review = await transfer.preview(db, settings, 1, 1)
+        await transfer.stage(db, settings, 1, 1, review["token"])
+        build = await state(db, build_key(1, b))
+        manifest = await state(db, build["manifest"])
+        altered = json.loads(json.dumps(manifest))
+        altered["issues"][1]["first_page"] = 1
+        await put(db, build["manifest"], altered)
+        await db.commit()
+        with pytest.raises(ValueError, match="index"):
+            await transfer.retire_sources(db, settings, review["token"])
+        for i in (1, 2):
+            assert (settings.library_root / f"{i}.cbz").is_file()
+            assert await db.scalar(select(LibraryFile.id).where(LibraryFile.issue_id == i))
+
+
+async def test_single_copy_restart_during_disassembly(library, monkeypatch):
+    from pullbox.services.tpb import maintenance, transfer
+
+    class Interrupt(BaseException):
+        pass
+
+    factory, settings, _ = await online_setup(library)
+    folder = settings.library_root
+    originals = {i: (folder / f"{i}.cbz").read_bytes() for i in (1, 2)}
+    reconstruct = transfer.recover_issue
+
+    def stop_after_link(*args, **kwargs):
+        path = reconstruct(*args, **kwargs)
+        if path.name == "2.cbz":
+            raise Interrupt
+        return path
+
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = folder.glob("TPB*.cbz")
+        await set_mode(factory, "issues")
+        with monkeypatch.context() as patch:
+            patch.setattr(transfer, "recover_issue", stop_after_link)
+            with pytest.raises(Interrupt):
+                await worker.cycle(factory, settings, "build")
+        assert dest.exists()
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        assert not dest.exists()
+        for i in (1, 2):
+            assert_rebuilt(folder / f"{i}.cbz", originals[i])
+        assert not list(settings.data_dir.rglob("*.cbz"))
+
+
+async def test_single_copy_collision_never_removes_only_tpb(library):
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, _ = await online_setup(library)
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = settings.library_root.glob("TPB*.cbz")
+        sha = archive.checksum(dest)
+        collision = settings.library_root / "2.cbz"
+        collision.write_bytes(b"unrelated")
+        await set_mode(factory, "legacy")
+        await worker.cycle(factory, settings, "build")
+        assert collision.read_bytes() == b"unrelated"
+        assert archive.checksum(dest) == sha
+
+
+async def test_single_copy_nonrecoverable_extras_keep_original(library):
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, _ = await online_setup(library)
+    source = settings.library_root / "1.cbz"
+    with zipfile.ZipFile(source, "a") as cbz:
+        cbz.writestr("bonus.txt", b"unmapped content")
+    original = source.read_bytes()
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            own = await state(db, ownership.PREFIX + "1")
+            assert Path(own["original"]["path"]).read_bytes() == original
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        assert source.read_bytes() == original
+
+
+async def test_single_copy_cover_arrives_before_delayed_publication(library):
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, book_record = await online_setup(library)
+    await worker.cycle(factory, settings, "build")
+    (staged,) = settings.data_dir.rglob("*.cbz")
+    async with factory() as db:
+        art = covers.candidate(settings.data_dir / "tpb", image(12, 800), "Test")
+        await put(db, edition_key(1, book_record), dict(art, staging="tpb"))
+        await db.commit()
+        await actions(
+            1, Action(action="approve", revision=1, volume=1, file=art["file"]), None, db, REQUEST
+        )
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = settings.library_root.glob("TPB*.cbz")
+        assert not staged.exists() and not list(settings.data_dir.rglob("*.cbz"))
+        with zipfile.ZipFile(dest) as volume:
+            assert volume.read("000001.png") == image(12, 800)
+
+
+async def test_single_copy_private_then_visible_then_collected(library):
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, _ = await online_setup(library, "tpbs", (101,))
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        assert len(list(settings.data_dir.rglob("*.cbz"))) == 1
+        await set_mode(factory, "latest")
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            draft = Draft(books=[book(101), book(102).model_copy(update={"volume": 2})], revision=1)
+            draft.token = (await boundaries(1, draft, None, db, settings, REQUEST))["token"]
+            await boundaries(1, draft, None, db, settings, REQUEST)
+        await worker.cycle(factory, settings, "build")
+        assert len(list(settings.library_root.glob("TPB*.cbz"))) == 2
+        assert not list(settings.data_dir.rglob("*.cbz"))
+
+
+@pytest.mark.parametrize("collision", [False, True])
+async def test_single_copy_cbt_restores_as_cbz_without_clobbering(library, collision):
+    import tarfile
+
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, _ = await online_setup(library)
+    restored = settings.library_root / "1.cbz"
+    source = restored.with_suffix(".cbt")
+    original = restored.read_bytes()
+    with zipfile.ZipFile(restored) as before, tarfile.open(source, "w") as archive_out:
+        for name in before.namelist():
+            content = before.read(name)
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            archive_out.addfile(info, io.BytesIO(content))
+    restored.unlink()
+    if collision:
+        restored.write_bytes(b"unrelated")
+    async with factory() as db:
+        file = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == 1))
+        file.file_path = str(source)
+        file.file_name = source.name
+        file.file_format = FileFormat.CBT
+        file.file_size = source.stat().st_size
+        await db.commit()
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        if collision:
+            assert restored.read_bytes() == b"unrelated"
+            assert source.exists() and (settings.library_root / "2.cbz").exists()
+            assert not list(settings.library_root.glob("TPB*.cbz"))
+            return
+        (dest,) = settings.library_root.glob("TPB*.cbz")
+        assert not source.exists() and not restored.exists()
+        assert not list(settings.data_dir.rglob("*.cb*"))
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        assert not dest.exists()
+        assert_rebuilt(restored, original)
+        async with factory() as db:
+            file = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == 1))
+            assert file.file_path == str(restored) and file.file_format == FileFormat.CBZ
+
+
+@pytest.mark.parametrize("point", ["cleanup", "cover"])
+async def test_single_copy_restart_after_publication(library, point, monkeypatch):
+    from pullbox.services.tpb import maintenance, transfer
+
+    class Interrupt(BaseException):
+        pass
+
+    factory, settings, b = await online_setup(library)
+    folder = settings.library_root
+    originals = {i: (folder / f"{i}.cbz").read_bytes() for i in (1, 2)}
+    remove = transfer.remove_checked
+    replace = transfer.replace_verified
+
+    def cut_cleanup(path, sha):
+        remove(path, sha)
+        if path.is_relative_to(settings.data_dir):
+            raise Interrupt
+
+    def cut_cover(*args):
+        replace(*args)
+        raise Interrupt
+
+    with maintenance.serving(settings), monkeypatch.context() as patch:
+        if point == "cover":
+            await worker.cycle(factory, settings, "build")
+            async with factory() as db:
+                art = covers.candidate(settings.data_dir / "tpb", image(30, 800), "Test")
+                await put(db, edition_key(1, b), dict(art, staging="tpb"))
+                await db.commit()
+                await actions(
+                    1,
+                    Action(action="approve", revision=1, volume=1, file=art["file"]),
+                    None,
+                    db,
+                    REQUEST,
+                )
+            patch.setattr(transfer, "replace_verified", cut_cover)
+        else:
+            patch.setattr(transfer, "remove_checked", cut_cleanup)
+        with pytest.raises(Interrupt):
+            await worker.cycle(factory, settings, "build")
+        (dest,) = folder.glob("TPB*.cbz")
+        assert not (folder / "1.cbz").exists() and not (folder / "2.cbz").exists()
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        assert not list(settings.data_dir.rglob("*.cbz"))
+        async with factory() as db:
+            assert set(await ownership.verified_sources(db, settings.data_dir)) == {1, 2}
+        if point == "cover":
+            with zipfile.ZipFile(dest) as cbz:
+                assert cbz.read("000001.png") == image(30, 800)
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        assert not dest.exists()
+        for i in (1, 2):
+            assert_rebuilt(folder / f"{i}.cbz", originals[i])

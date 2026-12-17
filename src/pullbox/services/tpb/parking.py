@@ -95,7 +95,10 @@ async def apply(db, settings, sid: int, action: Record) -> None:
     backup = transfer.original_backup(settings, info)
     sha = info["sha256"]
     if not park:
+        created = not backup.exists()
         await asyncio.to_thread(transfer.checked_copy, path, backup, sha)
+        if created:
+            await put(db, transfer.private_copy_key(info), {"path": str(backup), "sha256": sha})
         park = {"phase": "prepared", "item": info, "token": token, "previous": own}
         own = {
             "ref": identity(issue),

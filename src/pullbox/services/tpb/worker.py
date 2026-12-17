@@ -21,7 +21,7 @@ from pullbox.models.publisher import Publisher
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
-from .archive import assemble, checksum
+from .archive import CollectedIssue, assemble, checksum
 from .automatic import reconcile as reconcile_automatic
 from .covers import VERIFIED, discover, preview
 from .maps import (
@@ -40,7 +40,7 @@ from .maps import (
     put,
     state,
 )
-from .ownership import identity, recovered_source
+from .ownership import identity, recovered_source, valid_manifest
 from .ownership import reconcile as reconcile_ownership
 from .publication import source_path, sync_reader
 
@@ -50,7 +50,7 @@ progress: dict[str, int] = {}
 
 async def snapshot(
     db: AsyncSession, book: Record, data_dir: Path | None = None
-) -> tuple[list[Path], list[str]]:
+) -> tuple[list[Path | CollectedIssue], list[str]]:
     refs = book["issues"]
     rows = await db.execute(
         select(Issue, Series.title, LibraryFile, LibraryRoot.path)
@@ -142,13 +142,6 @@ def selected_cover(prefs: Preferences, art: Record) -> str:
     return ""
 
 
-def _intact(path: Path) -> bool:
-    try:
-        return checksum(path) == path.stem
-    except (OSError, ValueError):
-        return False
-
-
 async def work(
     factory: async_sessionmaker[AsyncSession],
     settings: PullboxSettings,
@@ -223,15 +216,22 @@ async def work(
             changed = old.get("file") and (
                 old.get("cover") != cover or old.get("isbn", b["isbn"]) != effective["isbn"]
             )
-            if not (prefs.automatic or old.get("queued") or changed):
+            if not (prefs.automatic or old.get("queued") or old.get("disassembled") or changed):
                 return None
             signature = None
             try:
                 paths, labels = await snapshot(db, b, settings.data_dir)
+                existing = await valid_manifest(db, settings.data_dir, old.get("manifest", ""), {})
+                published = Path(existing["_published"]) if "_published" in existing else None
                 metadata = await enrich(db, sid, effective)
                 await db.commit()
                 source_hashes = await asyncio.to_thread(
-                    lambda: [(p.name, checksum(p)) for p in paths]
+                    lambda: [
+                        (p.entry["source_name"], p.entry["source_sha256"])
+                        if isinstance(p, CollectedIssue)
+                        else (p.name, checksum(p))
+                        for p in paths
+                    ]
                 )
                 signature = digest(
                     [
@@ -244,6 +244,7 @@ async def work(
                         cover,
                         prefs.preserve,
                         prefs.verify_pages,
+                        prefs.in_place,
                         prefs.staging,
                     ]
                 )
@@ -251,7 +252,8 @@ async def work(
                     not old.get("queued")
                     and old.get("signature") == signature
                     and not old.get("error")
-                    and await asyncio.to_thread(_intact, root / old["file"])
+                    and existing
+                    and existing["archive"] == old.get("file")
                 ):
                     return None
                 if cover and art["staging"] != prefs.staging:
@@ -269,10 +271,21 @@ async def work(
                     prefs,
                     lambda i: progress.update({key: i}),
                     manifest=manifest,
+                    published=published,
                 )
                 # Membership survives changes to the series map and later rebuilds.
                 # Persist it in the same transaction as the new build record.
                 manifest_key = "manifest:" + digest([sid, key, name])
+                if published and name == existing["archive"]:
+                    manifest["publication"] = existing["publication"]
+                elif manifest.get("indexed") and existing.get("indexed") and not published:
+                    # Artwork/ISBN discovery may finish while an initial transfer
+                    # is waiting for a download. Track only known
+                    # staging versions until their replacement is verified.
+                    prior = [*existing.get("replaces", []), old["manifest"]]
+                    manifest["replaces"] = list(
+                        dict.fromkeys(k for k in prior if k != manifest_key)
+                    )
                 await put(
                     db,
                     manifest_key,
@@ -395,6 +408,9 @@ async def cycle(
                 build = records.get(build_key(sid, book), {})
                 if lane == "cover":
                     if not should_search(prefs, book, art):
+                        continue
+                elif build.get("disassembled") and not build.get("queued"):
+                    if not prefs.in_place or (plan.mode or prefs.mode) in {"legacy", "issues"}:
                         continue
                 elif any(r["issue_id"] is None for r in book["issues"]) or not (
                     (

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
@@ -17,13 +18,11 @@ from pullbox.models.library import LibraryFile
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBState
 
-from .archive import checksum, recover_issue, safe, verified_archive
+from .archive import CollectedIssue, checksum, recover_issue, safe, verified_archive
 from .maps import Record, matches, put, state
 from .scan_guard import active_transfers
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from sqlalchemy.ext.asyncio import AsyncSession
 
 PREFIX = "tpb-owned:"
@@ -73,8 +72,31 @@ async def valid_manifest(
         cache[key] = {}
         if not re.fullmatch(r"manifest:[0-9a-f]{64}", key):
             return {}
-        manifest = await state(db, key)
+        manifest = dict(await state(db, key))
+        manifest.pop("_published", None)
         try:
+            if token := manifest.get("publication"):
+                from .transfer import journal
+
+                row = await journal(db, token)
+                review = row["review"]
+                current = row.get("current_manifest", review["manifest"])
+                pending = row.get("replacement_pending", {})
+                if (
+                    not row.get("single_copy")
+                    or row["phase"] not in {"retiring", "retired", "restoring"}
+                    or key not in {current, pending.get("manifest")}
+                    or review["build_key"] != manifest["build_key"]
+                ):
+                    return {}
+                expected = (
+                    row.get("current_sha256", review["sha256"])
+                    if key == current
+                    else pending["sha256"]
+                )
+                if manifest["sha256"] != expected:
+                    return {}
+                manifest["_published"] = review["destination"]
             root = manifest_root(data_dir, manifest)
             await asyncio.to_thread(verified_archive, root, manifest)
         except (OSError, ValueError, KeyError, TypeError):
@@ -140,7 +162,7 @@ async def verified_sources(
             or issue.status == IssueStatus.DOWNLOADING
         ):
             continue
-        for key in row.value.get("manifests", []):
+        for key in reversed(row.value.get("manifests", [])):
             manifest = await valid_manifest(db, data_dir, key, cache)
             if membership(manifest, issue):
                 result[issue_id] = manifest
@@ -155,7 +177,7 @@ async def verified_sources(
     return result
 
 
-async def recovered_source(db: AsyncSession, data_dir: Path, issue: Issue) -> Path:
+async def recovered_source(db: AsyncSession, data_dir: Path, issue: Issue) -> Path | CollectedIssue:
     own = await state(db, PREFIX + str(issue.id))
     if (
         own.get("ref") == identity(issue)
@@ -169,6 +191,9 @@ async def recovered_source(db: AsyncSession, data_dir: Path, issue: Issue) -> Pa
     manifest = manifests.get(issue.id)
     if not manifest:
         raise ValueError(f"No complete verified TPB source for issue {issue.id}")
+    if "_published" in manifest:
+        entry = next(i for i in manifest["issues"] if i["ref"]["issue_id"] == issue.id)
+        return CollectedIssue(Path(manifest["_published"]), entry, manifest["sha256"])
     return await asyncio.to_thread(
         recover_issue, manifest_root(data_dir, manifest), manifest, issue.id
     )
@@ -182,7 +207,13 @@ async def search_exclusions(db: AsyncSession, issue_ids: set[int] | None = None)
 
 
 async def register(
-    db: AsyncSession, data_dir: Path, issue: Issue, manifest_key: str, *, original=None
+    db: AsyncSession,
+    data_dir: Path,
+    issue: Issue,
+    manifest_key: str,
+    *,
+    original=None,
+    single_copy=False,
 ) -> None:
     """Record deliberate ownership transfer; callers own the surrounding transaction."""
     manifest = await valid_manifest(db, data_dir, manifest_key, {})
@@ -193,6 +224,8 @@ async def register(
     if old.get("ref") != identity(issue):
         old = {}
     keys = old.get("manifests", [])
+    if single_copy:
+        old = {**old, "single_copy": True}
     if original:
         old = {**old, "original": original}
     await put(
@@ -240,7 +273,7 @@ async def reconcile(db: AsyncSession, data_dir: Path) -> int:
             or issue.status == IssueStatus.DOWNLOADING
         ):
             continue
-        if "original" not in row.value:
+        if "original" not in row.value and not row.value.get("single_copy"):
             if legacy is None:
                 legacy = await _legacy_backups(db)
             if issue_id in legacy:
@@ -252,7 +285,7 @@ async def reconcile(db: AsyncSession, data_dir: Path) -> int:
                 ):
                     row.value = {**row.value, "original": backup}
         valid = False
-        for key in row.value.get("manifests", []):
+        for key in reversed(row.value.get("manifests", [])):
             if membership(await valid_manifest(db, data_dir, key, cache), issue):
                 valid = True
                 break

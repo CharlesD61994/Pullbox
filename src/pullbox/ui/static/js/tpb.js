@@ -30,7 +30,7 @@ function tpbPreferences() {
     },
     async saveTPB() {
       const warning = this.options.in_place ?
-        "Enable in-place publication? Complete TPBs can replace individual files after verified backups. TPBs Only also moves uncollected issues to private recovery storage. Pullbox publishes in the background. No other application may write to the comics library." :
+        "Enable in-place publication? Once every page is verified, new indexed TPBs replace the original issue archives. Only the TPB remains. Issues Only reconstructs CBZs, which can differ from the originals. Keep an external backup. TPBs Only also moves uncollected issues to private recovery storage. Pullbox publishes in the background. No other application may write to the comics library." :
         "Apply TPB settings? Changes can replace or retire managed reader copies. Previously transferred issues remain in their TPBs until restored.";
       if (!confirm(warning)) return;
       try {

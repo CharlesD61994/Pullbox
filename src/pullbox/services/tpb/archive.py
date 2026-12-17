@@ -3,12 +3,14 @@
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO
@@ -156,26 +158,105 @@ def pages(reader: ArchiveReader) -> list[str]:
     return [originals[n] for n in ordered]
 
 
+@dataclass(frozen=True)
+class CollectedIssue:
+    """Read a published issue in place without materializing another archive."""
+
+    path: Path
+    entry: Record
+    sha256: str
+
+
+INDEX = "Pullbox.json"
+
+
+def index_bytes(memberships: list[Record], cover_pages: int) -> bytes:
+    return json.dumps(
+        {"version": 1, "cover_pages": cover_pages, "issues": memberships},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
+
+
+def read_page(source: ZipFile, page: Record, position: int) -> bytes:
+    member = page["member"]
+    if not re.fullmatch(r"[0-9]{6}[.][a-z0-9]+", member) or int(member.split(".")[0]) != position:
+        raise ValueError("Invalid issue page mapping")
+    with source.open(member) as stream:
+        data = stream.read(PAGE_LIMIT + 1)
+    if len(data) > PAGE_LIMIT or hashlib.sha256(data).hexdigest() != page["sha256"]:
+        raise ValueError("Recovered page checksum mismatch")
+    return data
+
+
+def issue_xml(entry: Record) -> bytes | None:
+    if entry["comicinfo"] is None:
+        return None
+    xml = base64.b64decode(entry["comicinfo"], validate=True)
+    if len(xml) > METADATA_LIMIT:
+        raise ValueError("Issue metadata exceeds safety limit")
+    return xml
+
+
+def verify_disassembly(path: Path, manifest: Record) -> None:
+    """Prove that every original page can be read from the actual destination."""
+    if checksum(path) != manifest["sha256"] or not manifest.get("indexed"):
+        raise ValueError("No verified disassembly index")
+    before = stamp(path)
+    entries, covers = manifest["issues"], manifest["cover_pages"]
+    cursor = covers + 1
+    with ZipFile(path) as source:
+        expected = index_bytes(entries, covers)
+        if source.getinfo(INDEX).file_size != len(expected) or source.read(INDEX) != expected:
+            raise ValueError("Embedded issue index differs from the assembly manifest")
+        if len(source.namelist()) != manifest["page_count"] + 2:
+            raise ValueError("Unexpected TPB members")
+        for entry in entries:
+            pages = entry["pages"]
+            if (
+                not entry["complete"]
+                or not pages
+                or len(pages) != entry["original_count"]
+                or entry["first_page"] != cursor
+                or entry["last_page"] != cursor + len(pages) - 1
+            ):
+                raise ValueError("Incomplete or overlapping issue ranges")
+            issue_xml(entry)
+            for page in pages:
+                read_page(source, page, cursor)
+                cursor += 1
+        if cursor != manifest["page_count"] + 1 or stamp(path) != before:
+            raise ValueError("Incomplete or changed TPB")
+
+
 def assemble(
     root: Path,
     series: str,
     book: Record,
-    sources: list[Path],
+    sources: list[Path | CollectedIssue],
     refs: list[str],
     cover: str,
     prefs: Preferences,
     progress: Callable[[int], None] = lambda i: None,
     *,
     manifest: Record | None = None,
+    published: Path | None = None,
 ) -> str:
     if len(sources) != len(book["issues"]) or not sources or book["confidence"] == "estimated":
         raise ValueError("Incomplete or estimated mapping")
-    original = [stamp(p) for p in sources]
-    if len({tuple(x[:2]) for x in original}) != len(original):
+    paths = [s.path if isinstance(s, CollectedIssue) else s for s in sources]
+    original = [stamp(p) for p in paths]
+    identities = {
+        (*info[:2], s.entry["ref"]["issue_id"] if isinstance(s, CollectedIssue) else None)
+        for info, s in zip(original, sources, strict=True)
+    }
+    if len(identities) != len(original):
         raise ValueError("More than one issue points to the same file.")
     expected: list[tuple[str, bytes]] = []
     memberships: list[Record] = []
     size = 0
+    indexed = prefs.in_place and manifest is not None
 
     def append(archive: ZipFile, data: bytes, suffix: str) -> None:
         nonlocal size
@@ -203,6 +284,33 @@ def assemble(
                     raise ValueError("Cover cache changed")
                 append(z, image.read_bytes(), image.suffix)
             for i, source in enumerate(sources):
+                if isinstance(source, CollectedIssue):
+                    entry = source.entry
+                    if (
+                        checksum(source.path) != source.sha256
+                        or not entry["complete"]
+                        or entry["ref"]["issue_id"] != book["issues"][i]["issue_id"]
+                    ):
+                        raise ValueError("Published source changed")
+                    first = len(expected)
+                    with ZipFile(source.path) as volume:
+                        for offset, page in enumerate(entry["pages"]):
+                            data = read_page(volume, page, entry["first_page"] + offset)
+                            append(z, data, Path(page["member"]).suffix)
+                    memberships.append(
+                        {
+                            **entry,
+                            "ref": book["issues"][i],
+                            "label": refs[i],
+                            "first_page": first + 1,
+                            "last_page": len(expected),
+                            "pages": [
+                                dict(member=n, sha256=sha.hex()) for n, sha in expected[first:]
+                            ],
+                        }
+                    )
+                    progress(i + 1)
+                    continue
                 reader = ArchiveReader(source)
                 names = pages(reader)
                 original_count = len(names)
@@ -219,6 +327,11 @@ def assemble(
                         and m.name.replace(chr(92), "/").split("/")[-1].casefold()
                         == "comicinfo.xml"
                     ]
+                    if indexed:
+                        # Do not discard sidecars, hidden pages or extra ComicInfo files.
+                        regular = [m.name for m in reader.list_members() if m.is_regular_file]
+                        if len(candidates) > 1 or sorted(regular) != sorted(names + candidates):
+                            indexed = False
                     if candidates:
                         source_metadata = base64.b64encode(
                             reader.read_file(
@@ -251,19 +364,20 @@ def assemble(
                             last_page=len(expected),
                             complete=len(names) == original_count,
                             comicinfo=source_metadata,
-                            pages=[
-                                dict(member=n, sha256=sha.hex())
-                                for n, sha in expected[first:]
-                            ],
+                            pages=[dict(member=n, sha256=sha.hex()) for n, sha in expected[first:]],
                         )
                     )
                 progress(i + 1)
             xml = metadata(series, book, refs, len(expected), bool(cover))
+            if indexed:
+                z.writestr(ZipInfo(INDEX), index_bytes(memberships, int(bool(cover))))
             z.writestr(ZipInfo("ComicInfo.xml"), xml)
         out.flush()
         with ZipFile(path) as z:
             if (
-                z.namelist() != [n for n, _ in expected] + ["ComicInfo.xml"]
+                z.namelist()
+                != [n for n, _ in expected] + ([INDEX] if indexed else []) + ["ComicInfo.xml"]
+                or (indexed and z.read(INDEX) != index_bytes(memberships, int(bool(cover))))
                 or z.read("ComicInfo.xml") != xml
             ):
                 raise ValueError("Archive verification failed")
@@ -271,12 +385,17 @@ def assemble(
             for name, sha in expected:
                 if hashlib.sha256(z.read(name)).digest() != sha:
                     raise ValueError("Page verification failed")
-        if original != [stamp(p) for p in sources]:
+        if original != [stamp(p) for p in paths]:
             raise ValueError("Source changed during assembly. Retry.")
-        name = install(root, path, out, ".cbz")
+        if published and checksum(path) == checksum(published):
+            # An explicit rebuild can produce exactly the already published file.
+            name = checksum(published) + ".cbz"
+        else:
+            name = install(root, path, out, ".cbz")
         if manifest is not None:
             manifest.update(
                 schema_version=1,
+                indexed=indexed,
                 archive=name,
                 sha256=Path(name).stem,
                 volume=book["volume"],
@@ -297,14 +416,20 @@ def verified_archive(root: Path, manifest: Record) -> Path:
         or manifest.get("archive") != sha + ".cbz"
     ):
         raise ValueError("Invalid TPB membership manifest")
-    path = safe(root, manifest["archive"])
+    path = (
+        Path(manifest["_published"])
+        if "_published" in manifest
+        else safe(root, manifest["archive"])
+    )
     if checksum(path) != sha:
         raise ValueError("TPB checksum mismatch")
     return path
 
 
-def recover_issue(root: Path, manifest: Record, issue_id: int) -> Path:
-    """Recreate a complete issue's reading pages and ComicInfo in private staging.
+def recover_issue(
+    root: Path, manifest: Record, issue_id: int, *, destination: Path | None = None
+) -> Path:
+    """Recreate a complete issue's pages and ComicInfo in a new CBZ.
 
     This is a new CBZ, not a byte-for-byte copy of the original archive.
     No original or published file is changed.
@@ -325,31 +450,37 @@ def recover_issue(root: Path, manifest: Record, issue_id: int) -> Path:
         or last > manifest["page_count"]
     ):
         raise ValueError("Issue pages are incomplete")
-    recovered = safe(root, "recovered")
+    recovered = destination.parent if destination else safe(root, "recovered")
     before = stamp(path)
     with temporary(recovered) as (temp, out):
         with ZipFile(path) as source, ZipFile(out, "w", allowZip64=True) as target:
             for i, page in enumerate(pages):
                 member = page["member"]
-                if (
-                    not re.fullmatch(r"[0-9]{6}[.][a-z0-9]+", member)
-                    or int(member.split(".", 1)[0]) != first + i
-                ):
-                    raise ValueError("Invalid issue page mapping")
-                with source.open(member) as stream:
-                    data = stream.read(PAGE_LIMIT + 1)
-                if len(data) > PAGE_LIMIT or hashlib.sha256(data).hexdigest() != page["sha256"]:
-                    raise ValueError("Recovered page checksum mismatch")
+                data = read_page(source, page, first + i)
                 target.writestr(ZipInfo(f"{i + 1:06d}{Path(member).suffix}"), data)
-            if entry["comicinfo"] is not None:
-                xml = base64.b64decode(entry["comicinfo"], validate=True)
-                if len(xml) > METADATA_LIMIT:
-                    raise ValueError("Issue metadata exceeds safety limit")
+            xml = issue_xml(entry)
+            if xml is not None:
                 target.writestr(ZipInfo("ComicInfo.xml"), xml)
         out.flush()
         with ZipFile(temp) as result:
-            if result.testzip() is not None:
+            if len(result.namelist()) != len(pages) + int(xml is not None):
                 raise ValueError("Recovered archive verification failed")
+            for i, page in enumerate(pages, 1):
+                name = f"{i:06d}{Path(page['member']).suffix}"
+                read_page(result, {**page, "member": name}, i)
+            if xml is not None and result.read("ComicInfo.xml") != xml:
+                raise ValueError("Recovered metadata verification failed")
         if stamp(path) != before or checksum(path) != manifest["sha256"]:
             raise ValueError("TPB changed during recovery")
+        if destination is not None:
+            os.fsync(out.fileno())
+            expected = checksum(temp)
+            try:
+                os.link(temp, destination)
+            except FileExistsError:
+                if checksum(destination) != expected:
+                    raise ValueError("Restoration destination contains another file") from None
+            if checksum(destination) != expected:
+                raise ValueError("Reconstructed issue failed verification")
+            return destination
         return safe(recovered, install(recovered, temp, out, ".cbz"))

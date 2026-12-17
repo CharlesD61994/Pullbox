@@ -78,7 +78,7 @@
     <template x-if="review">
       <div class="tp-stack">
         <p x-text="'Review all '+review.books.length+' TPBs in this series.'"></p>
-        <p>This will replace the series map. Changed volumes need reassembly. Obsolete reader copies will be retired. Original files stay in place.</p>
+        <p>This will replace the series map. Changed volumes need reassembly. If in-place publication is enabled, verified TPBs can replace and delete the individual archives.</p>
         <template x-for="b in review.books">
           <article class="tp-card">
             <h3 x-text="'TPB '+b.volume+' · '+b.title+' · '+b.confidence"></h3>

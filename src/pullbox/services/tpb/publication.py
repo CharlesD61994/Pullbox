@@ -20,7 +20,7 @@ from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import checksum, recover_issue, safe, stamp, temporary
 from .maps import Preferences, Record, build_key, digest, put, state
-from .ownership import manifest_root, verified_sources
+from .ownership import manifest_root, valid_manifest, verified_sources
 
 
 def title(name: str) -> str:
@@ -74,8 +74,15 @@ async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSett
                 continue
             file = value["file"]
             path = safe(settings.data_dir / value["staging"], file)
+            if not path.exists():
+                manifest = await valid_manifest(
+                    db, settings.data_dir, value.get("manifest", ""), {}
+                )
+                if "_published" in manifest:
+                    path = Path(manifest["_published"])
             folder = f"{title(name)} ({sid}) - TPBs"
-            wanted[f"{folder}/TPB {b['volume']:04d} - {title(b['title'])}.cbz"] = (path, path.stem)
+            relative = f"{folder}/TPB {b['volume']:04d} - {title(b['title'])}.cbz"
+            wanted[relative] = (path, Path(file).stem)
             collected.update(r["issue_id"] for r in b["issues"])
     if prefs.mode in {"issues", "latest"} or set(modes.values()) & {"issues", "latest"}:
         rows = await db.execute(

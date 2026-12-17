@@ -92,7 +92,7 @@ class LibraryAdmissionMiddleware:
                     and path.endswith("/stream")
                 )
                 or path.startswith("/static/")
-                or (path.startswith("/api/v1/tpb/") and not path.endswith("/preview"))
+                or (path.startswith("/api/v1/tpb/") and not path.endswith(("/preview", "/cbz")))
             )
         ):
             await self.app(scope, receive, send)

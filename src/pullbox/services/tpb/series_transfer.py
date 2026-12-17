@@ -71,6 +71,7 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
                     "token": review["token"],
                     "destination": review["destination"],
                     "issue_count": len(review["sources"]),
+                    **({"single_copy": True} if review.get("single_copy") else {}),
                 }
             )
     actions.extend(await parking.actions(db, settings, sid, mode, collected, blocked))
