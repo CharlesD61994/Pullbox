@@ -297,3 +297,128 @@ async def test_worker_wakes_only_after_import_commit(library):
             (await db.get(Issue, 5)).status = IssueStatus.OWNED
             await db.commit()
             await asyncio.wait_for(wake.wait(), timeout=2)
+
+
+async def test_komga_only_scans_after_successful_change(library, httpx_mock):
+    factory, settings = library
+    settings = settings.model_copy(
+        update=dict(
+            tpb_komga_url="https://komga.test", tpb_komga_key="fixture", tpb_komga_library="abc"
+        )
+    )
+    assert "tpb_komga_key" not in settings.model_dump()
+    httpx_mock.add_response(
+        url="https://komga.test/api/v1/libraries/abc/scan",
+        method="POST",
+        match_headers={"X-API-Key": "fixture"},
+        status_code=202,
+    )
+    opts = Preferences(enabled=True, mode="issues", komga=True)
+    await publication.sync_reader(factory, opts, settings)
+    await publication.sync_reader(factory, opts, settings)
+    assert len(httpx_mock.get_requests()) == 1
+
+
+async def test_existing_tpb_cover_against_isbn(library, httpx_mock):
+    factory, settings = library
+    async with factory() as db:
+        (await db.get(Issue, 4)).issue_type = IssueType.TPB
+        await db.commit()
+    b = book(101, collection_cv=104, publisher="Example", published="2020-01-01").model_dump(
+        mode="json"
+    )
+    with zipfile.ZipFile(settings.library_root / "4.cbz", "w") as z:
+        z.writestr("1.png", image(77, 800))
+    httpx_mock.add_response(
+        json={
+            "title": "Series 1 Vol. 1 Origins",
+            "isbn_13": [ISBN],
+            "publishers": ["Example"],
+            "publish_date": "2020",
+            "languages": [{"key": "/languages/eng"}],
+            "physical_format": "Paperback",
+        }
+    )
+    httpx_mock.add_response(content=image(77, 800))
+    result = await covers.discover(factory, settings.data_dir / "tpb", "Series 1", b)
+    assert result["status"] == "Existing cover verified"
+    assert result["provider"] == "Existing collection"
+
+
+async def test_pending_replacement_never_strips_original_art(library):
+    factory, settings = library
+    root = settings.data_dir / "tpb"
+    async with factory() as db:
+        b = await save(db, settings, book(101))
+        first = covers.candidate(root, image(50, 800), "Open Library", "Official cover verified")
+        key = edition_key(1, b)
+        await put(db, key, {**first, "staging": "tpb"})
+        await put(db, "settings", Preferences(enabled=True, automatic=True).model_dump())
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        before = await state(db, build_key(1, b))
+        assert before["cover"] == first["file"]
+        next_art = covers.candidate(root, image(60, 800), "Upload")
+        pending = covers.preview(await state(db, key), {**next_art, "staging": "tpb"})
+        await put(db, key, pending)
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        assert await state(db, build_key(1, b)) == before
+        with pytest.raises(HTTPException):
+            await actions(
+                1,
+                Action(action="approve", volume=1, revision=1, file=first["file"]),
+                None,
+                db,
+                REQUEST,
+            )
+        await actions(
+            1,
+            Action(action="approve", volume=1, revision=1, file=next_art["file"]),
+            None,
+            db,
+            REQUEST,
+        )
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        after = await state(db, build_key(1, b))
+        assert after["file"] != before["file"]
+        with zipfile.ZipFile(root / after["file"]) as z:
+            assert z.read("000001.png") == image(60, 800)
+            assert len(z.namelist()) == 4
+
+
+async def test_rate_limit_honored_across_jobs(tmp_path, httpx_mock, monkeypatch):
+    monkeypatch.setattr(covers, "_cooldown", {})
+    httpx_mock.add_response(status_code=429, headers={"Retry-After": "90"})
+    for _ in range(2):
+        result = await covers.discover(
+            None, tmp_path, "Series", book(101).model_dump(), "https://www.dc.com/example.jpg"
+        )
+        assert result["status"] == "Rate limited"
+    assert len(httpx_mock.get_requests()) == 1
+
+
+async def test_per_series_override_and_estimate_guard(library):
+    factory, settings = library
+    async with factory() as db:
+        b = await save(db, settings, book(101, confidence="estimated"), mode="issues")
+        await put(
+            db, "settings", Preferences(enabled=True, mode="tpbs", automatic=True).model_dump()
+        )
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    assert len(list((settings.tpb_reader_root / "live").rglob("*.cbz"))) == 2
+    async with factory() as db:
+        assert not await state(db, build_key(1, b))
+
+
+def test_symlink_escape_and_reader_root_guard(tmp_path):
+    dest = tmp_path / "live"
+    dest.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError):
+        archive.safe(tmp_path, "live/test.cbz")
+    with pytest.raises(ValueError):
+        archive.safe(tmp_path, "../elsewhere.cbz")

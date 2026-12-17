@@ -3,7 +3,6 @@
 import hashlib
 import io
 import os
-import re
 import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager, nullcontext
@@ -14,12 +13,15 @@ from PIL import Image
 
 from pullbox.core.archive import ArchiveReader
 from pullbox.core.file_safety import has_archive_member_path_traversal
+from pullbox.core.page_sources import ReaderResourceLimits, detect_comic_format
+from pullbox.core.page_sources.archive import validate_archive_members
+from pullbox.core.page_sources.base import media_type_for_name
 from pullbox.utilities.comicinfo import generate_comicinfo_xml
 
 from .maps import Preferences
 
 PAGE_LIMIT = 64 * 1024**2
-IMAGES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".tif", ".tiff", ".bmp", ".avif"}
+LIMITS = ReaderResourceLimits(max_page_bytes=PAGE_LIMIT, max_image_pixels=50_000_000)
 
 
 def stamp(path: Path):
@@ -106,29 +108,33 @@ def metadata(series, book, refs, count, covered):
     return ET.tostring(xml, encoding="utf-8", xml_declaration=True)
 
 
-def natural(name):
-    return [int(x) if x.isdigit() else x.casefold() for x in re.split(r"([0-9]+)", name)]
-
-
 def pages(reader):
+    if detect_comic_format(reader.path).value != reader.format:
+        raise ValueError("Archive format mismatch")
     members = reader.list_members()
-    if len(members) > 15000 or sum(m.size for m in members) > 4 * 1024**3:
-        raise ValueError("Archive exceeds issue limits")
-    names = []
+    if len(members) > LIMITS.max_entries:
+        raise ValueError("Too many archive members")
+    originals = {}
     for m in members:
         if m.is_link or has_archive_member_path_traversal(m.name):
             raise ValueError("Unsafe archive member")
-        if not m.is_regular_file or "__MACOSX" in m.name or Path(m.name).name.startswith("."):
+        normalized = m.name.replace(chr(92), "/")
+        if not m.is_regular_file or any(
+            part.startswith(".") or part == "__MACOSX" for part in normalized.split("/")
+        ):
             continue
-        if Path(m.name).suffix.lower() in IMAGES:
-            if not 0 < m.size <= PAGE_LIMIT:
+        if media_type_for_name(normalized):
+            if not 0 < m.size <= LIMITS.max_page_bytes:
                 raise ValueError("Invalid page size")
-            names.append(m.name)
+            if normalized in originals:
+                raise ValueError("Duplicate page names")
+            originals[normalized] = m.name
         elif Path(m.name).suffix.lower() not in {".xml", ".txt", ".nfo", ".json", ".db", ".ini"}:
             raise ValueError(f"Unsupported member: {m.name[:80]}")
-    if not names or len(names) != len(set(names)):
-        raise ValueError("No readable pages or duplicate filenames")
-    return sorted(names, key=lambda n: (natural(n), n))
+    ordered = validate_archive_members(members, LIMITS)
+    if not ordered or len(ordered) != len(originals):
+        raise ValueError("No readable pages or ambiguous filenames")
+    return [originals[n] for n in ordered]
 
 
 def assemble(
@@ -155,7 +161,9 @@ def assemble(
         if size > 16 * 1024**3 or len(expected) >= 30000:
             raise ValueError("TPB exceeds safety budget")
         with Image.open(io.BytesIO(data)) as im:
-            if im.width * im.height > 50000000:
+            if im.format != Image.registered_extensions().get(suffix):
+                raise ValueError("Page extension disagrees with image format")
+            if im.width * im.height > LIMITS.max_image_pixels:
                 raise ValueError("Oversized page")
             if prefs.verify_pages:
                 im.load()
