@@ -1,0 +1,13 @@
+--- a/src/posix/net.cpp
++++ b/src/posix/net.cpp
+@@ -312,7 +312,7 @@
+     // safer to provide the mutexes even if they are not really needed.
+-    if (!CRYPTO_get_locking_callback() && !sslMutexes
++    if (CRYPTO_get_locking_callback() == nullptr && !sslMutexes
+ #if OPENSSL_VERSION_NUMBER >= 0x10000000  || defined (LIBRESSL_VERSION_NUMBER)
+-        && !CRYPTO_THREADID_get_callback())
++        && CRYPTO_THREADID_get_callback() == nullptr)
+ #else
+-        && !CRYPTO_get_id_callback())
++        && CRYPTO_get_id_callback() == nullptr)
+ #endif

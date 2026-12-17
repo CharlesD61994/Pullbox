@@ -44,13 +44,16 @@ RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certifica
     && ln -s libcryptopp.pc /usr/lib/pkgconfig/libcrypto++.pc \
     && pkg-config --modversion libcrypto++ libcurl sqlite3
 
+# musl defines C++ NULL as nullptr. Compare OpenSSL callbacks explicitly.
 RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
+    --mount=type=bind,source=docker/mega-musl.patch,target=/tmp/mega-musl.patch \
     --mount=type=bind,source=native/mega_bridge,target=/tmp/pullbox-mega-bridge \
     set -eu; \
     curl --retry 4 -fsSL "${MEGA_SDK_SOURCE_URL}" -o /tmp/mega-sdk.tar.gz; \
     echo "${MEGA_SDK_SOURCE_SHA256}  /tmp/mega-sdk.tar.gz" | sha256sum -c -; \
     mkdir -p /tmp/mega-sdk; \
     tar -xzf /tmp/mega-sdk.tar.gz -C /tmp/mega-sdk --strip-components=1; \
+    patch -d /tmp/mega-sdk -p1 < /tmp/mega-musl.patch; \
     rm /tmp/mega-sdk.tar.gz; \
     curl --retry 4 -fsSL "${UNRAR_SOURCE_URL}" -o /tmp/unrarsrc.tar.gz || \
         curl --retry 4 -fsSL "https://snapshot.debian.org/file/052f5a102c0ddb9fd1ca5627f54f3c83915dc3df" -o /tmp/unrarsrc.tar.gz; \
