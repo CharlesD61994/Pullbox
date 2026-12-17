@@ -55,3 +55,13 @@ def test_public_image_preserves_production_entrypoint_and_dependencies() -> None
     assert public.count("sha256sum -c -") == 2
     for required in ("7zip", "poppler-utils", "unrar", "pullbox-mega-bridge", "alembic/"):
         assert required in public
+
+
+def test_public_migrations_are_searchable_and_root_owned_on_docker_28() -> None:
+    runtime = (ROOT / "docker/Dockerfile.public").read_text().split("AS runtime\n", 1)[1]
+    # The old builder interprets u=rwX,go=rX as 0644 even on directories.
+    copy = runtime.index("COPY --chown=0:0 alembic/ /app/alembic/")
+    permissions = runtime[copy : runtime.index("USER 65532:65532")]
+    assert "find /app/alembic -type d -exec chmod 0755" in permissions
+    assert "find /app/alembic -type f -exec chmod 0644" in permissions
+    assert "--chmod=" not in permissions

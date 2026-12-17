@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import sqlite3
@@ -12,11 +13,17 @@ from pathlib import Path
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from PIL import Image
 
+from alembic import command
 from pullbox.app import STATIC_DIR
 from pullbox.services.tpb.archive import assemble, store
 from pullbox.services.tpb.maps import Book, Preferences, Ref
+
+PULLBOX_130 = "n5h6i7j8k901"
+DATABASE = Path("/data/pullbox.db")
 
 
 def check(ok: bool, message: str) -> None:
@@ -24,8 +31,58 @@ def check(ok: bool, message: str) -> None:
         raise SystemExit(message)
 
 
+def migration_config() -> Config:
+    return Config("/app/alembic/alembic.ini")
+
+
+def check_migration_files(manifest: str, public: bool) -> None:
+    """Check the checkout against the image before Alembic can obscure access errors."""
+    root = Path("/app/alembic")
+    for directory in (root.parent, root, root / "versions"):
+        check(os.access(directory, os.R_OK | os.X_OK), f"Cannot traverse {directory}")
+        if public:
+            check(not os.access(directory, os.W_OK), f"Writable directory: {directory}")
+    expected = set()
+    for line in manifest.splitlines():
+        digest, name = line.split("  ", 1)
+        path = Path("/app") / name
+        check(path.is_file() and not path.is_symlink(), f"Missing migration asset: {path}")
+        check(hashlib.sha256(path.read_bytes()).hexdigest() == digest, f"Changed asset: {path}")
+        if public:
+            check(not os.access(path, os.W_OK), f"Writable migration asset: {path}")
+        if path.parent == root / "versions" and path.suffix == ".py":
+            expected.add(path)
+    check(bool(expected) and expected == set((root / "versions").glob("*.py")), "Revision mismatch")
+    scripts = ScriptDirectory.from_config(migration_config())
+    loaded = {Path(revision.path) for revision in scripts.walk_revisions()}
+    check(loaded == expected, f"Unexpected Alembic revision set: {loaded ^ expected}")
+    print(f"UID/GID 65532:65532 read and loaded all {len(loaded)} migrations")
+
+
+def prepare_upgrade() -> None:
+    """Create a populated 1.3.0 database by applying its actual migration chain."""
+    check(not DATABASE.exists(), "Upgrade fixture needs an empty test volume")
+    command.upgrade(migration_config(), PULLBOX_130)
+    with sqlite3.connect(f"file:{DATABASE}?mode=rw", uri=True) as db:
+        check(
+            db.execute("SELECT version_num FROM alembic_version").fetchall() == [(PULLBOX_130,)],
+            "Unexpected starting revision",
+        )
+        db.execute(
+            "INSERT INTO series (id, title, sort_title, status, issue_count, monitored, "
+            "series_type, alternate_names, created_at, updated_at) VALUES "
+            "(42, 'Fixture', 'fixture', 'CONTINUING', 1, 1, 'STANDARD', '[]', "
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        db.execute(
+            "INSERT INTO issues (series_id, issue_number, issue_number_text, status, issue_type, "
+            "manual_skip, created_at, updated_at) VALUES "
+            "(42, 1, '1', 'SKIPPED', 'ANNUAL', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+    print(f"Prepared Pullbox 1.3.0 at {PULLBOX_130}")
+
+
 def check_runtime() -> None:
-    check(os.geteuid() == os.getegid() == 65532, "Unexpected runtime user or group")
     check(ssl.create_default_context().cert_store_stats()["x509_ca"] > 0, "Missing CA roots")
     ZoneInfo("America/Toronto")
     for directory in ("/data", "/downloads", "/imports", "/comics/.covers"):
@@ -53,14 +110,27 @@ def check_runtime() -> None:
         check((Path("/usr/share/licenses") / license_file).stat().st_size > 0, license_file)
 
 
-def check_migrations() -> None:
-    with sqlite3.connect("file:/data/pullbox.db?mode=ro", uri=True) as db:
+def check_migrations(upgraded: bool) -> None:
+    head = ScriptDirectory.from_config(migration_config()).get_current_head()
+    with sqlite3.connect(f"file:{DATABASE}?mode=ro", uri=True) as db:
         check(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity")
+        check(not db.execute("PRAGMA foreign_key_check").fetchall(), "SQLite foreign keys")
+        check(
+            db.execute("SELECT version_num FROM alembic_version").fetchall() == [(head,)],
+            "Database did not reach the packaged Alembic head",
+        )
         db.execute("SELECT id, revision, books, series_id FROM tpb_plans LIMIT 0")
         db.execute("SELECT id, revision, key, value FROM tpb_state LIMIT 0")
-        print(
-            "Alembic revision", db.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        )
+        if upgraded:
+            tracked = db.execute(
+                "SELECT s.title, s.monitored, i.issue_number_text, i.status, i.issue_type, "
+                "i.manual_skip FROM series s JOIN issues i ON s.id = i.series_id WHERE s.id=42"
+            ).fetchall()
+            check(
+                tracked == [("Fixture", 1, "1", "SKIPPED", "ANNUAL", 1)],
+                "Upgrade changed existing series or issue tracking",
+            )
+        print("Alembic revision", head)
 
 
 def png(color: str) -> bytes:
@@ -98,7 +168,12 @@ def check_assembly(restarted: bool) -> None:
 
 
 if __name__ == "__main__":
+    check(os.geteuid() == os.getegid() == 65532, "Unexpected runtime user or group")
+    if sys.argv[1] == "prepare":
+        check_migration_files(sys.argv[2], public=sys.argv[3] == "public")
+        prepare_upgrade()
+        sys.exit(0)
     check_runtime()
-    check_migrations()
+    check_migrations(sys.argv[1] == "upgrade")
     check_assembly(sys.argv[1] == "restart")
     print("Native tools, assets, SQLite and TPB assembly verified", sys.argv[1])

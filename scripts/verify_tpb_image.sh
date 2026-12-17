@@ -1,21 +1,40 @@
 #!/usr/bin/env bash
-# Run from the repository root. Only the new container and its anonymous volume are removed.
+# Run from the checkout root. All databases live on disposable Docker volumes.
 set -euo pipefail
 image=${1:?Specify the local image to verify}
-container=$(docker run --detach --network none --cap-drop ALL --security-opt no-new-privileges \
-    --health-interval 4s --health-start-period 60s \
-    -e PULLBOX_STARTUP_UPDATE_CHECK_ENABLED=false -e PULLBOX_LOG_LEVEL=WARNING "$image")
+isolation=(--network none --cap-drop ALL --security-opt no-new-privileges)
+container=
+legacy=$(docker volume create)
 cleanup() {
-    if [[ $? != 0 ]]; then
+    if [[ $? != 0 && -n "$container" ]]; then
         docker logs --tail 100 "$container" >&2 || true
     fi
-    docker rm --force --volumes "$container" >/dev/null
+    if [[ -n "$container" ]]; then
+        docker rm --force --volumes "$container" >/dev/null
+    fi
+    docker volume rm "$legacy" >/dev/null
 }
 trap cleanup EXIT
 
-for stage in initial restart; do
+# Read the tracked files on the host and compare them from inside the image as its
+# configured user. The test does not mount the checkout over the packaged scripts.
+manifest=$(git ls-files -z -- alembic/ | xargs -0 sha256sum)
+docker run --rm -i "${isolation[@]}" -v "$legacy:/data" --entrypoint python \
+    "$image" - prepare "$manifest" "${TPB_BASE:-public}" < scripts/verify_tpb_runtime.py
+
+for stage in initial restart upgrade; do
     if [[ "$stage" == restart ]]; then
         docker restart --time 30 "$container" >/dev/null
+    else
+        mounts=()
+        if [[ "$stage" == upgrade ]]; then
+            docker rm --force --volumes "$container" >/dev/null
+            container=
+            mounts=(-v "$legacy:/data")
+        fi
+        container=$(docker run --detach "${isolation[@]}" "${mounts[@]}" \
+            --health-interval 4s --health-start-period 60s \
+            -e PULLBOX_STARTUP_UPDATE_CHECK_ENABLED=false -e PULLBOX_LOG_LEVEL=WARNING "$image")
     fi
     for ((i=0; i<60; i++)); do
         status=$(docker inspect -f '{{.State.Status}} {{.State.Health.Status}}' "$container")

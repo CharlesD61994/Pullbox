@@ -34,7 +34,7 @@ Les deux contrôles SQLite doivent répondre `ok`. Tester une restauration sur u
 | Choix | Dockerfile | Prérequis |
 | --- | --- | --- |
 | DHI, recommandé si disponible | `docker/Dockerfile` du projet amont, inchangé | Accès authentifié à `dhi.io`, accès à RARLAB, GitHub, Debian et PyPI |
-| Public, valeur initiale des tâches TPB | `docker/Dockerfile.public` | Docker avec BuildKit récent (syntaxe Dockerfile 1.14 ou ultérieure pour les permissions symboliques), Docker Hub, GitHub, Debian et PyPI |
+| Public, valeur initiale des tâches TPB | `docker/Dockerfile.public` | Docker avec BuildKit, Docker Hub, GitHub, Debian et PyPI |
 
 Les deux chemins utilisent Python 3.14, les dépendances `.[prod]`, le pont MEGA compilé avec le même SDK, UnRAR, 7-Zip, Poppler, les certificats et fuseaux horaires. Ils conservent le démarrage Python, la migration Alembic, le contrôle de santé, le port 8585 et l’UID/GID 65532. La variante publique utilise Python slim Debian 13 épinglé par empreinte. Elle contient un shell et le gestionnaire de paquets Debian. Elle ne bénéficie pas de la réduction de surface et des garanties DHI. Elle installe les bibliothèques natives via APT pour les rendre identifiables par les scanners et réserve les écritures applicatives aux répertoires de données. Les compilateurs restent dans les étapes de construction.
 
@@ -89,6 +89,12 @@ TPB_BASE=public bash scripts/build_tpb_image.sh
 ```
 
 Le script affiche `Verified pullbox:<tag>`. Il ne publie rien. Derrière un proxy TLS d’entreprise, la variante publique accepte `BUILD_CA_FILE=/chemin/ca-bundle.pem` avant la commande. Utiliser un bundle complet d’autorités publiques et privées de confiance sans clé privée. Docker doit aussi faire confiance au registre de la base. Le secret BuildKit est temporaire. Ne pas désactiver TLS. Pour reproduire le contrôle de sécurité, installer le scanner avec `bash scripts/install_ci_tool.sh grype` puis lancer `.cache/tools/grype docker:pullbox:<tag> --config .grype.yaml --fail-on high` en remplaçant `<tag>`.
+
+### Contrôler les migrations de l’image publique
+
+Lors du [run Docker Validate nº 2](https://github.com/CharlesD61994/Pullbox/actions/runs/50102357540), Docker 28.0.4 a copié les fichiers avec une expression symbolique qui retirait le droit de traversée de `versions/`. Alembic pouvait lister le premier nom mais ne pouvait pas ouvrir le script. L’image publique définit maintenant les répertoires d’Alembic en `0755` et les fichiers en `0644`, sous `root:root`. Aucun changement de droits dans les volumes persistants.
+
+Pour contrôler une image déjà construite, depuis la racine du dépôt correspondant à son commit, lancer `bash scripts/verify_tpb_image.sh pullbox:<tag>` avec le tag local. Le contrôle compare les empreintes SHA-256 des fichiers suivis dans `alembic/` au contenu de l’image sous son utilisateur configuré. Il charge toutes les révisions, teste une création de base et un redémarrage, puis utilise un second volume Docker temporaire préparé par Alembic jusqu’à la révision 1.3.0 `n5h6i7j8k901`. Le démarrage normal doit conserver la série surveillée et le numéro annuel ignoré, et atteindre la tête de migration. Aucun montage de production n’est nécessaire.
 
 ### Déployer dans Coolify
 
@@ -190,11 +196,12 @@ Redéployer l’ancienne image et ses variables. Ne pas mélanger un fichier SQL
 
 ## Compte rendu de vérification
 
-L’image testée correspond à `78f19e6`. Les changements ultérieurs concernent les tests et le guide. Si la migration expérimentale du commit intermédiaire `dc7b528` a déjà été appliquée à une base de test, repartir de sa sauvegarde antérieure. Les tables TPB ont reçu entre-temps les identifiants et horodatages standard sous le même numéro de migration. Cette précaution ne concerne pas une installation Pullbox 1.3 d’origine.
+La correction des droits de l’image publique est dans `9ac0bca`. Les résultats des suites générales ci-dessous proviennent de la précédente validation du code applicatif. Si la migration expérimentale du commit intermédiaire `dc7b528` a déjà été appliquée à une base de test, repartir de sa sauvegarde antérieure. Les tables TPB ont reçu entre-temps les identifiants et horodatages standard sous le même numéro de migration. Cette précaution ne concerne pas une installation Pullbox 1.3 d’origine.
 
 | Contrôle | Résultat |
 | --- | --- |
-| Image publique | Construction Linux amd64, Python 3.14, 406 479 816 octets. Tag local `pullbox:tpb-1.3.0-public-78f19e69c7be`. Aucun tag GHCR publié. |
+| Image publique | Construction Linux amd64, Python 3.14, 406 360 055 octets. Tag local `pullbox:tpb-1.3.0-public-9ac0bca8d613`. Aucun tag GHCR publié. |
+| Migrations dans l’image | Les 106 révisions sont lisibles et chargées sous 65532:65532. Initialisation à neuf et mise à niveau depuis une base de test Pullbox 1.3.0 peuplée, avec conservation du suivi et du statut ignoré. |
 | Vérifications hors ligne | UID/GID 65532, Expat 2.11.0, CA, fuseaux, archives, Poppler, protocole MEGA, intégrité SQLite, migration `o6i7j8k9l012`, génération puis reconstruction du CBZ avec couverture après redémarrage. |
 | Tests HTTP sur l’image | 7 réussites. Empreinte SHA-256 du fichier `tpb.js` servi identique à celle de la branche. |
 | Suite hors navigateur sur Python 3.12 | 11 251 réussites sur deux lots, 14 ignorés, 1 échec attendu, 2 échecs sous charge, 1 avertissement SQLAlchemy de connexion non rendue au pool. Les deux modules concernés, transport HTTP et ordonnanceur, passent à la relance avec leurs délais d’origine, soit 68 réussites. |
@@ -207,6 +214,6 @@ L’image testée correspond à `78f19e6`. Les changements ultérieurs concernen
 
 Les relances recouvrent des tests de la suite générale. Aucun échec persistant observé. Les tests hors navigateur et Chromium ont nécessité des relances ciblées. Les navigateurs Playwright ont été extraits de couches Browserless dont les empreintes ont été vérifiées, le CDN Playwright étant inaccessible.
 
-Le commit du build et son tag local identifient l’essai. Utiliser le tag réellement indiqué dans le résumé GitHub Actions pour un déploiement GHCR. Lors de la vérification, l’API du fork listait zéro workflow enregistré malgré la présence des fichiers sur `main`. Les permissions de l’intégration ne permettaient pas de lire le réglage Actions du dépôt. Vérifier l’activation dans l’onglet **Actions** avant le premier lancement.
+Le commit du build et son tag local identifient l’essai. Utiliser le tag réellement indiqué dans le résumé GitHub Actions pour un déploiement GHCR.
 
 Le contrôle de débordement du menu **Colon Replacement** échouait aussi sur la version amont `ff8ebd5`. Le test attend désormais l’affichage des exemples de nommage et centre le bouton, pour exercer l’ouverture vers le bas avant de mesurer le menu. Les assertions et le comportement de l’application sont conservés. Le test du convertisseur compare maintenant les styles calculés à un élément de référence CSS. Chromium 160 renvoie `flow-end` pour la déclaration `justify-content: flex-end`.
