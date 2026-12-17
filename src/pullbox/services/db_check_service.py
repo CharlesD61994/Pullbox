@@ -315,7 +315,11 @@ async def register_stale_library_file(
     file_path_str: str,
 ) -> dict[str, Any] | None:
     """Register a stale library file or describe why it could not be resolved."""
+    from pullbox.services.tpb.scan_guard import reserved_paths
+
     file_path = Path(file_path_str)
+    if file_path.absolute() in await reserved_paths(session):
+        return None
     if not file_path.exists():
         return {
             "file_path": file_path_str,

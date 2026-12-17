@@ -603,6 +603,9 @@ async def db_check_preview(
     if "stale" in checks and body.library_root:
         known_paths_result = await session.execute(select(LibraryFile.file_path))
         known_paths = {row[0] for row in known_paths_result.all()}
+        from pullbox.services.tpb.scan_guard import reserved_paths
+
+        known_paths.update(str(path) for path in await reserved_paths(session))
         scan_root = await _resolve_enabled_library_scan_root(session, body.library_root)
         stale_files = detect_stale_files(scan_root, known_paths)
         for idx, stale in enumerate(stale_files, start=1):

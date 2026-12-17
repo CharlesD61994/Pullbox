@@ -200,8 +200,9 @@ class _SpoolBucket:
 class _ScanInventorySpool:
     """Private disk-backed inventory containing root-relative paths only."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, excluded_paths: frozenset[Path] = frozenset()) -> None:
         self._root = root
+        self._excluded_paths = excluded_paths
         self._temporary_directory = tempfile.TemporaryDirectory(prefix="pullbox-scan-")
         self._directory_path = Path(self._temporary_directory.name)
         self._directory_path.chmod(0o700)
@@ -275,7 +276,10 @@ class _ScanInventorySpool:
                     if index % 128 == 0 and cancellation_event.is_set():
                         break
                     file_path = dirpath / filename
-                    if not _is_scan_candidate_file(file_path, extensions):
+                    if (
+                        file_path in self._excluded_paths
+                        or not _is_scan_candidate_file(file_path, extensions)
+                    ):
                         continue
                     relative_path = file_path.relative_to(self._root).as_posix()
                     _validate_spool_path_text(relative_path)
@@ -661,6 +665,7 @@ class CollectionScanner:
         cancellation_check: Callable[[], Awaitable[None]] | None = None,
         extensions: frozenset[str] | None = None,
         source_layout: SourceLayoutSpec | None = None,
+        excluded_paths: frozenset[Path] = frozenset(),
     ) -> None:
         self._min_file_count = min_file_count
         self._max_sample_paths = max_sample_paths
@@ -669,6 +674,7 @@ class CollectionScanner:
         self._inventory_progress_callback = inventory_progress_callback
         self._cancellation_check = cancellation_check
         self._extensions = extensions or COMIC_EXTENSIONS
+        self._excluded_paths = excluded_paths
         self._source_layout = resolve_source_layout_spec(source_layout or SourceLayoutSpec())
         self._compiled_source_layout = (
             None
@@ -766,7 +772,7 @@ class CollectionScanner:
         log = logger.bind(scan_root=str(root))
         log.info("import_scan_started")
         cancellation_bridge = _CancellationBridge(self._cancellation_check)
-        spool = _ScanInventorySpool(root)
+        spool = _ScanInventorySpool(root, self._excluded_paths)
         try:
             build_result = await self._build_spooled_inventory(spool, cancellation_bridge)
             self._retained_inventory_path_high_water = max(
@@ -1052,7 +1058,11 @@ class CollectionScanner:
         dir_files: dict[Path, list[Path]] = {}
         for fp_str in file_paths:
             fp = Path(fp_str)
-            if fp.exists() and fp.is_file() and _is_scan_candidate_file(fp, self._extensions):
+            if (
+                fp.absolute() not in self._excluded_paths
+                and fp.exists() and fp.is_file()
+                and _is_scan_candidate_file(fp, self._extensions)
+            ):
                 dir_files.setdefault(fp.parent, []).append(fp)
 
         comicinfo_sem = asyncio.Semaphore(ARCHIVE_READ_CONCURRENCY)
@@ -1754,7 +1764,10 @@ class CollectionScanner:
                     and cancellation_event.is_set()
                 ):
                     break
-                if _is_scan_candidate_file(dirpath / fname, self._extensions):
+                if (
+                    dirpath / fname not in self._excluded_paths
+                    and _is_scan_candidate_file(dirpath / fname, self._extensions)
+                ):
                     file_count += 1
             if cancellation_event is not None and cancellation_event.is_set():
                 break

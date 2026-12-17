@@ -1068,6 +1068,9 @@ async def _scan_collection_discovered_series(
         )
         await session.commit()
 
+    from pullbox.services.tpb.scan_guard import reserved_paths
+
+    excluded = await reserved_paths(session)
     scanner = scanner_cls(
         min_file_count=job.min_files_per_series,
         progress_callback=capture_scan_totals,
@@ -1076,6 +1079,7 @@ async def _scan_collection_discovered_series(
         cancellation_check=check_scan_cancellation if raise_if_cancelled is not None else None,
         extensions=custom_exts,
         source_layout=SourceLayoutSpec.from_dict(dict(job.source_layout_snapshot or {})),
+        **({"excluded_paths": excluded} if excluded else {}),
     )
     file_paths_mode = list(job.selected_file_paths or [])
 

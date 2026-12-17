@@ -257,6 +257,46 @@ async def test_membership_recovery_rejects_incomplete_or_corrupt_tpb(library):
     assert original.read_bytes() == before
 
 
+async def test_published_tpb_reserved_from_native_discovery(library):
+    from pullbox.core.collection_scanner import CollectionScanner
+    from pullbox.services.db_check_service import register_stale_library_file
+    from pullbox.services.tpb import scan_guard, transfer
+    from pullbox.utilities.executors.db_check_cleanup import detect_stale_files
+
+    factory, settings = library
+    async with factory() as db:
+        await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        review = await transfer.preview(db, settings, 1, 1)
+        await transfer.stage(db, settings, 1, 1, review["token"])
+        dest = Path(review["destination"])
+        other = dest.with_name("Commercial TPB 99.cbz")
+        other.write_bytes(dest.read_bytes())
+        reserved = await scan_guard.reserved_paths(db)
+        assert reserved == frozenset({dest})
+        scanner = CollectionScanner(excluded_paths=reserved)
+        inventory = await scanner.inventory(settings.library_root)
+        assert inventory.file_count == 6
+        discovered = [series async for series in scanner.scan(settings.library_root)]
+        files = {f.file_path for series in discovered for f in series.files}
+        assert str(dest) not in files
+        assert str(other) in files
+        explicit = await scanner.scan_files([str(dest), str(other)], root_path=settings.library_root)
+        assert {f.file_path for series in explicit for f in series.files} == {str(other)}
+        known = {str(p) for p in reserved}
+        stale = detect_stale_files(settings.library_root, known)
+        assert str(dest) not in {x["path"] for x in stale}
+        assert str(other) in {x["path"] for x in stale}
+        assert await register_stale_library_file(db, file_path_str=str(dest)) is None
+        assert not await db.scalar(select(LibraryFile.id).where(LibraryFile.file_path == str(dest)))
+        # A corrupt reserved artifact still cannot become a new individual issue.
+        dest.write_bytes(b"corrupt")
+        assert await scan_guard.reserved_paths(db) == reserved
+        assert await register_stale_library_file(db, file_path_str=str(dest)) is None
+
+
 async def test_transfer_retirement_restart_and_exact_restore(library, monkeypatch):
     from pullbox.services.tpb import transfer
 
