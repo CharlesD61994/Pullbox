@@ -19,6 +19,16 @@ tag="tpb-$version-${TPB_BASE:-public}-${sha:0:12}"
 if [[ -n ${GITHUB_RUN_ID:-} ]]; then
     tag="$tag-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 fi
+if [[ ${TPB_METADATA_ONLY:-0} == 1 ]]; then
+    : "${GITHUB_OUTPUT:?Metadata mode requires GITHUB_OUTPUT}"
+    {
+        echo "tag=$tag"
+        echo "build_date=$(date -u +%FT%TZ)"
+        # Refresh package layers at least weekly. No private DHI cache export.
+        echo "cache_scope=pullbox-tpb-public-amd64-v1-$(date -u +%G-W%V)"
+    } >> "$GITHUB_OUTPUT"
+    exit 0
+fi
 extra=()
 if [[ -n ${BUILD_CA_FILE:-} ]]; then
     [[ "$dockerfile" == docker/Dockerfile.public ]] || exit 1

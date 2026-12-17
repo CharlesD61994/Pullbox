@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.mark.parametrize("publish", [False, True])
 def test_manual_tpb_channel(publish: bool) -> None:
     workflow = "docker-release" if publish else "docker-validate"
-    jobs = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_text())["jobs"]
+    config = yaml.safe_load((ROOT / f".github/workflows/{workflow}.yml").read_text())
+    jobs = config["jobs"]
     job = jobs["tpb-image"]
     gate = job["if"]
     assert gate.split(" && ") == [
@@ -19,31 +20,62 @@ def test_manual_tpb_channel(publish: bool) -> None:
         "github.ref == 'refs/heads/feature/tpb-assembly'",
         "github.repository == 'CharlesD61994/Pullbox'",
     ]
-    assert f"!({gate})" in jobs["build" if publish else "full_ci_check"]["if"]
+    quick = jobs["tpb-quick"]
+    assert job["needs"] == ["tpb-quick"]
+    assert quick["permissions"] == {"contents": "read"}
+    assert quick["runs-on"] == "ubuntu-24.04"
+    assert "tests/integration/test_tpb_assembly.py" in quick["steps"][-1]["run"]
+    assert "tests/unit/test_tpb_container.py" in quick["steps"][-1]["run"]
+    if publish:
+        assert quick["if"] == gate
+        assert f"!({gate})" in jobs["build"]["if"]
+    else:
+        assert quick["if"] == gate.replace(
+            "github.event_name == 'workflow_dispatch'",
+            "(github.event_name == 'workflow_dispatch' || github.event_name == 'push')",
+        )
+        assert f"!({quick['if']})" in jobs["full_ci_check"]["if"]
+        # PyYAML 1.1 parses the unquoted YAML key "on" as True.
+        triggers = config.get("on", config.get(True))
+        assert triggers["push"]["branches"] == ["feature/tpb-assembly"]
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["env"]["TPB_BASE"] == "${{ vars.TPB_BASE || 'public' }}"
-    checkout, dhi, build, scan, *publication = job["steps"]
+    steps = job["steps"]
+    checkout, dhi = steps[:2]
     assert checkout["with"]["persist-credentials"] is False
     assert dhi["if"] == "env.TPB_BASE == 'dhi'"
-    assert build["run"] == "bash scripts/build_tpb_image.sh"
+    build = next(step for step in steps if "docker/build-push-action@" in step.get("uses", ""))
+    assert build["if"] == "env.TPB_BASE == 'public'"
+    assert build["with"]["load"] is True and build["with"]["push"] is False
+    assert build["with"]["pull"] is True
+    assert "type=gha" in build["with"]["cache-from"]
+    assert "type=gha" in build["with"]["cache-to"]
+    verify = next(step for step in steps if "scripts/verify_tpb_image.sh" in step.get("run", ""))
+    assert verify["if"] == "env.TPB_BASE == 'public'"
+    assert any(
+        step.get("if") == "env.TPB_BASE == 'dhi'"
+        and step.get("run") == "bash scripts/build_tpb_image.sh"
+        for step in steps
+    )
+    scan = next(step for step in steps if "anchore/scan-action@" in step.get("uses", ""))
     assert scan["with"]["image"] == "pullbox:${{ steps.image.outputs.tag }}"
     assert scan["with"]["fail-build"] is True
     assert scan["with"]["severity-cutoff"] == "high"
     assert scan["with"].get("only-fixed", False) is False
     assert scan["with"]["config"] == ".grype.yaml"
-    assert all("continue-on-error" not in step for step in job["steps"])
+    assert all("continue-on-error" not in step for step in steps)
     if publish:
         assert job["permissions"] == {"contents": "read", "packages": "write"}
-        login, push = publication
+        login, push = steps[-2:]
         assert login["with"]["registry"] == "ghcr.io"
         assert login["with"]["password"] == "${{ secrets.GITHUB_TOKEN }}"
         assert push["env"]["PACKAGE"] == "ghcr.io/charlesd61994/pullbox-tpb"
         assert 'docker push "$PACKAGE:$TAG"' in push["run"]
         assert "latest" not in push["run"]
+        assert steps.index(scan) < steps.index(push)
     else:
         assert job["permissions"] == {"contents": "read"}
-        assert not publication
-
+        assert steps[-1] == scan
 
 def test_public_image_preserves_production_entrypoint_and_dependencies() -> None:
     upstream = (ROOT / "docker/Dockerfile").read_text()
