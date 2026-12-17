@@ -10,15 +10,18 @@ import ssl
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from PIL import Image
+from PIL import __version__ as pillow_version
 
 from alembic import command
 from pullbox.app import STATIC_DIR
+from pullbox.core.rar_backend import configure_rarfile_backend
 from pullbox.services.tpb.archive import assemble, store
 from pullbox.services.tpb.maps import Book, Preferences, Ref
 
@@ -80,6 +83,81 @@ def prepare_upgrade() -> None:
             "(42, 1, '1', 'SKIPPED', 'ANNUAL', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
         )
     print(f"Prepared Pullbox 1.3.0 at {PULLBOX_130}")
+
+
+def check_dependencies(public: bool) -> None:
+    check(int(pillow_version.split(".")[0]) >= 13, "Pillow security update missing")
+    if public:
+        # SQLite reports 3.54.1 for both the vulnerable r0 and patched r1.
+        subprocess.run(
+            [
+                "apk",
+                "--no-network",
+                "info",
+                "-e",
+                "busybox>=1.38.0-r13",
+                "sqlite-libs>=3.54.1-r1",
+                "libcurl>=8.24.0",
+                "7zip>=26.06",
+                "libexpat>=2.11.0",
+                "crypto++",
+                "poppler-utils",
+                "icu-data-full",
+            ],
+            check=True,
+            timeout=10,
+        )
+        # The Alpine backport has this literal in ash's new recursion guard.
+        # Check only the reviewed revision. Later builds get no Grype exception.
+        backport = subprocess.run(
+            ["apk", "--no-network", "info", "-e", "busybox=1.38.0-r13"],
+            check=False,
+            timeout=10,
+        )
+        check(backport.returncode in {0, 1}, "Cannot identify the installed BusyBox revision")
+        if backport.returncode == 0:
+            check(
+                b"function recursion limit exceeded" in Path("/bin/busybox").read_bytes(),
+                "Missing BusyBox CVE-2026-38755 backport",
+            )
+            print("Verified Alpine BusyBox 1.38.0-r13 ash recursion guard")
+        check(sqlite3.sqlite_version_info >= (3, 54, 1), "Unexpected SQLite runtime")
+    print("Pillow", pillow_version, "SQLite", sqlite3.sqlite_version)
+
+    # Exercise real file formats and codecs under the runtime UID without network access.
+    configure_rarfile_backend()
+    with TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+        page = png("blue")
+        (directory / "page.png").write_bytes(page)
+        subprocess.run(
+            ["7z", "a", "-t7z", "book.cb7", "page.png"],
+            cwd=directory,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        result = subprocess.run(
+            ["7z", "x", "-so", "book.cb7", "page.png"],
+            cwd=directory,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        check(result.stdout == page, "7-Zip changed the test page")
+        with Image.open(io.BytesIO(page)) as source:
+            source.save(directory / "page.pdf", "PDF")
+        subprocess.run(
+            ["pdftoppm", "-singlefile", "-png", "-r", "72", "page.pdf", "render"],
+            cwd=directory,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        with Image.open(directory / "render.png") as rendered:
+            rendered.load()
+            check(rendered.size == (100, 150), "Incorrect PDF render dimensions")
+    print("UnRAR, CB7 and PDF rendering verified")
 
 
 def check_runtime() -> None:
@@ -171,6 +249,7 @@ if __name__ == "__main__":
     check(os.geteuid() == os.getegid() == 65532, "Unexpected runtime user or group")
     if sys.argv[1] == "prepare":
         check_migration_files(sys.argv[2], public=sys.argv[3] == "public")
+        check_dependencies(sys.argv[3] == "public")
         prepare_upgrade()
         sys.exit(0)
     check_runtime()

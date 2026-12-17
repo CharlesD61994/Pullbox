@@ -6,7 +6,7 @@ FROM python:3.14-alpine3.25@sha256:f7fe79c2ed17558835aaeeaa1a5236a14834ce5341bd1
 # sqlite-libs r1 backports CVE-2026-119586 without changing sqlite_version().
 RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
     apk upgrade --no-cache \
-    && apk add --no-cache 'sqlite-libs>=3.54.1-r1' libstdc++
+    && apk add --no-cache 'busybox>=1.38.0-r13' 'sqlite-libs>=3.54.1-r1' libstdc++
 
 FROM python-base AS builder
 
@@ -69,6 +69,11 @@ RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certifica
         -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,relro,-z,now,-z,stack-size=8388608" \
         -DMEGA_SDK_SOURCE_DIR=/tmp/mega-sdk; \
     cmake --build /tmp/pullbox-mega-bridge-build --parallel "${MEGA_BUILD_JOBS}" --target pullbox-mega-bridge; \
+    nm -D --undefined-only --demangle /tmp/pullbox-mega-bridge-build/pullbox-mega-bridge > /tmp/bridge.imports; \
+    grep -q 'CryptoPP::' /tmp/bridge.imports; \
+    if grep -E 'CryptoPP::(ElGamal|ECP::|ECDSA|ModularSquareRoot)' /tmp/bridge.imports; then \
+        echo "Reassess Crypto++ advisories before adding these MEGA imports" >&2; exit 1; \
+    fi; \
     install -D -m 0755 /tmp/pullbox-mega-bridge-build/pullbox-mega-bridge /artifacts/usr/bin/pullbox-mega-bridge; \
     install -D -m 0755 /tmp/unrar-src/unrar /artifacts/usr/bin/unrar; \
     install -D -m 0644 /tmp/unrar-src/license.txt /artifacts/usr/share/licenses/unrar/license.txt; \

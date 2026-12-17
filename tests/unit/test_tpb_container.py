@@ -28,6 +28,9 @@ def test_manual_tpb_channel(publish: bool) -> None:
     assert build["run"] == "bash scripts/build_tpb_image.sh"
     assert scan["with"]["image"] == "pullbox:${{ steps.image.outputs.tag }}"
     assert scan["with"]["fail-build"] is True
+    assert scan["with"]["severity-cutoff"] == "high"
+    assert scan["with"].get("only-fixed", False) is False
+    assert scan["with"]["config"] == ".grype.yaml"
     assert all("continue-on-error" not in step for step in job["steps"])
     if publish:
         assert job["permissions"] == {"contents": "read", "packages": "write"}
@@ -48,7 +51,12 @@ def test_public_image_preserves_production_entrypoint_and_dependencies() -> None
     assert "dhi.io/" in upstream and "dhi.io/" not in public
     assert "FROM python:3.14-alpine3.25@sha256:" in public
     assert "apk upgrade --no-cache" in public
-    for floor in ("sqlite-libs>=3.54.1-r1", "libcurl>=8.24.0", "7zip>=26.06"):
+    for floor in (
+        "busybox>=1.38.0-r13",
+        "sqlite-libs>=3.54.1-r1",
+        "libcurl>=8.24.0",
+        "7zip>=26.06",
+    ):
         assert floor in public
     assert public.partition("VOLUME /data")[2] == upstream.partition("VOLUME /data")[2]
     for line in upstream.splitlines():
@@ -68,3 +76,20 @@ def test_public_migrations_are_searchable_and_root_owned_on_docker_28() -> None:
     assert "find /app/alembic -type d -exec chmod 0755" in permissions
     assert "find /app/alembic -type f -exec chmod 0644" in permissions
     assert "--chmod=" not in permissions
+
+
+def test_grype_alpine_rules_are_limited_to_the_signed_busybox_backport() -> None:
+    config = yaml.safe_load((ROOT / ".grype.yaml").read_text())
+    assert config["show-suppressed"] is True
+    rules = [
+        rule
+        for rule in config["ignore"]
+        if rule["vulnerability"] == "CVE-2026-38755" or rule.get("package", {}).get("type") == "apk"
+    ]
+    assert rules == [
+        {
+            "vulnerability": "CVE-2026-38755",
+            "package": {"name": package, "version": "1.38.0-r13", "type": "apk"},
+        }
+        for package in ("busybox", "busybox-binsh", "ssl_client")
+    ]

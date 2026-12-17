@@ -1,6 +1,7 @@
 # Grype vulnerability ignore list for the Pullbox release image.
 #
 # Scope:
+# - Alpine public TPB image, exact BusyBox backport below
 # - Docker Hardened Images Python 3.14 on Debian 13
 # - Debian package findings with no fixed package or Debian "won't fix" state
 # - CPython binary findings where Grype reports no stable Python 3.14 fix
@@ -12,7 +13,30 @@
 # Re-audit after each DHI base-image refresh and remove entries when fixed
 # stable Python 3.14 or Debian 13 packages become available upstream.
 
+# Keep even vendor-backported matches visible in the table.
+show-suppressed: true
+
 ignore:
+  # Alpine 3.25 fixed this in r13. Grype DB 2026-12-17 still lists no fix.
+  # https://github.com/alpinelinux/aports/commit/56d8982b5536a784f19e6f5dbb5a14c55d4d7b2a
+  # verify_tpb_runtime.py checks the signed package revision and the ash guard.
+  # Remove on the next DB refresh that recognizes r13 or a package upgrade.
+  - vulnerability: CVE-2026-38755
+    package:
+      name: busybox
+      version: 1.38.0-r13
+      type: apk
+  - vulnerability: CVE-2026-38755
+    package:
+      name: busybox-binsh
+      version: 1.38.0-r13
+      type: apk
+  - vulnerability: CVE-2026-38755
+    package:
+      name: ssl_client
+      version: 1.38.0-r13
+      type: apk
+
   # Renewed by Adam Hernandez on 2026-09-14 only for this DHI libc6 revision.
   # Accepted risk, NOT a fix: Debian 13 still lists this TSIG-printing issue
   # as vulnerable/no-DSA. Direct Pullbox callers were not found, but dependency
