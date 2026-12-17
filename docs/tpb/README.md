@@ -7,7 +7,7 @@ La fonctionnalité est désactivée au départ. **Conserver Legacy pour le premi
 ## Avant le déploiement
 
 1. Noter la référence immuable de l’image actuellement déployée, les variables, les montages et l’utilisateur effectif du conteneur. Vérifier le chemin SQLite dans `PULLBOX_DB_URL`. Les exemples supposent `/data/pullbox.db`. Conserver les clés existantes et `config.xml`. Exporter ou sauvegarder également la base Komga et ses paramètres avant toute modification du chemin indexé.
-2. Attendre la fin des imports, suspendre les écritures et arrêter Pullbox depuis Coolify. Conserver une sauvegarde hors de tous les dossiers indexés. Sur l’hôte, avec les droits adéquats, par exemple
+2. Préparer d’abord l’image comme indiqué dans [Construction et Coolify](#construction-et-coolify). Lors de la bascule, attendre la fin des imports, suspendre les écritures et arrêter Pullbox depuis Coolify. Conserver une sauvegarde hors de tous les dossiers indexés. Sur l’hôte, avec les droits adéquats, par exemple
 
 ```sh
 set -eu
@@ -27,25 +27,87 @@ Les deux contrôles SQLite doivent répondre `ok`. Tester une restauration sur u
 
 ## Construction et Coolify
 
-Le Dockerfile officiel du dépôt utilise Docker Hardened Images, dépendances natives MEGA, RAR et Poppler comprises. Le constructeur doit pouvoir lire `dhi.io/python:3.14-debian13-dev` et `dhi.io/python:3.14-debian13`, les dépôts de paquets et les archives référencées dans le Dockerfile. Fournir les identifiants DHI au moteur de construction, jamais comme arguments de construction ou dans Git.
+**Préparer et contrôler l’image avant la fenêtre de maintenance.** Pour réduire la charge du VPS, utiliser GitHub Actions puis la ressource **Docker Image** de Coolify. Les workflows de cette branche ciblent Linux x86-64. Vérifier `uname -m` sur le serveur. Pour ARM64, construire et tester sur une machine native. Ne jamais démarrer deux instances sur le même fichier SQLite.
+
+### Choisir le constructeur
+
+| Choix | Dockerfile | Prérequis |
+| --- | --- | --- |
+| DHI, recommandé si disponible | `docker/Dockerfile` du projet amont, inchangé | Accès authentifié à `dhi.io`, accès à RARLAB, GitHub, Debian et PyPI |
+| Public, valeur initiale des tâches TPB | `docker/Dockerfile.public` | Docker avec BuildKit récent (syntaxe Dockerfile 1.14 ou ultérieure pour les permissions symboliques), Docker Hub, GitHub, Debian et PyPI |
+
+Les deux chemins utilisent Python 3.14, les dépendances `.[prod]`, le pont MEGA compilé avec le même SDK, UnRAR, 7-Zip, Poppler, les certificats et fuseaux horaires. Ils conservent le démarrage Python, la migration Alembic, le contrôle de santé, le port 8585 et l’UID/GID 65532. La variante publique utilise Python slim Debian 13 épinglé par empreinte. Elle contient un shell et le gestionnaire de paquets Debian. Elle ne bénéficie pas de la réduction de surface et des garanties DHI. Elle installe les bibliothèques natives via APT pour les rendre identifiables par les scanners et réserve les écritures applicatives aux répertoires de données. Les compilateurs restent dans les étapes de construction.
+
+Le constructeur de test a reçu un refus HTTP 403 du proxy pendant `CONNECT` vers `dhi.io` et `www.rarlab.com`, avant toute authentification. Cela ne renseigne pas sur la connectivité du VPS. La variante publique compile UnRAR 7.3.3 depuis le [tarball original distribué par Debian](https://deb.debian.org/debian/pool/non-free/u/unrar-nonfree/), avec repli sur Debian Snapshot et contrôle SHA-256. Elle conserve les licences UnRAR et MEGA. Réexaminer les empreintes de Python, MEGA et UnRAR lors des mises à jour de sécurité. Les paquets APT et Python évoluent, il faut conserver la référence de l’image contrôlée.
+
+### Accès DHI facultatif
+
+1. Sur la machine qui construit, avec le compte qui exécute Docker, essayer `curl -sSI https://dhi.io/v2/`. Un défi HTTP 401 du registre est normal. Un rejet du tunnel par le proxy nécessite de rendre le domaine accessible ou de changer de constructeur. Tester également l’accès à l’URL `UNRAR_SOURCE_URL` du Dockerfile.
+2. Pour [DHI](https://docs.docker.com/dhi/how-to/use/), créer un jeton Docker Hub personnel en lecture seule. Utiliser l’identifiant Docker, pas l’adresse électronique. Avec un jeton d’organisation, utiliser le nom de l’organisation et les droits de lecture DHI appropriés. Saisir le jeton de manière confidentielle. En Bash, tester les deux images avant de lancer la construction.
+
+```bash
+read -rp 'Docker ID: ' DHI_USERNAME
+read -rsp 'Docker token: ' DHI_TOKEN
+printf '\n'
+printf '%s' "$DHI_TOKEN" | docker login dhi.io --username "$DHI_USERNAME" --password-stdin
+unset DHI_TOKEN
+docker pull dhi.io/python:3.14-debian13-dev
+docker pull dhi.io/python:3.14-debian13
+```
+
+3. Pour une compilation directement dans Coolify, ouvrir **Servers → serveur de construction → Registries → Log in → Custom**, saisir `dhi.io`, l’identifiant et le jeton. Sur une version sans cette page, utiliser la commande ci-dessus avec le compte SSH configuré dans Coolify. Répéter sur chaque serveur qui doit accéder au registre concerné. Pour GitHub Actions, voir l’étape suivante. Ne transmettre aucun jeton par argument de build, par variable applicative ou dans le dépôt.
+
+### Construire et publier avec GitHub Actions
+
+1. Dans le fork [CharlesD61994/Pullbox](https://github.com/CharlesD61994/Pullbox/actions), ouvrir **Actions** et vérifier que les workflows du fork sont activés. GitHub peut les désactiver par défaut dans un fork. Les fichiers de **Docker Validate** et **Docker Release** existent sur la branche par défaut. Toujours sélectionner **Use workflow from → feature/tpb-assembly**. Les tâches TPB vérifient le dépôt, le type d’événement et la référence. Elles utilisent un runner GitHub `ubuntu-24.04`.
+2. Dans **Settings → Secrets and variables → Actions → Variables**, laisser `TPB_BASE` absent ou le régler sur `public`. Pour utiliser le Dockerfile d’origine, définir `TPB_BASE=dhi` et renseigner **Secrets → New repository secret** pour `DHI_USERNAME` et `DHI_TOKEN`. Un échec DHI interrompt le traitement. La sélection d’une autre base reste explicite.
+3. Lancer **Docker Validate → Run workflow** sur la branche indiquée. Cette tâche de validation ne publie rien. Contrôler le SHA du commit, les tests du conteneur et le rapport Grype. Pour l’équivalent en ligne de commande avec [GitHub CLI](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow), utiliser
 
 ```sh
+gh workflow run docker-validate.yml --repo CharlesD61994/Pullbox --ref feature/tpb-assembly
+```
+
+4. **Uniquement pour publier**, lancer **Docker Release → Run workflow** sur cette même branche. La tâche reconstruit l’image du commit sélectionné, la teste et la scanne avant de publier cette même image. Le jeton automatique `GITHUB_TOKEN` reçoit `packages: write` dans cette tâche. Si le package existe déjà, vérifier **Package settings → Manage Actions access** et donner au dépôt du fork les droits d’écriture nécessaires. Aucune clé d’écriture GHCR personnelle à fournir. La commande de publication explicite est
+
+```sh
+gh workflow run docker-release.yml --repo CharlesD61994/Pullbox --ref feature/tpb-assembly
+```
+
+5. Dans **Summary**, relever le SHA Git, le tag et l’empreinte du registre pour `ghcr.io/charlesd61994/pullbox-tpb`. Le tag est de la forme `tpb-1.3.0-public-<sha12>-<run_id>-<attempt>`. Seul ce package reçoit l’image TPB. Aucun tag `latest`, aucune publication Docker Hub, aucune signature Cosign du canal officiel. Vérifier la visibilité du package. L’empreinte permet de contrôler la version même si un tag est modifié.
+
+Les deux tâches refusent de valider si le démarrage, les migrations, le redémarrage, les contrôles de sécurité ou l’assemblage synthétique échouent. Grype utilise la politique existante `.grype.yaml`, seuil **High**. L’indisponibilité de sa base sur `grype.anchore.io` ou une vulnérabilité bloquante peut interrompre la publication. Examiner le rapport et mettre à jour les dépendances concernées avant de recommencer. Les tests de conteneur utilisent une base temporaire, sans volume de production ni accès réseau sortant.
+
+### Reproduire la construction localement
+
+```bash
 git clone --branch feature/tpb-assembly --single-branch https://github.com/CharlesD61994/Pullbox.git
 cd Pullbox
 git rev-parse HEAD
-docker login dhi.io
-docker build --pull -f docker/Dockerfile --build-arg GIT_BRANCH=feature/tpb-assembly \
-  --build-arg GIT_SHA="$(git rev-parse HEAD)" \
-  -t "pullbox:tpb-$(git rev-parse --short HEAD)" .
+TPB_BASE=public bash scripts/build_tpb_image.sh
+# Avec les accès DHI et RARLAB vérifiés
+# TPB_BASE=dhi bash scripts/build_tpb_image.sh
 ```
 
-Sur Coolify, utiliser la source Git du fork, branche `feature/tpb-assembly`, type **Dockerfile**, répertoire de base `/`, Dockerfile `/docker/Dockerfile`, port interne **8585**, une seule instance, sans démarrage simultané de deux versions sur la même base. Désactiver le déploiement automatique pendant les essais. Conserver le domaine, HTTPS, les paramètres de proxy et les contrôles de santé habituels. Si le constructeur Coolify ne peut pas accéder à DHI, construire sur une machine autorisée puis utiliser une ressource **Docker Image** avec son registre privé et un tag immuable. Par exemple, une fois `REGISTRY` défini sur votre registre privé et son espace de noms
+Le script affiche `Verified pullbox:<tag>`. Il ne publie rien. Derrière un proxy TLS d’entreprise, la variante publique accepte `BUILD_CA_FILE=/chemin/ca-bundle.pem` avant la commande. Utiliser un bundle complet d’autorités publiques et privées de confiance sans clé privée. Docker doit aussi faire confiance au registre de la base. Le secret BuildKit est temporaire. Ne pas désactiver TLS. Pour reproduire le contrôle de sécurité, installer le scanner avec `bash scripts/install_ci_tool.sh grype` puis lancer `.cache/tools/grype docker:pullbox:<tag> --config .grype.yaml --fail-on high` en remplaçant `<tag>`.
+
+### Déployer dans Coolify
+
+1. Préparer l’image et vérifier le registre **avant** d’arrêter l’application. Si le package [GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) est privé, créer un **personal access token (classic)** GitHub avec seulement `read:packages` pour un compte ayant accès au package. Dans [Coolify → Servers → serveur de déploiement → Registries → Log in](https://coolify.io/docs/applications/builds/docker-registries), choisir GitHub Container Registry, ou **Custom** avec `ghcr.io`. Saisir le nom du compte GitHub et ce jeton. Répéter pour chaque serveur qui tire l’image. Aucun identifiant DHI nécessaire pour tirer l’image finale de GHCR.
+2. Dans le projet et l’environnement existants, choisir **New resource → [Docker Image](https://coolify.io/docs/applications/deployments/docker-image)** si la ressource actuelle provient de Git. Garder l’ancienne ressource arrêtée disponible pour le retour arrière. Saisir **Image** `ghcr.io/charlesd61994/pullbox-tpb` et **Tag** exactement comme dans le résumé, sans le préfixe d’image. Si le champ accepte la référence complète, préférer `ghcr.io/charlesd61994/pullbox-tpb@sha256:<empreinte>`. En cas de doute, contrôler avant déploiement avec le même compte Docker que Coolify.
 
 ```sh
-tag="tpb-$(git rev-parse --short HEAD)"
-docker tag "pullbox:$tag" "$REGISTRY/pullbox:$tag"
-docker push "$REGISTRY/pullbox:$tag"
+image=ghcr.io/charlesd61994/pullbox-tpb
+read -r -p 'Tag GHCR: ' tag
+docker pull "$image:$tag"
+docker image inspect "$image:$tag" --format '{{.Architecture}} {{.Config.User}} {{.RepoDigests}}'
 ```
+
+3. Pour une compilation Git directe, utiliser le dépôt du fork, **Branch** `feature/tpb-assembly`, **Build Pack** Dockerfile, **Base Directory** et contexte `/`, **Dockerfile Location** `/docker/Dockerfile.public` ou `/docker/Dockerfile` après configuration DHI. Utiliser BuildKit. Vérifier les contrôles de sécurité sur la même révision avant la bascule. Une construction directe ne reprend pas l’artefact contrôlé par GHCR.
+4. Dans **General**, régler **Ports Exposes** sur `8585`, une seule instance, sans commande de démarrage personnalisée. Conserver le domaine, le proxy et TLS. Ne pas publier de port hôte supplémentaire. Conserver le **HEALTHCHECK** de l’image ou configurer la sonde HTTP **GET** `/ping`, port `8585`, statut `200`, intervalle 30 s, délai limite 10 s, trois tentatives et au moins 60 s au démarrage. Adapter le délai initial à une migration longue. Désactiver les déploiements automatiques et les redémarrages simultanés de versions différentes.
+5. Dans **Environment Variables**, conserver les valeurs de production, notamment la clé existante `PULLBOX_SECRET_KEY` si définie, les paramètres de téléchargement et `PULLBOX_DB_URL` (par défaut `sqlite+aiosqlite:////data/pullbox.db`). Ne pas régénérer les secrets, réinitialiser `config.xml` ou changer de chemin SQLite. Dans **Persistent Storage**, reporter les montages ci-dessous comme **Bind Mounts**. Vérifier les droits de lecture et d’écriture de l’utilisateur effectif sur les répertoires et sur SQLite, WAL et SHM compris.
+6. Tester d’abord sur des copies isolées. Lors de la bascule, arrêter l’ancienne instance, réaliser et contrôler la sauvegarde décrite plus haut puis transférer le domaine si nécessaire et cliquer sur **Deploy**. Contrôler la révision Alembic, l’état **Healthy**, l’accès opérateur et les bibliothèques avant d’activer les options TPB. En cas d’échec suivre **Retour arrière** ci-dessous.
+
+### Montages persistants
 
 Dans **Persistent Storage**, conserver les quatre bind mounts
 
@@ -128,16 +190,23 @@ Redéployer l’ancienne image et ses variables. Ne pas mélanger un fichier SQL
 
 ## Compte rendu de vérification
 
-Le code final testé est celui de `4731afa`. Pour un premier déploiement, utiliser cette révision ou une révision ultérieure de la branche. Si la migration expérimentale du commit intermédiaire `dc7b528` a déjà été appliquée à une base de test, repartir de sa sauvegarde antérieure. Les tables TPB ont reçu entre-temps les identifiants et horodatages standard sous le même numéro de migration. Cette précaution ne concerne pas une installation Pullbox 1.3 d’origine.
+L’image testée correspond à `78f19e6`. Les changements ultérieurs concernent les tests et le guide. Si la migration expérimentale du commit intermédiaire `dc7b528` a déjà été appliquée à une base de test, repartir de sa sauvegarde antérieure. Les tables TPB ont reçu entre-temps les identifiants et horodatages standard sous le même numéro de migration. Cette précaution ne concerne pas une installation Pullbox 1.3 d’origine.
 
 | Contrôle | Résultat |
 | --- | --- |
-| Suite générale hors navigateur en cours de développement | 11 222 réussites, 14 tests ignorés, 1 échec attendu, 11 échecs et 8 erreurs, soit 18 cas distincts à reprendre |
-| Relance après correction des modèles, des journaux et de la détection SQLite en mémoire sous SQLAlchemy 2.1 | 86 réussites incluant les 18 cas précédents et les 16 tests d’intégration TPB |
-| Cinq modules d’import complets après correction | 309 réussites |
-| Migrations | 58 réussites pendant le développement, puis 3 tests ciblés sur le schéma final incluant le nouvel aller-retour avec un annual ignoré |
-| Chromium, fenêtre de 390 × 844 puis 1 380 × 900 | Parcours réussi depuis les paramètres, création et aperçu du plan, expansion, téléversement et approbation |
-| Paquet et contrôles statiques | Wheel construite et contrôlée, Tailwind compilé, Ruff et mypy ciblés réussis |
-| Image de production | Construction bloquée avant compilation par le refus HTTP 403 du registre DHI |
+| Image publique | Construction Linux amd64, Python 3.14, 406 479 816 octets. Tag local `pullbox:tpb-1.3.0-public-78f19e69c7be`. Aucun tag GHCR publié. |
+| Vérifications hors ligne | UID/GID 65532, Expat 2.11.0, CA, fuseaux, archives, Poppler, protocole MEGA, intégrité SQLite, migration `o6i7j8k9l012`, génération puis reconstruction du CBZ avec couverture après redémarrage. |
+| Tests HTTP sur l’image | 7 réussites. Empreinte SHA-256 du fichier `tpb.js` servi identique à celle de la branche. |
+| Suite hors navigateur sur Python 3.12 | 11 251 réussites sur deux lots, 14 ignorés, 1 échec attendu, 2 échecs sous charge, 1 avertissement SQLAlchemy de connexion non rendue au pool. Les deux modules concernés, transport HTTP et ordonnanceur, passent à la relance avec leurs délais d’origine, soit 68 réussites. |
+| Chromium Playwright 1259 | 564 réussites, 2 ignorés, 1 échec intermittent de l’aperçu de disposition à l’import. Les 54 tests du module d’import passent à la relance, sans modification. |
+| Firefox Playwright 1586 | 565 réussites, 2 ignorés. |
+| Gestion des TPB | Parcours sur les deux navigateurs en 390 × 844 puis 1 380 × 900. Création, aperçu, sélection et approbation de la couverture. |
+| Accessibilité | Contraste et 25 tests Chromium réussis. |
+| Vérifications statiques | actionlint sur les deux workflows, syntaxe Bash, Ruff et mypy ciblés réussis. |
+| Limites du constructeur de test | DHI et RARLAB refusés par le proxy. Base Grype inaccessible (403). Le scan reste obligatoire dans les deux workflows. Les tâches distantes, la publication GHCR et Coolify restent à vérifier. |
 
-Ces groupes se recoupent. La suite générale entière n’a pas été relancée après les corrections. Les échecs d’import ont aussi été reproduits sur le code d’origine. Les chemins SQLite réels conservent leurs sessions séparées. La correction lit le nom de la base directement pour éviter que l’encodage de `:memory:` en `%3Amemory%3A` n’ouvre des sessions concurrentes sur la même connexion de test.
+Les relances recouvrent des tests de la suite générale. Aucun échec persistant observé. Les tests hors navigateur et Chromium ont nécessité des relances ciblées. Les navigateurs Playwright ont été extraits de couches Browserless dont les empreintes ont été vérifiées, le CDN Playwright étant inaccessible.
+
+Le commit du build et son tag local identifient l’essai. Utiliser le tag réellement indiqué dans le résumé GitHub Actions pour un déploiement GHCR. Lors de la vérification, l’API du fork listait zéro workflow enregistré malgré la présence des fichiers sur `main`. Les permissions de l’intégration ne permettaient pas de lire le réglage Actions du dépôt. Vérifier l’activation dans l’onglet **Actions** avant le premier lancement.
+
+Le contrôle de débordement du menu **Colon Replacement** échouait aussi sur la version amont `ff8ebd5`. Le test attend désormais l’affichage des exemples de nommage et centre le bouton, pour exercer l’ouverture vers le bas avant de mesurer le menu. Les assertions et le comportement de l’application sont conservés. Le test du convertisseur compare maintenant les styles calculés à un élément de référence CSS. Chromium 160 renvoie `flow-end` pour la déclaration `justify-content: flex-end`.
