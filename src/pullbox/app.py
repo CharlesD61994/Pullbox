@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -44,6 +44,7 @@ from pullbox.core.events import (
     get_event_bus,
 )
 from pullbox.core.exceptions import AuthenticationError, PullboxError
+from pullbox.core.library_admission import LibraryAdmissionMiddleware
 from pullbox.core.scheduler import get_scheduler
 from pullbox.core.subscribers import (
     on_download_completed,
@@ -235,6 +236,17 @@ async def _run_debug_logging_expiry_enforcer() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+    """Custom ASGI launchers share a read lease and cannot publish in place."""
+    from pullbox.services.tpb.maintenance import online_available, runtime_lease
+
+    settings = get_runtime_settings()
+    with nullcontext() if online_available(settings) else runtime_lease(settings.data_dir):
+        async with _lifespan(_app):
+            yield
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     """Application startup and shutdown lifecycle."""
     settings = get_runtime_settings()
     configure_logging(
@@ -929,6 +941,7 @@ def create_app() -> FastAPI:
     # Note: add_middleware wraps in reverse order — last added is outermost.
     # SetupDetectionMiddleware added first so it runs inside logging.
     app.add_middleware(SetupDetectionMiddleware)
+    app.add_middleware(LibraryAdmissionMiddleware)
     app.add_middleware(CsrfMiddleware)
     app.add_middleware(RequestLoggingMiddleware)
 

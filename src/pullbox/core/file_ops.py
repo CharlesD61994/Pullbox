@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from pullbox.core.exceptions import ConfigurationError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_comicinfo import (
     apply_comicinfo_to_imported_artifact as _apply_comicinfo_to_imported_artifact,
 )
@@ -871,7 +872,7 @@ async def register_library_file_with_metadata(
                     and transfer_method == "move"
                     and source_path.exists()
                 ):
-                    await asyncio.to_thread(source_path.unlink)
+                    await library_admission.mutate(source_path.unlink)
                 return LibraryFileRegistrationOutcome(
                     library_file=existing,
                     series_folder_created=series_folder_created,
@@ -962,7 +963,7 @@ async def register_library_file_with_metadata(
             and transfer_method == "move"
             and source_path.exists()
         ):
-            await asyncio.to_thread(source_path.unlink)
+            await library_admission.mutate(source_path.unlink)
         return LibraryFileRegistrationOutcome(
             library_file=lf,
             series_folder_created=series_folder_created,
@@ -992,7 +993,7 @@ async def _materialize_library_artifact(
 ) -> Path:
     """Transfer the prepared artifact to the already-resolved library path."""
     if source_path.resolve(strict=False) != target_path.resolve(strict=False):
-        await asyncio.to_thread(
+        await library_admission.mutate(
             _transfer_into_library,
             source_path,
             target_path,
@@ -1058,7 +1059,7 @@ async def _stage_replacement_file(
         )
 
     staged_path = _replacement_staging_path(original_path)
-    await asyncio.to_thread(original_path.rename, staged_path)
+    await library_admission.mutate(original_path.rename, staged_path)
     return _ReplacementStash(
         library_file=library_file,
         original_path=original_path,
@@ -1082,7 +1083,7 @@ def _replacement_staging_path(original_path: Path) -> Path:
 
 async def _restore_replacement_stash(stash: _ReplacementStash) -> None:
     """Restore a staged old file after a failed replacement attempt."""
-    await asyncio.to_thread(_restore_replacement_stash_sync, stash)
+    await library_admission.mutate(_restore_replacement_stash_sync, stash)
 
 
 def _restore_replacement_stash_sync(stash: _ReplacementStash) -> None:

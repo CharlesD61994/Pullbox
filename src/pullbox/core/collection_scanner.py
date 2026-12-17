@@ -40,6 +40,7 @@ from pullbox.core.collection_scan_grouping import (
 )
 from pullbox.core.exceptions import ConfigurationError
 from pullbox.core.issue_numbers import format_issue_number
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_file_ownership import build_file_identity_signature
 from pullbox.core.library_layout import (
     ImportLayoutMode,
@@ -701,6 +702,7 @@ class CollectionScanner:
         """Size of the last folder scan's private inventory spool."""
         return self._inventory_spool_bytes
 
+    @library_admission.operation()
     async def inventory(self, root_path: str | Path) -> ScanInventory:
         """Count candidate directories and comic files before the main scan."""
         root = Path(root_path).resolve()
@@ -759,6 +761,11 @@ class CollectionScanner:
         A single oversized directory is processed alone, but its paths and
         grouped results still materialize together until chunked grouping lands.
         """
+        async with library_admission.operation(), aclosing(self._scan_admitted(root_path)) as scan:
+            async for series in scan:
+                yield series
+
+    async def _scan_admitted(self, root_path: str | Path) -> AsyncGenerator[DiscoveredSeries, None]:
         root = Path(root_path).resolve()
         if not root.is_dir():
             msg = f"Scan root is not a directory: {root}"
@@ -772,7 +779,11 @@ class CollectionScanner:
         log = logger.bind(scan_root=str(root))
         log.info("import_scan_started")
         cancellation_bridge = _CancellationBridge(self._cancellation_check)
-        spool = _ScanInventorySpool(root, self._excluded_paths)
+        spool = (
+            _ScanInventorySpool(root, self._excluded_paths)
+            if self._excluded_paths
+            else _ScanInventorySpool(root)
+        )
         try:
             build_result = await self._build_spooled_inventory(spool, cancellation_bridge)
             self._retained_inventory_path_high_water = max(
@@ -1038,6 +1049,7 @@ class CollectionScanner:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
 
+    @library_admission.operation()
     async def scan_files(
         self,
         file_paths: list[str],

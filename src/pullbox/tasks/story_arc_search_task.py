@@ -7,6 +7,7 @@ from collections import defaultdict
 
 import structlog
 
+from pullbox.core.library_admission import library as library_admission
 from pullbox.database import get_session_factory
 from pullbox.services.story_arc_search_targets import (
     load_story_arc_missing_search_targets,
@@ -19,6 +20,7 @@ _PAGE_SIZE = 50
 _running_searches: dict[int, asyncio.Task[dict[str, int]]] = {}
 
 
+@library_admission.operation()
 async def search_story_arc_issues(story_arc_id: int) -> dict[str, int]:
     """Search the finite current arc without monitoring any parent series."""
     totals = {"wanted": 0, "sent": 0, "queued": 0}

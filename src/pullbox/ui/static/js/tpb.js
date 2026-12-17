@@ -17,20 +17,20 @@ async function tpbRequest(path, method = "GET", data) {
 
 function tpbPreferences() {
   return {
-    options: {}, reader: "", message: "", ready: false, supervised:false,
+    options: {}, reader: "", message: "", ready: false, online:false,
     async init() {
       try {
         const data = await tpbRequest("settings");
         this.options = data.options;
         this.reader = data.reader;
-        this.supervised = data.supervised;
+        this.online = data.online;
         this.message = data.publication.status || "";
         this.ready = true;
       } catch (e) { this.message = e.message; }
     },
     async saveTPB() {
       const warning = this.options.in_place ?
-        "Enable in-place publication? Complete TPBs can replace individual files after verified backups. Pullbox briefly restarts automatically when idle. No other application may write to the comics library." :
+        "Enable in-place publication? Complete TPBs can replace individual files after verified backups. TPBs Only also moves uncollected issues to private recovery storage. Pullbox publishes in the background. No other application may write to the comics library." :
         "Apply TPB settings? Changes can replace or retire managed reader copies. Previously transferred issues remain in their TPBs until restored.";
       if (!confirm(warning)) return;
       try {
@@ -80,7 +80,7 @@ function tpbShelf(sid) {
           .sort((a,b) => Number(a.number)-Number(b.number));
         this.shelf = data;
         if (this.current && !this.group) this.$refs.actions.close();
-        const pending = this.groups.some(g => g.cover.queued || g.build.queued || g.progress != null);
+        const pending = ["queued","running"].includes(data.publication?.phase) || this.groups.some(g => g.cover.queued || g.build.queued || g.progress != null);
         timer = setTimeout(() => this.reload(),pending ? 3000 : 45000);
       } catch(e) { this.notice = e.message; }
     },

@@ -12,6 +12,7 @@ from typing import Any
 import structlog
 
 from pullbox.core.file_safety import classify_resource_safety_exception
+from pullbox.core.library_admission import library as library_admission
 from pullbox.database import get_session_factory
 from pullbox.schemas.issue import ManualFileImportProgressResponse, ManualFileImportRequest
 from pullbox.services.import_job_execution import calculate_import_file_progress_pct
@@ -136,6 +137,7 @@ async def _queue_issue_import_progress(
     await queue_operation_progress(build_issue_import_operation_update(progress))
 
 
+@library_admission.operation()
 async def _run_issue_import(issue_id: int, request_payload: dict[str, Any]) -> None:
     session_factory = get_session_factory()
     request = ManualFileImportRequest.model_validate(request_payload)

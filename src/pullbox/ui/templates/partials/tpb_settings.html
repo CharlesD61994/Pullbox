@@ -4,16 +4,16 @@
 <section id="tpb" class="section-card tp" x-data="tpbPreferences()">
   <div class="section-body tp-stack">
     <h2>TPB Assembly</h2>
-    <p>Build local collections from owned issues. In-place publication is optional and uses exclusive supervised maintenance.</p>
+    <p>Build local collections from owned issues. In-place publication is optional and runs in the background when the library is idle.</p>
     <div class="tp-stack" x-show="ready" x-cloak>
       {{ check("enabled","Enable TPB assembly") }}
       {{ check("automatic","Automatically assemble eligible TPBs") }}
       {{ check("discover","Automatically find official TPB covers") }}
       {{ check("apply","Apply verified covers during assembly") }}
-      <label class="tp-check"><input type="checkbox" x-model="options.in_place" :disabled="!supervised || !!reader">Automatically publish in the comics library (supervised restart)</label>
-      <small x-show="options.in_place">Pullbox backs up original issues, then briefly stops its web server to replace files. External library writers must be disabled. Issues Only and Legacy restore converted issues. Disable this option to pause future transfers, not to restore existing ones.</small>
+      <label class="tp-check"><input type="checkbox" x-model="options.in_place" :disabled="!online || !!reader">Automatically publish in the comics library</label>
+      <small x-show="options.in_place">Pullbox verifies backups before retiring originals. Other library operations may briefly wait. External library writers must be disabled. Issues Only and Legacy restore converted issues. Disabling this option only pauses transfers.</small>
       <label>Default publication mode<select x-model="options.mode">{% include "partials/tpb_modes.html" %}</select></label>
-      <small x-text="options.in_place ? 'Uses your existing comics library. Latest preserves uncollected issues.' : reader ? 'Point Komga only at '+reader+'/live for managed publication.' : 'Legacy keeps your current layout. Other modes require a reader mount or supervised in-place publication.'"></small>
+      <small x-text="options.in_place ? 'Uses your existing comics library. Latest keeps uncollected issues visible. TPBs Only keeps them in private recovery storage.' : reader ? 'Point Komga only at '+reader+'/live for managed publication.' : 'Legacy keeps your current layout. Other modes require a reader mount or background in-place publication.'"></small>
       <details>
         <summary>Advanced options</summary>
         <label>Staging directory under the data folder<input x-model="options.staging"></label>

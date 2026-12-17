@@ -2,13 +2,14 @@
 
 import base64
 import hashlib
-import re
 import io
 import os
+import re
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO
 from zipfile import ZipFile, ZipInfo
@@ -37,8 +38,20 @@ def stamp(path: Path) -> list[int]:
 
 
 def checksum(path: Path) -> str:
-    stamp(path)
+    """Reuse a digest only while device, inode, size, mtime and ctime agree."""
+    before = tuple(stamp(path))
+    result = _hash_version(path, before)
+    if tuple(stamp(path)) != before:
+        raise ValueError("File changed during checksum verification")
+    return result
+
+
+@lru_cache(maxsize=8192)
+def _hash_version(path: Path, version: tuple[int, ...]) -> str:
     with path.open("rb") as f:
+        info = os.fstat(f.fileno())
+        if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != version:
+            raise ValueError("File changed while opening")
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 

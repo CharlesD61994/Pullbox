@@ -28,8 +28,8 @@ from pullbox.services.tpb.maps import (
     catalog,
     digest,
     edition_key,
-    isbn_key,
     eligible,
+    isbn_key,
     matches,
     preferences,
     put,
@@ -58,18 +58,28 @@ async def enabled(db: AsyncSession) -> Preferences:
     return prefs
 
 
+async def publication_status(db: AsyncSession, key: str) -> dict[str, Any]:
+    row = await state(db, key)
+    if key == "publication":
+        return row
+    # A large batch can contain thousands of paths. Keep polling responses small.
+    return {k: row[k] for k in ("phase", "status", "retry_after") if k in row}
+
+
 @router.get("/settings")
 async def get_preferences(
     _user: InteractiveOperatorUser, db: DbSession, settings: Settings
 ) -> dict[str, Any]:
-    from pullbox.services.tpb.automatic import KEY, available
+    from pullbox.services.tpb.automatic import KEY
+    from pullbox.services.tpb.maintenance import online_available
 
     prefs = await preferences(db)
     return dict(
         options=prefs,
         reader=settings.tpb_reader_root,
-        supervised=available(),
-        publication=await state(db, KEY if prefs.in_place else "publication"),
+        online=online_available(settings),
+        supervised=online_available(settings),  # Older clients use this capability flag.
+        publication=await publication_status(db, KEY if prefs.in_place else "publication"),
     )
 
 
@@ -81,15 +91,16 @@ async def save_preferences(
     settings: Settings,
     request: Request,
 ) -> Preferences:
-    from pullbox.services.tpb.automatic import KEY, available
+    from pullbox.services.tpb.automatic import KEY
+    from pullbox.services.tpb.maintenance import online_available
 
     if body.in_place and (
-        not available() or settings.tpb_reader_root
+        not online_available(settings) or settings.tpb_reader_root
         or not settings.db_url.startswith("sqlite+aiosqlite:////")
     ):
-        raise HTTPException(422, "In-place automation requires supervised Docker, local SQLite and no separate reader root.")
+        raise HTTPException(422, "In-place automation requires the standard POSIX server, local SQLite and no separate reader root.")
     if body.mode != "legacy" and not settings.tpb_reader_root and not body.in_place:
-        raise HTTPException(422, "Configure a reader root or enable supervised in-place publication.")
+        raise HTTPException(422, "Configure a reader root or enable background in-place publication.")
     if body.komga and not all(
         (settings.tpb_komga_url, settings.tpb_komga_library, settings.tpb_komga_key)
     ):
@@ -102,10 +113,10 @@ async def save_preferences(
     ):
         raise HTTPException(409, "Staging is locked once boundaries exist.")
     pending = await state(db, KEY)
-    if pending.get("phase") == "blocked" and not pending.get("done"):
-        # A partially completed transfer remains in its individual journal.
-        # Replanning will expose it rather than silently retire more files.
-        await put(db, KEY, {"phase": "review", "status": "Settings saved; reviewing eligible TPBs"})
+    if pending.get("phase") == "blocked" and body.in_place and body.enabled:
+        # Preserve committed indices and the token of an interrupted action.
+        # A changed revision or mode is rechecked before the next admission.
+        await put(db, KEY, {**pending, "phase": "queued", "status": "Rechecking pending transfers"})
     await put(db, "settings", body.model_dump())
     await commit(db, request)
     return body
@@ -135,7 +146,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         (await db.execute(select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys)))).all()
     )
     transfers: dict[int, list[dict[str, Any]]] = {}
-    for row in await active_transfers(db):
+    for row in await active_transfers(db, sid):
         review = row["review"]
         if review["series_id"] != sid:
             continue
@@ -175,7 +186,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         mode=plan.mode,
         default_mode=prefs.mode,
         batch=prefs.batch,
-        publication=await state(db, "automatic-transfer" if prefs.in_place else "publication"),
+        publication=await publication_status(db, "automatic-transfer" if prefs.in_place else "publication"),
     )
 
 
@@ -193,7 +204,7 @@ async def boundaries(
     if plan.revision != body.revision:
         raise HTTPException(409, "This map changed. Reload it before editing.")
     if body.mode not in {None, "legacy"} and not settings.tpb_reader_root and not (await preferences(db)).in_place:
-        raise HTTPException(422, "Configure a reader directory or supervised in-place publication first.")
+        raise HTTPException(422, "Configure a reader directory or background in-place publication first.")
     refs = [r for b in body.books for r in b.issues]
     if len(refs) > 5000:
         raise HTTPException(422, "Maximum 5,000 issue references per map.")
@@ -214,7 +225,7 @@ async def boundaries(
     # Unrelated books and future boundaries may still be edited.
     old_by_volume = {b["volume"]: b for b in plan.books}
     new_by_volume = {b["volume"]: b for b in books}
-    for row in await active_transfers(db):
+    for row in await active_transfers(db, sid):
         review = row["review"]
         if review["series_id"] == sid and (
             old_by_volume.get(review["volume"]) != new_by_volume.get(review["volume"])
@@ -231,7 +242,7 @@ async def boundaries(
 async def preview_transfer(
     sid: int, volume: int, _user: InteractiveOperatorUser, db: DbSession, settings: Settings
 ) -> dict[str, Any]:
-    """Read-only preview; actual retirement is restricted to offline maintenance."""
+    """Read-only preview for background publication or offline maintenance."""
     from pullbox.services.tpb.transfer import preview
 
     await enabled(db)

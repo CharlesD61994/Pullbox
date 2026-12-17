@@ -11,6 +11,7 @@ from sqlalchemy import select
 from pullbox.core.acquisition import AcquisitionProtocol
 from pullbox.core.events import DownloadFailed, DownloadStarted, EventBus
 from pullbox.core.exceptions import NotFoundError, ProviderError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.models.download import DownloadClientType, DownloadHistory, DownloadState
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.services.download_history_classification import download_history_clause
@@ -41,6 +42,7 @@ class DownloadService:
         self._registry = registry
         self._event_bus = event_bus
 
+    @library_admission.operation()
     async def send_to_client(
         self,
         session: AsyncSession,
@@ -55,6 +57,10 @@ class DownloadService:
         Routes NZB releases to the NZB client (SABnzbd) and torrent
         releases to the torrent client (qBittorrent).
         """
+        from pullbox.services.tpb.acquisition import acquisition_blocker
+
+        if reason := await acquisition_blocker(session, issue_id, release.title):
+            raise ProviderError("download", reason)
         log = logger.bind(
             issue_id=issue_id,
             title=release.title,
@@ -143,6 +149,7 @@ class DownloadService:
 
         return download
 
+    @library_admission.operation()
     async def grab_release(
         self,
         session: AsyncSession,

@@ -188,13 +188,18 @@ def _main(argv: list[str] | None = None) -> None:
         if supervised:
             os.environ["PULLBOX_TPB_SUPERVISED"] = "1"
         while True:
-            with runtime_lease(data_dir):
+            with runtime_lease(data_dir, exclusive=os.name == "posix"):
                 _run_migrations()
-                print(render_launching(), flush=True)
+            print(render_launching(), flush=True)
+            if command == list(DEFAULT_COMMAND):
+                # The server acquires its own exclusive lease before startup.
                 exit_code = _run_process(command)
+            else:
+                with runtime_lease(data_dir):
+                    exit_code = _run_process(command)
             if exit_code == 43 and supervised:
                 # The old server process has exited, so its background tasks and
-                # shared lease are gone before the maintenance subprocess starts.
+                # lease are gone before the maintenance subprocess starts.
                 code = _run_process([sys.executable, "-m", "pullbox.services.tpb.automatic"])
                 if code:
                     print("[tpb] Maintenance failed; restarting with automation suspended.", flush=True)

@@ -15,12 +15,11 @@ from pullbox.models.tpb import TPBState
 from .maps import Record, digest
 
 
-async def active_transfers(db: AsyncSession) -> list[Record]:
-    rows = (
-        await db.execute(
-            select(TPBState.key, TPBState.value).where(TPBState.key.startswith("transfer:"))
-        )
-    ).all()
+async def active_transfers(db: AsyncSession, sid: int | None = None) -> list[Record]:
+    query = select(TPBState.key, TPBState.value).where(TPBState.key.startswith("transfer:"))
+    if sid is not None:
+        query = query.where(TPBState.value["review"]["series_id"].as_integer() == sid)
+    rows = (await db.execute(query)).all()
     active: list[Record] = []
     for key, row in rows:
         if row.get("phase") not in {"prepared", "staged", "retiring", "retired", "restoring"}:

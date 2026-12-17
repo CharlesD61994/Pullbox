@@ -175,6 +175,7 @@ async def catalog(
     if candidates:
         # Local imports avoid the archive/maps module cycle.
         from pullbox.config import get_settings
+
         from .ownership import verified_sources
 
         for i, manifest in (await verified_sources(
@@ -182,7 +183,7 @@ async def catalog(
         )).items():
             items[i].update(
                 owned=True, status="owned", tpb_owned=True,
-                source_volume=manifest["volume"], source_series=manifest["series_id"],
+                parked=manifest.get("parked", False), source_volume=manifest["volume"], source_series=manifest["series_id"],
             )
     return items
 

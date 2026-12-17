@@ -21,6 +21,7 @@ from pullbox.core.file_ops import (
     LibraryFileRegistrationOutcome,
     register_library_file_with_metadata,
 )
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.mylar3_reader import Mylar3Reader
 from pullbox.models.import_job import (
     ImportedSeries,
@@ -358,6 +359,7 @@ class ImportService(
         """Return the Step 2 provider stack: persistent cache, then per-job cache."""
         return build_import_scan_metadata_provider(session, self._metadata_service._provider)
 
+    @library_admission.operation()
     async def start_scan(
         self,
         session: AsyncSession,
@@ -678,6 +680,7 @@ class ImportService(
             delete_folder=delete_folder,
         )
 
+    @library_admission.operation()
     async def rollback_import(
         self,
         session: AsyncSession,
@@ -700,6 +703,7 @@ class ImportService(
             progress_callback=progress_callback,
         )
 
+    @library_admission.operation()
     async def run_import(
         self,
         session: AsyncSession,

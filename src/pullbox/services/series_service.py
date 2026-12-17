@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 
 from pullbox.core.events import EventBus, IssueWanted, SeriesAdded
 from pullbox.core.exceptions import NotFoundError, ValidationError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_file_ownership import (
     referenced_library_files_for_target,
     require_mutable_library_target,
@@ -528,7 +529,7 @@ class SeriesService:
 
         # Reclaim empty/progress-only collision folders left behind by prior interrupted work.
         if folder_path.exists():
-            reclaimed = await asyncio.to_thread(reclaim_transient_series_folder, folder_path)
+            reclaimed = await library_admission.mutate(reclaim_transient_series_folder, folder_path)
             if reclaimed:
                 logger.warning(
                     "series_folder_reclaimed_transient_collision",
@@ -642,7 +643,7 @@ class SeriesService:
 
         # Don't overwrite an existing different folder
         if expected_path.exists() and expected_path != current_path:
-            reclaimed = await asyncio.to_thread(reclaim_transient_series_folder, expected_path)
+            reclaimed = await library_admission.mutate(reclaim_transient_series_folder, expected_path)
             if reclaimed:
                 logger.warning(
                     "series_folder_reclaimed_transient_collision",
@@ -666,8 +667,8 @@ class SeriesService:
         # Rename on disk
         if current_path.is_dir():
             try:
-                await asyncio.to_thread(expected_path.parent.mkdir, parents=True, exist_ok=True)
-                await asyncio.to_thread(current_path.rename, expected_path)
+                await library_admission.mutate(expected_path.parent.mkdir, parents=True, exist_ok=True)
+                await library_admission.mutate(current_path.rename, expected_path)
                 series.path = str(expected_path)
                 logger.info(
                     "series_folder_renamed",

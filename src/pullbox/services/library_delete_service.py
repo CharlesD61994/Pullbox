@@ -12,6 +12,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
 from pullbox.core.exceptions import ValidationError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.library import LibraryFile, LibraryFileStorageMode, LibraryRoot
 from pullbox.models.series import Series
@@ -256,6 +257,7 @@ async def build_delete_context(
     )
 
 
+@library_admission.operation()
 async def delete_library_entry(
     session: AsyncSession,
     *,

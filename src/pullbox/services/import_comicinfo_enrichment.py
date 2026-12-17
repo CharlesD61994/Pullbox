@@ -15,6 +15,7 @@ from sqlalchemy import select as sa_select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import joinedload
 
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.sqlite_lock import (
     SQLITE_LOCK_RETRY_ATTEMPTS,
     is_sqlite_locked_error,
@@ -133,6 +134,7 @@ async def run_pending_import_comicinfo_enrichment(
     return len(pending_job_ids)
 
 
+@library_admission.operation()
 async def run_import_comicinfo_enrichment(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -201,7 +203,7 @@ async def _run_import_comicinfo_enrichment_while_fenced(
             if inspect.iscoroutinefunction(apply_comicinfo):
                 await apply_comicinfo(prepared.artifact_path, prepared.payload)
             else:
-                apply_result = await asyncio.to_thread(
+                apply_result = await library_admission.mutate(
                     apply_comicinfo,
                     prepared.artifact_path,
                     prepared.payload,

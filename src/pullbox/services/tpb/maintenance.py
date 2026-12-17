@@ -1,17 +1,18 @@
 """Process-level exclusion for offline TPB conversion.
 
-The normal Docker supervisor and Python server hold shared leases. Offline
-conversion holds the exclusive lease. Do not remove the lock file while a
-process may hold it. External writers and older images must be stopped by the
-operator as well.
+Online and offline writers require an exclusive server lease. Never remove an
+active lock file. Stop external writers and older images before conversion.
 """
 
 from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from pathlib import Path
-from typing import Iterator
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
 
 
 @contextmanager
@@ -36,3 +37,23 @@ def runtime_lease(data_dir: Path, *, exclusive: bool = False) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
+
+
+_online_dir: Path | None = None
+
+
+def online_available(settings) -> bool:
+    return _online_dir is not None and _online_dir == settings.data_dir
+
+
+@contextmanager
+def serving(settings) -> Iterator[None]:
+    """Only the standard single-worker server can enable online transfers."""
+    global _online_dir
+    local = os.name == "posix" and settings.db_url.startswith("sqlite+aiosqlite:////")
+    with runtime_lease(settings.data_dir, exclusive=local):
+        _online_dir = settings.data_dir if local else None
+        try:
+            yield
+        finally:
+            _online_dir = None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -13,6 +12,7 @@ from sqlalchemy.orm import joinedload
 from pullbox.core.exceptions import NotFoundError
 from pullbox.core.file_ops import register_library_file
 from pullbox.core.file_safety import get_allowed_extensions
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_policy import (
     LibraryIngestPolicy,
     load_effective_library_ingest_policy,
@@ -177,7 +177,7 @@ async def execute_manual_issue_import(
         progress_callback: Callable[[str, int, int, str], Any] | None = None,
     ) -> bool:
         return bool(
-            await asyncio.to_thread(
+            await library_admission.mutate(
                 materialize_cbz_with_comicinfo,
                 source,
                 target,

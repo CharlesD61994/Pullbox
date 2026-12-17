@@ -18,13 +18,14 @@ from pullbox.models.issue import Issue, IssueStatus, IssueType
 from pullbox.models.library import LibraryFile
 from pullbox.models.pending_match import PendingMatch, PendingMatchStatus
 from pullbox.models.series import Series
-from pullbox.services.tpb.ownership import search_exclusions
 from pullbox.models.story_arc import (
     IssueStoryArc,
     StoryArc,
     StoryArcLifecycle,
     StoryArcResolutionState,
 )
+from pullbox.services.tpb.acquisition import individual_target
+from pullbox.services.tpb.ownership import search_exclusions
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -148,6 +149,7 @@ def wanted_issue_eligibility_filter(*, today: date | None = None) -> Any:
         )
     )
     return and_(
+        individual_target(),
         Issue.manual_skip.is_(False),
         or_(
             and_(
@@ -264,7 +266,7 @@ async def load_issue_search_target(
             Series.status_override.label("status_override"),
         )
         .join(Series, Series.id == Issue.series_id)
-        .where(Issue.id == issue_id)
+        .where(Issue.id == issue_id, individual_target())
         .limit(1)
     )
     row = result.first()
@@ -297,7 +299,7 @@ async def load_series_wanted_search_targets(
         )
         .join(Series, Series.id == Issue.series_id)
         .where(Issue.series_id == series_id)
-        .where(Issue.status == IssueStatus.WANTED)
+        .where(Issue.status == IssueStatus.WANTED, individual_target())
         .order_by(Issue.issue_number, Issue.issue_number_text, Issue.id)
     )
     targets = [_target_from_row(row) for row in result.all()]

@@ -20,6 +20,7 @@ from pullbox.config import get_settings
 from pullbox.core.config_resolver import get_application_secret
 from pullbox.core.exceptions import NotFoundError, ValidationError
 from pullbox.core.filesystem_policy import is_invalid_path_text
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_file_ownership import (
     build_file_identity_signature,
     validate_file_identity_signature,
@@ -607,7 +608,7 @@ def _restore_scope_digest(contexts: list[_CleanupContext]) -> str:
 async def _move_restore_source(context: _CleanupContext) -> Path:
     if context.destination is None:
         raise ValidationError("This file is already at the Mylar-recorded path.")
-    await asyncio.to_thread(shutil.move, str(context.source), str(context.destination))
+    await library_admission.mutate(shutil.move, str(context.source), str(context.destination))
     return context.destination.resolve(strict=True)
 
 
@@ -656,7 +657,7 @@ async def _update_restore_registration(
 async def _restore_source_moves(moved: list[tuple[Path, Path]]) -> None:
     for source, destination in reversed(moved):
         if os.path.lexists(destination) and not os.path.lexists(source):
-            await asyncio.to_thread(shutil.move, str(destination), str(source))
+            await library_admission.mutate(shutil.move, str(destination), str(source))
 
 
 async def preview_verified_misplaced_source_cleanup(
@@ -816,7 +817,7 @@ async def apply_misplaced_source_cleanup(
         validate_file_identity_signature(
             dict(expected_canonical_signature), duplicate.canonical_signature
         )
-        trash_path = await asyncio.to_thread(
+        trash_path = await library_admission.mutate(
             move_file_to_utility_trash,
             duplicate.source,
             duplicate.trash_dir,

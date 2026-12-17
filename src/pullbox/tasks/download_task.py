@@ -21,6 +21,7 @@ from sqlalchemy import select
 
 from pullbox.composition.events import build_domain_event_bus
 from pullbox.composition.providers import register_download_clients
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.sqlite_lock import run_sqlite_transaction_with_retry
 from pullbox.database import get_session_factory
 from pullbox.models.download import DownloadClientType
@@ -262,6 +263,7 @@ async def _auto_blocklist_on_failure(
     await auto_blocklist_on_download_failure(session, download, error_message)
 
 
+@library_admission.operation()
 async def monitor_downloads() -> None:
     """Poll download clients for status updates on active downloads.
 
@@ -397,6 +399,7 @@ async def monitor_downloads() -> None:
         _trigger_process_completed_now()
 
 
+@library_admission.operation()
 async def process_completed() -> None:
     """Post-process downloads that have completed but not yet been imported.
 

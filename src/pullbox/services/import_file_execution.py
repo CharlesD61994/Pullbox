@@ -1706,4 +1706,9 @@ async def _load_owned_issue_ids(
     owned_result = await session.execute(
         sa_select(LibraryFile.issue_id).where(LibraryFile.issue_id.in_(issue_ids))
     )
-    return {issue_id for issue_id in owned_result.scalars().all() if issue_id is not None}
+    from pullbox.config import get_settings
+    from pullbox.services.tpb.ownership import verified_sources
+
+    owned = {issue_id for issue_id in owned_result.scalars().all() if issue_id is not None}
+    owned.update(await verified_sources(session, get_settings().data_dir, issue_ids - owned))
+    return owned

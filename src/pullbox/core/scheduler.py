@@ -23,6 +23,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler  # type: ignore[impo
 from sqlalchemy.exc import OperationalError
 
 from pullbox.config import get_settings
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.log_deduper import log_deduped_warning
 from pullbox.core.log_sanitizer import sanitize_log_string
 from pullbox.core.scheduler_context import (
@@ -403,6 +404,7 @@ class PullboxScheduler:
         scheduler = self
 
         @wraps(func)
+        @library_admission.operation()
         async def wrapper() -> None:
             log = logger.bind(task_id=task_id)
             reserved_exclusive = False

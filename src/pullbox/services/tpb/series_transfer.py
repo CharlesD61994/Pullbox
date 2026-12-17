@@ -1,15 +1,18 @@
-"""Reviewed, resumable batch conversions for one series in offline maintenance."""
+"""Reviewed, resumable batch conversions for one series under exclusive admission."""
 
 from __future__ import annotations
 
 from sqlalchemy import select
 
-from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.tpb import TPBPlan
 
-from . import transfer
-from .maps import Record, digest, put, state, preferences
+from . import parking, transfer
+from .maps import Record, digest, preferences, put, state
 from .scan_guard import active_transfers
+
+
+class StalePreviewError(ValueError):
+    """Before creating a journal, inputs changed and must be reviewed again."""
 
 
 async def preview(db, settings, sid: int, mode: str) -> Record:
@@ -18,26 +21,28 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
     plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
     if not plan:
         raise ValueError("No TPB boundaries for this series")
-    active = [
-        row for row in await active_transfers(db)
-        if row["review"]["series_id"] == sid
-    ]
+    active = await active_transfers(db, sid)
     actions, blocked, waiting = [], [], []
     volumes = {b["volume"]: b for b in plan.books}
     active_volumes = {r["review"]["volume"] for r in active}
+    collected = set()
     if mode in {"issues", "legacy"}:
         for row in active:
             r = row["review"]
             if row["phase"] not in {"retired", "retiring", "restoring"}:
-                blocked.append({"volume": r["volume"], "reason": "Finish or cancel staged transfer first"})
+                blocked.append(
+                    {"volume": r["volume"], "reason": "Finish or cancel staged transfer first"}
+                )
             else:
+                collected.update(i["ref"]["issue_id"] for i in r["sources"])
                 actions.append({"action": "restore", "volume": r["volume"], "token": r["token"]})
     else:
-        collected = set()
         for row in active:
             r = row["review"]
             if row["phase"] != "retired":
-                blocked.append({"volume": r["volume"], "reason": "Resume individual transfer first"})
+                blocked.append(
+                    {"volume": r["volume"], "reason": "Resume individual transfer first"}
+                )
             else:
                 collected.update(i["ref"]["issue_id"] for i in r["sources"])
                 try:
@@ -45,7 +50,7 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
                     if update:
                         actions.append(update)
                 except (ValueError, OSError) as exc:
-                    waiting.append({"volume": r["volume"], "reason": str(exc)})
+                    blocked.append({"volume": r["volume"], "reason": str(exc)})
         for volume in sorted(volumes):
             if volume in active_volumes:
                 continue
@@ -59,22 +64,29 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
                 blocked.append({"volume": volume, "reason": "Overlapping TPB issue membership"})
                 continue
             collected.update(ids)
-            actions.append({"action": "convert", "volume": volume, "token": review["token"],
-                            "destination": review["destination"], "issue_count": len(review["sources"])})
-        if mode == "tpbs":
-            owned = set((await db.scalars(
-                select(Issue.id).where(Issue.series_id == sid, Issue.status == IssueStatus.OWNED)
-            )).all())
-            if owned - collected:
-                blocked.append({"volume": None, "reason":
-                    "TPBs Only would leave uncollected issues; use Latest until all are grouped."})
-    result = {"series_id": sid, "mode": mode, "revision": plan.revision,
-              "actions": actions, "blocked": blocked, "waiting": waiting}
+            actions.append(
+                {
+                    "action": "convert",
+                    "volume": volume,
+                    "token": review["token"],
+                    "destination": review["destination"],
+                    "issue_count": len(review["sources"]),
+                }
+            )
+    actions.extend(await parking.actions(db, settings, sid, mode, collected, blocked))
+    result = {
+        "series_id": sid,
+        "mode": mode,
+        "revision": plan.revision,
+        "actions": actions,
+        "blocked": blocked,
+        "waiting": waiting,
+    }
     return {**result, "token": digest(result)}
 
 
-async def apply(db, settings, sid: int, mode: str, token: str) -> Record:
-    """Apply a reviewed batch only during exclusive offline maintenance."""
+async def apply(db, settings, sid: int, mode: str, token: str, *, single=False) -> Record:
+    """Apply a reviewed batch only under exclusive admission."""
     if not (await preferences(db)).enabled:
         raise ValueError("Enable TPB assembly first")
     key = "series-transfer:" + token
@@ -100,7 +112,7 @@ async def apply(db, settings, sid: int, mode: str, token: str) -> Record:
     else:
         review = await preview(db, settings, sid, mode)
         if review["token"] != token:
-            raise ValueError("Batch preview changed; review again")
+            raise StalePreviewError("Batch preview changed; review again")
         if review["blocked"]:
             raise ValueError("Resolve blocked transfers before applying")
         row = {"review": review, "phase": "running", "done": []}
@@ -110,9 +122,11 @@ async def apply(db, settings, sid: int, mode: str, token: str) -> Record:
         if i in row["done"]:
             continue
         itoken = item["token"]
-        if item["action"] == "restore":
+        if item["action"] in {"park", "unpark"}:
+            await parking.apply(db, settings, sid, item)
+        elif item["action"] == "restore":
             await transfer.restore_sources(db, settings, itoken)
-        elif item["action"] == "refresh":
+        elif item["action"] in {"refresh", "repair"}:
             await transfer.refresh_published(db, settings, item)
         else:
             old = await state(db, "transfer:" + itoken)
@@ -122,6 +136,8 @@ async def apply(db, settings, sid: int, mode: str, token: str) -> Record:
         row = {**row, "done": [*row["done"], i]}
         await put(db, key, row)
         await db.commit()
+        if single and len(row["done"]) < len(review["actions"]):
+            return row
     row = {**row, "phase": "completed"}
     await put(db, key, row)
     await db.commit()

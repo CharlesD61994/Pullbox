@@ -15,6 +15,7 @@ import structlog
 from sqlalchemy import and_, delete, exists, func, insert, or_, select, tuple_, update
 
 from pullbox.core.exceptions import NotFoundError, ValidationError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.database import get_session_factory
 from pullbox.models.import_job import (
     ImportControlRequest,
@@ -2329,6 +2330,7 @@ async def _ready_import_story_arc_rollbacks(
     return ready
 
 
+@library_admission.operation()
 async def process_story_arc_sync_work(
     *,
     session_factory: async_sessionmaker[AsyncSession] | None = None,

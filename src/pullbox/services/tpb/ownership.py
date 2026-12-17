@@ -1,6 +1,6 @@
 """Explicit, verified ownership of issues transferred into locally assembled TPBs.
 
-A manifest alone never opts an issue into this registry. The future publication
+A manifest alone never opts an issue into this registry. The publication
 transaction must enroll it deliberately, after the replacement has been verified.
 """
 
@@ -8,20 +8,22 @@ from __future__ import annotations
 
 import asyncio
 import re
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.library import LibraryFile
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBState
 
-from .archive import recover_issue, safe, verified_archive
+from .archive import checksum, recover_issue, safe, verified_archive
 from .maps import Record, matches, put, state
+from .scan_guard import active_transfers
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from sqlalchemy.ext.asyncio import AsyncSession
 
 PREFIX = "tpb-owned:"
@@ -81,6 +83,28 @@ async def valid_manifest(
     return cache[key]
 
 
+async def original_path(data_dir: Path, own: Record) -> Path | None:
+    """Only trust a verified copy below private recovery storage."""
+    original = own.get("original")
+    if not original:
+        return None
+    try:
+        path = safe(safe(data_dir, "tpb-recovery"), original["path"])
+        if await asyncio.to_thread(checksum, path) == original["sha256"]:
+            return path
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def _enrollments():
+    return (
+        select(TPBState, Issue)
+        .join(Issue, Issue.id == TPBState.value["ref"]["issue_id"].as_integer())
+        .where(TPBState.key.startswith(PREFIX))
+    )
+
+
 async def verified_sources(
     db: AsyncSession,
     data_dir: Path,
@@ -91,31 +115,29 @@ async def verified_sources(
     """Find verified sources for deliberately enrolled issues, not arbitrary maps."""
     if issue_ids is not None and not issue_ids:
         return {}
+    query = _enrollments()
+    if search_only:
+        query = query.where(Issue.status.in_((IssueStatus.WANTED, IssueStatus.SKIPPED)))
     rows = []
     if issue_ids is None:
-        rows = (await db.scalars(select(TPBState).where(TPBState.key.startswith(PREFIX)))).all()
+        rows = (await db.execute(query)).all()
     else:
         keys = [PREFIX + str(i) for i in sorted(issue_ids)]
         for start in range(0, len(keys), 500):
             rows.extend(
-                (await db.scalars(
-                    select(TPBState).where(TPBState.key.in_(keys[start:start + 500]))
-                )).all()
+                (await db.execute(query.where(TPBState.key.in_(keys[start : start + 500])))).all()
             )
     cache: dict[str, Record] = {}
     result: dict[int, Record] = {}
-    for row in rows:
+    for row, issue in rows:
         ref = row.value.get("ref", {})
         issue_id = ref.get("issue_id")
         if not isinstance(issue_id, int) or row.key != PREFIX + str(issue_id):
             continue
-        issue = await db.get(Issue, issue_id)
         if (
-            issue is None
-            or not matches(ref, identity(issue))
+            not matches(ref, identity(issue))
             or issue.manual_skip
             or issue.status == IssueStatus.DOWNLOADING
-            or (search_only and issue.status not in {IssueStatus.WANTED, IssueStatus.SKIPPED})
         ):
             continue
         for key in row.value.get("manifests", []):
@@ -123,10 +145,26 @@ async def verified_sources(
             if membership(manifest, issue):
                 result[issue_id] = manifest
                 break
+        if issue_id not in result and await original_path(data_dir, row.value):
+            result[issue_id] = {
+                "volume": None,
+                "series_id": issue.series_id,
+                "original": row.value["original"],
+                "parked": bool(row.value.get("park")),
+            }
     return result
 
 
 async def recovered_source(db: AsyncSession, data_dir: Path, issue: Issue) -> Path:
+    own = await state(db, PREFIX + str(issue.id))
+    if (
+        own.get("ref") == identity(issue)
+        and not issue.manual_skip
+        and issue.status != IssueStatus.DOWNLOADING
+    ):
+        original = await original_path(data_dir, own)
+        if original:
+            return original
     manifests = await verified_sources(db, data_dir, {issue.id})
     manifest = manifests.get(issue.id)
     if not manifest:
@@ -140,26 +178,43 @@ async def search_exclusions(db: AsyncSession, issue_ids: set[int] | None = None)
     """Recheck real archives before suppressing automatic acquisition."""
     from pullbox.config import get_settings
 
-    return set(await verified_sources(
-        db, get_settings().data_dir, issue_ids, search_only=True
-    ))
+    return set(await verified_sources(db, get_settings().data_dir, issue_ids, search_only=True))
 
 
 async def register(
-    db: AsyncSession, data_dir: Path, issue: Issue, manifest_key: str
+    db: AsyncSession, data_dir: Path, issue: Issue, manifest_key: str, *, original=None
 ) -> None:
     """Record deliberate ownership transfer; callers own the surrounding transaction."""
     manifest = await valid_manifest(db, data_dir, manifest_key, {})
-    if (
-        issue.status != IssueStatus.OWNED
-        or issue.manual_skip
-        or not membership(manifest, issue)
-    ):
+    if issue.status != IssueStatus.OWNED or issue.manual_skip or not membership(manifest, issue):
         raise ValueError("Cannot register incomplete or unverified TPB ownership")
     key = PREFIX + str(issue.id)
     old = await state(db, key)
-    keys = old.get("manifests", []) if old.get("ref") == identity(issue) else []
-    await put(db, key, {"ref": identity(issue), "manifests": list(dict.fromkeys([*keys, manifest_key]))})
+    if old.get("ref") != identity(issue):
+        old = {}
+    keys = old.get("manifests", [])
+    if original:
+        old = {**old, "original": original}
+    await put(
+        db,
+        key,
+        {**old, "ref": identity(issue), "manifests": list(dict.fromkeys([*keys, manifest_key]))},
+    )
+
+
+async def _legacy_backups(db: AsyncSession) -> dict[int, tuple[Record, Record]]:
+    """Older transfers stored the exact copy only in the transfer journal."""
+    result = {}
+    for row in await active_transfers(db):
+        if row["phase"] not in {"retiring", "retired"}:
+            continue
+        review = row["review"]
+        by_id = {b["file_id"]: b for b in row.get("backups", [])}
+        for item in review["sources"]:
+            backup = by_id.get(item["file_id"])
+            if backup and backup.get("sha256") == item["sha256"]:
+                result[item["ref"]["issue_id"]] = (review, backup)
+    return result
 
 
 async def reconcile(db: AsyncSession, data_dir: Path) -> int:
@@ -169,34 +224,39 @@ async def reconcile(db: AsyncSession, data_dir: Path) -> int:
     with individual associations here. Invalid ownership evidence is retained for
     review; a missing issue becomes wanted/skipped according to its series.
     """
-    rows = (
-        await db.scalars(select(TPBState).where(TPBState.key.startswith(PREFIX)))
-    ).all()
-    if not rows:
-        return 0
+    no_file = ~select(LibraryFile.id).where(LibraryFile.issue_id == Issue.id).exists()
+    rows = (await db.execute(_enrollments().where(no_file))).all()
+    legacy = None
     cache: dict[str, Record] = {}
     changed = 0
-    for row in rows:
+    for row, issue in rows:
         ref = row.value.get("ref", {})
         issue_id = ref.get("issue_id")
         if not isinstance(issue_id, int) or row.key != PREFIX + str(issue_id):
             continue
-        issue = await db.get(Issue, issue_id)
         if (
-            issue is None
-            or not matches(ref, identity(issue))
+            not matches(ref, identity(issue))
             or issue.manual_skip
             or issue.status == IssueStatus.DOWNLOADING
         ):
             continue
-        if await db.scalar(select(LibraryFile.id).where(LibraryFile.issue_id == issue.id).limit(1)):
-            continue
+        if "original" not in row.value:
+            if legacy is None:
+                legacy = await _legacy_backups(db)
+            if issue_id in legacy:
+                review, backup = legacy[issue_id]
+                if (
+                    review["manifest"] in row.value.get("manifests", ())
+                    and any(item["ref"] == ref for item in review["sources"])
+                    and await original_path(data_dir, {"original": backup})
+                ):
+                    row.value = {**row.value, "original": backup}
         valid = False
         for key in row.value.get("manifests", []):
             if membership(await valid_manifest(db, data_dir, key, cache), issue):
                 valid = True
                 break
-        if valid:
+        if valid or await original_path(data_dir, row.value):
             desired = IssueStatus.OWNED
         elif issue.status == IssueStatus.OWNED:
             series = await db.get(Series, issue.series_id)
@@ -204,6 +264,17 @@ async def reconcile(db: AsyncSession, data_dir: Path) -> int:
         else:
             continue
         if issue.status != desired:
-            issue.status = desired
-            changed += 1
+            # Never overwrite a concurrent skip, download or newly registered issue.
+            result = await db.execute(
+                update(Issue)
+                .where(
+                    Issue.id == issue.id,
+                    Issue.status == issue.status,
+                    Issue.manual_skip.is_(False),
+                    no_file,
+                )
+                .values(status=desired)
+                .returning(Issue.id)
+            )
+            changed += int(result.scalar_one_or_none() is not None)
     return changed

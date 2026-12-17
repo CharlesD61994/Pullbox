@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from pullbox.config import get_settings
+from pullbox.core.library_admission import library as library_admission
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -164,6 +165,7 @@ async def _run_metadata_refresh_step() -> str:
     return "Series metadata refresh completed."
 
 
+@library_admission.operation()
 async def run_restore_recovery_if_pending(
     *,
     data_dir: Path | None = None,

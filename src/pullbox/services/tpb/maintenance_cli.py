@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from pullbox.config import get_settings
 from pullbox.database import dispose_engine, get_session_factory
+from pullbox.models.direct_acquisition import DirectAcquisitionAttempt, DirectAcquisitionState
 from pullbox.models.download import DownloadHistory, DownloadState
 from pullbox.models.import_job import ImportJob, ImportJobStatus
 from pullbox.utilities.models import JobState, UtilityJob
@@ -35,6 +36,15 @@ async def require_idle(db) -> None:
         ))).limit(1)
     ):
         raise ValueError("Finish or cancel outstanding utility jobs first")
+    if await db.scalar(
+        select(DirectAcquisitionAttempt.id).where(DirectAcquisitionAttempt.state.in_((
+            DirectAcquisitionState.RESOLVING, DirectAcquisitionState.PLANNED,
+            DirectAcquisitionState.QUEUED, DirectAcquisitionState.DOWNLOADING,
+            DirectAcquisitionState.VALIDATING, DirectAcquisitionState.POST_PROCESSING,
+            DirectAcquisitionState.RETRY_PENDING, DirectAcquisitionState.PAUSED,
+        ))).limit(1)
+    ):
+        raise ValueError("Finish direct downloads first")
     if await db.scalar(
         select(DownloadHistory.id).where(DownloadHistory.state.in_((
             DownloadState.QUEUED, DownloadState.SENT, DownloadState.DOWNLOADING,

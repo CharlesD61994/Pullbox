@@ -12,6 +12,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+from pullbox.core.library_admission import library as library_admission
 from pullbox.models.direct_acquisition import (
     DirectAcquisitionAttempt,
     DirectAcquisitionState,
@@ -312,6 +313,7 @@ class DirectAcquisitionRunner:
                 )
             return outcome
 
+    @library_admission.operation()
     async def recover_and_dispatch(
         self,
         *,
@@ -448,6 +450,7 @@ class DirectAcquisitionRunner:
             )
         return attempt
 
+    @library_admission.operation()
     async def _run(
         self,
         acquisition_id: int,

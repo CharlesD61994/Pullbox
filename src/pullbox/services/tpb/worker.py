@@ -21,7 +21,8 @@ from pullbox.models.publisher import Publisher
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
-from .archive import assemble, stamp
+from .archive import assemble, checksum
+from .automatic import reconcile as reconcile_automatic
 from .covers import VERIFIED, discover, preview
 from .maps import (
     Preferences,
@@ -32,8 +33,8 @@ from .maps import (
     digest,
     edition_key,
     effective_book,
-    isbn_key,
     hydrate_pending,
+    isbn_key,
     matches,
     preferences,
     put,
@@ -79,9 +80,7 @@ async def snapshot(
             if i is None or data_dir is None or i.manual_skip:
                 raise ValueError("Required issue unavailable")
             # Do not silently bypass a disabled or ambiguous individual association.
-            if await db.scalar(
-                select(LibraryFile.id).where(LibraryFile.issue_id == i.id).limit(1)
-            ):
+            if await db.scalar(select(LibraryFile.id).where(LibraryFile.issue_id == i.id).limit(1)):
                 raise ValueError("Individual source unavailable; review library association")
             if not matches(ref, identity(i)):
                 raise ValueError("Issue identity changed. Review boundaries.")
@@ -143,6 +142,13 @@ def selected_cover(prefs: Preferences, art: Record) -> str:
     return ""
 
 
+def _intact(path: Path) -> bool:
+    try:
+        return checksum(path) == path.stem
+    except (OSError, ValueError):
+        return False
+
+
 async def work(
     factory: async_sessionmaker[AsyncSession],
     settings: PullboxSettings,
@@ -187,9 +193,11 @@ async def work(
                 if row:
                     row.value = result
                     await db.commit()
-                return False
+                return bool(effective["isbn"] and not supplied)
             try:
-                result = await discover(factory, root, series, {**effective, "prefer_hd": True}, old.get("url", ""))
+                result = await discover(
+                    factory, root, series, {**effective, "prefer_hd": True}, old.get("url", "")
+                )
             except Exception:
                 log.warning("tpb_cover_provider_failed", series_id=sid)
                 result = {"status": "Provider unavailable"}
@@ -211,15 +219,20 @@ async def work(
                 return None
             art = await state(db, edition_key(sid, b))
             cover = selected_cover(prefs, art)
-            changed = old.get("file") and old.get("cover") != cover
+            effective = await effective_book(db, sid, b)
+            changed = old.get("file") and (
+                old.get("cover") != cover or old.get("isbn", b["isbn"]) != effective["isbn"]
+            )
             if not (prefs.automatic or old.get("queued") or changed):
                 return None
             signature = None
             try:
                 paths, labels = await snapshot(db, b, settings.data_dir)
-                metadata = await enrich(db, sid, await effective_book(db, sid, b))
+                metadata = await enrich(db, sid, effective)
                 await db.commit()
-                stats = await asyncio.to_thread(lambda: [stamp(p) for p in paths])
+                source_hashes = await asyncio.to_thread(
+                    lambda: [(p.name, checksum(p)) for p in paths]
+                )
                 signature = digest(
                     [
                         series,
@@ -227,7 +240,7 @@ async def work(
                         metadata["creators"],
                         metadata["publisher"],
                         metadata["isbn"],
-                        stats,
+                        source_hashes,
                         cover,
                         prefs.preserve,
                         prefs.verify_pages,
@@ -237,7 +250,8 @@ async def work(
                 if (
                     not old.get("queued")
                     and old.get("signature") == signature
-                    and (old.get("error") or (root / old["file"]).is_file())
+                    and not old.get("error")
+                    and await asyncio.to_thread(_intact, root / old["file"])
                 ):
                     return None
                 if cover and art["staging"] != prefs.staging:
@@ -270,6 +284,7 @@ async def work(
                     signature=signature,
                     staging=prefs.staging,
                     cover=cover,
+                    isbn=effective["isbn"],
                     status="Local TPB · extras missing"
                     if b["missing_extras"]
                     else "Locally assembled",
@@ -291,7 +306,9 @@ async def work(
                 return None
             db.add(TPBState(key=key, value=result))
         await db.commit()
-        return lane == "cover" and result.get("status") in VERIFIED
+        if lane == "cover":
+            return result.get("status") in VERIFIED or bool(effective["isbn"] and not supplied)
+        return False
 
 
 @contextmanager
@@ -335,14 +352,17 @@ async def cycle(
     lane: str,
     build_signal: asyncio.Event | None = None,
 ) -> None:
+    if lane == "build" and not settings.tpb_reader_root:
+        await reconcile_automatic(factory, settings, build_signal, resume_only=True)
     async with factory() as db:
         prefs = await preferences(db)
         if not prefs.enabled:
             return
         plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
         if lane == "build":
-            if await reconcile_ownership(db, settings.data_dir):
-                await db.commit()
+            await reconcile_ownership(db, settings.data_dir)
+            # Include links to exact copies from older transfer journals.
+            await db.commit()
             changed = False
             for plan, _ in plans:
                 refs = [r for b in plan.books for r in b["issues"]]
@@ -362,7 +382,7 @@ async def cycle(
         jobs: list[tuple[int, str, Record]] = []
         for plan, series in plans:
             sid = plan.series_id
-            keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key)]
+            keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key, isbn_key)]
             records = dict(
                 (
                     await db.execute(
@@ -376,10 +396,14 @@ async def cycle(
                 if lane == "cover":
                     if not should_search(prefs, book, art):
                         continue
-                elif any(r["issue_id"] is None for r in book["issues"]):
-                    continue
-                elif not (
-                    prefs.automatic
+                elif any(r["issue_id"] is None for r in book["issues"]) or not (
+                    (
+                        build.get("file")
+                        and not book["isbn"]
+                        and records.get(isbn_key(sid, book), {}).get("isbn", "")
+                        != build.get("isbn", "")
+                    )
+                    or prefs.automatic
                     or build.get("queued")
                     or (build.get("file") and build.get("cover") != selected_cover(prefs, art))
                 ):
@@ -395,13 +419,11 @@ async def cycle(
         except Exception:
             log.exception("tpb_work_failed", series_id=sid)
     if lane == "build" and not settings.tpb_reader_root:
-        from .automatic import reconcile as reconcile_automatic
-
         from .publication import scan_in_place
 
+        await reconcile_automatic(factory, settings, build_signal)
         async with factory() as db:
             await scan_in_place(db, await preferences(db), settings)
-        await reconcile_automatic(factory, settings)
     if lane == "build" and settings.tpb_reader_root:
         try:
             async with factory() as db:

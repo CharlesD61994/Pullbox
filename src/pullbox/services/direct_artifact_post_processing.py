@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import joinedload
 
 from pullbox.core.issue_numbers import format_issue_number
+from pullbox.core.library_admission import library as library_admission
 from pullbox.models.download import DownloadState
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.library import LibraryFile
@@ -116,7 +117,7 @@ async def run_direct_artifact_post_processing(
     if library_file is None:
         raise RuntimeError("Direct artifact post-processing did not register a library file.")
     final_path = Path(library_file.file_path)
-    await asyncio.to_thread(
+    await library_admission.mutate(
         _materialize_library_symlink,
         final_path,
         source_path,
@@ -209,7 +210,7 @@ async def run_direct_artifact_pack_post_processing(
                 allow_resource_safety_exception=allow_resource_safety_exception,
             )
             imported_results.append(imported)
-            await asyncio.to_thread(
+            await library_admission.mutate(
                 _materialize_library_symlink,
                 Path(imported.library_file.file_path),
                 prepared.source_path,
@@ -218,7 +219,7 @@ async def run_direct_artifact_pack_post_processing(
         # The executor rolls database state back. Remove any files copied before a later
         # member failed so a rejected pack never leaves partial library artifacts behind.
         for result in imported_results:
-            await asyncio.to_thread(Path(result.library_file.file_path).unlink, missing_ok=True)
+            await library_admission.mutate(Path(result.library_file.file_path).unlink, missing_ok=True)
         raise
     primary_import_result = next(
         (result for result in imported_results if result.issue_id == issue_id),

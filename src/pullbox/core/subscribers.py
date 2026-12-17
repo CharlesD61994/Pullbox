@@ -15,6 +15,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.orm import aliased
 
+from pullbox.core.library_admission import library as library_admission
 from pullbox.database import get_session_factory
 from pullbox.models.download import DownloadHistory
 from pullbox.models.issue import Issue, IssueStatus
@@ -247,6 +248,7 @@ async def _download_covers_for_series(event: SeriesAdded) -> None:
     )
 
 
+@library_admission.operation()
 async def _search_new_series(event: SeriesAdded) -> None:
     """Search indexers for wanted issues if the series is monitored.
 
@@ -369,6 +371,7 @@ async def recover_recent_search_on_add_misses() -> int:
     return len(series_ids)
 
 
+@library_admission.operation()
 async def _run_recovered_search_on_add(series_id: int) -> None:
     from pullbox.tasks.search_task import search_series_issues
 

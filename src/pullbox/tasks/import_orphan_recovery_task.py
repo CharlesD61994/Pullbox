@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
+from pullbox.core.library_admission import library as library_admission
 from pullbox.database import get_session_factory
 from pullbox.schemas.import_job import OrphanRecoveryProgressResponse, RecoverOrphanRequest
 from pullbox.services.import_job_execution import calculate_import_file_progress_pct
@@ -86,6 +87,7 @@ async def _queue_orphan_recovery_progress(
     await queue_operation_progress(build_orphan_recovery_operation_update(progress))
 
 
+@library_admission.operation()
 async def _run_orphan_recovery(
     imported_series_id: int,
     request_payload: dict[str, Any],

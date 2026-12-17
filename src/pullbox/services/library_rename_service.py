@@ -12,6 +12,7 @@ import structlog
 from sqlalchemy import or_, select
 
 from pullbox.core.exceptions import ValidationError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_file_ownership import require_mutable_library_target
 from pullbox.models.library import LibraryFile
 from pullbox.models.series import Series
@@ -91,6 +92,7 @@ async def _sync_folder_records(session: AsyncSession, *, before_path: str, after
         library_file.file_name = Path(next_path).name
 
 
+@library_admission.operation()
 async def rename_library_entry(
     session: AsyncSession,
     *,

@@ -11,6 +11,7 @@ import structlog
 from sqlalchemy import select
 
 from pullbox.core.exceptions import ValidationError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_file_ownership import require_mutable_library_target
 from pullbox.models.library import FileFormat, LibraryFile
 from pullbox.utilities.executors.file_converter import convert_file
@@ -66,6 +67,7 @@ def _conversion_error_message(exc: Exception) -> str:
     return "Conversion could not be completed."
 
 
+@library_admission.operation()
 async def convert_library_file(
     session: AsyncSession,
     *,

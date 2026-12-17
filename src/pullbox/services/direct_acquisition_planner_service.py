@@ -175,7 +175,14 @@ async def plan_direct_acquisition(
     now: Callable[[], datetime] | None = None,
 ) -> DirectAcquisitionPlanningResult:
     """Resolve and persist one direct candidate using current host eligibility."""
+    from pullbox.services.tpb.acquisition import acquisition_blocker
+
     attempt = await _load_attempt(session, acquisition_id)
+    snapshot = attempt.candidate_snapshot or {}
+    if reason := await acquisition_blocker(
+        session, attempt.issue_id, snapshot.get("display_title", ""), snapshot.get("raw_title", "")
+    ):
+        raise DirectAcquisitionPlanningError("individual_issue_required", reason)
     pre_plan_review = (
         attempt.state is DirectAcquisitionState.INTERVENTION and not attempt.artifact_attempts
     )
@@ -195,6 +202,9 @@ async def plan_direct_acquisition(
             provider_secret_loader=provider_secret_loader,
             deadline=clock() + timedelta(seconds=_RESOLVE_SECONDS),
         )
+        editions = [artifact.edition for artifact in response.artifacts if artifact.edition]
+        if editions and (reason := await acquisition_blocker(session, attempt.issue_id, *editions)):
+            raise DirectAcquisitionPlanningError("individual_issue_required", reason)
         if response.quota is not None:
             record_provider_quota(provider, response.quota, observed_at=clock())
         host_configs = await _load_host_configs(session)

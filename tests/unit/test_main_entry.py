@@ -156,6 +156,7 @@ class TestMainRuntimeSettings:
             host="192.168.1.1",
             port=9999,
             factory=True,
+            workers=1,
             timeout_graceful_shutdown=5,
         )
 
@@ -197,6 +198,7 @@ class TestMainRuntimeSettings:
             host="0.0.0.0",
             port=8585,
             factory=True,
+            workers=1,
             timeout_graceful_shutdown=5,
             ssl_certfile=str(cert),
             ssl_keyfile=str(key),
@@ -234,5 +236,6 @@ class TestMainRuntimeSettings:
             host="127.0.0.1",
             port=8585,
             factory=True,
+            workers=1,
             timeout_graceful_shutdown=5,
         )

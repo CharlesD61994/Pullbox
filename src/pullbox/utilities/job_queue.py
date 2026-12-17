@@ -19,6 +19,7 @@ import structlog
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: TC002
 
+from pullbox.core.library_admission import library as library_admission
 from pullbox.services.utility_operation_progress import project_utility_operation_progress
 from pullbox.utilities.job_queue_batch_processing import process_dispatch_batches
 from pullbox.utilities.job_queue_config import (
@@ -257,6 +258,7 @@ class JobQueueManager:
 
     # ── Dispatch ──────────────────────────────────────────────
 
+    @library_admission.operation()
     async def dispatch_next(self) -> None:
         """Drain queued jobs until the serial queue becomes idle.
 
@@ -418,6 +420,7 @@ class JobQueueManager:
 
         return len(interrupted)
 
+    @library_admission.operation()
     async def recover_and_dispatch(self) -> int:
         """Recover interrupted jobs, then restart serial dispatch for queued work."""
         async with self._session_factory() as session:

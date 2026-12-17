@@ -18,10 +18,9 @@ from pullbox.models.library import LibraryFile, LibraryRoot
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
-from .archive import checksum, safe, stamp, temporary
+from .archive import checksum, recover_issue, safe, stamp, temporary
 from .maps import Preferences, Record, build_key, digest, put, state
-from .ownership import verified_sources, manifest_root
-from .archive import recover_issue
+from .ownership import manifest_root, verified_sources
 
 
 def title(name: str) -> str:
@@ -119,6 +118,12 @@ async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSett
                 continue
             series = await db.get(Series, sid)
             if series is None:
+                continue
+            if "original" in manifest:
+                original = manifest["original"]
+                path = Path(original["path"])
+                name = f"{title(series.title)} ({sid})/Issue {title(issue.issue_number_text or str(i))} ({i}){path.suffix}"
+                wanted[name] = (path, original["sha256"])
                 continue
             source = await asyncio.to_thread(
                 recover_issue, manifest_root(settings.data_dir, manifest), manifest, i

@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from pullbox.config import get_settings
+from pullbox.core.library_admission import library as library_admission
 
 logger = structlog.get_logger(__name__)
 
@@ -390,7 +391,7 @@ async def database_maintenance_window(*, reason: str) -> AsyncGenerator[None, No
     """Temporarily pause new DB sessions for exclusive maintenance work."""
     global _maintenance_reason
 
-    async with _maintenance_lock:
+    async with library_admission.operation(), _maintenance_lock:
         _maintenance_reason = reason
         _maintenance_gate.clear()
         try:

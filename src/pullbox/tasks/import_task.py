@@ -10,6 +10,7 @@ import structlog
 from sqlalchemy import select as sa_select
 
 from pullbox.core.exceptions import JobCancelledError, JobPausedError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.sqlite_lock import (
     SQLITE_LOCK_RETRY_ATTEMPTS,
     is_sqlite_locked_error,
@@ -429,6 +430,7 @@ class ImportRunner:
         self._active_job_id: int | None = None
         self._dispatch_recovered_requested = False
 
+    @library_admission.operation()
     async def recover_and_dispatch(self) -> int:
         """Recover interrupted imports and resume any runnable job."""
         recovered = await recover_stuck_import_jobs(self._session_factory)
@@ -531,6 +533,7 @@ class ImportRunner:
         self._worker_task = asyncio.create_task(self._run_job_sequence(job_id))
         self._worker_task.add_done_callback(self._on_worker_done)
 
+    @library_admission.operation()
     async def _run_job_sequence(self, job_id: int) -> None:
         """Drain recovered jobs serially while each predecessor reaches an idle state."""
         current_job_id: int | None = job_id
@@ -790,6 +793,7 @@ def set_import_runner(runner: ImportRunner) -> None:
     _import_runner = runner
 
 
+@library_admission.operation()
 async def _run_single_job_once(
     job_id: int,
     *,

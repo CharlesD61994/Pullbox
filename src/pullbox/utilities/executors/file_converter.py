@@ -10,7 +10,6 @@ adding trash management, rollback support, and batch item generation.
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import os
@@ -87,9 +86,9 @@ async def convert_file(
     if target_path.exists():
         raise FileExistsError(f"Target file already exists: {target_path}")
 
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(
-        None,
+    from pullbox.core.library_admission import library
+
+    return await library.mutate(
         partial(
             _convert_sync,
             source,

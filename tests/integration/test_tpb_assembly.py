@@ -275,7 +275,7 @@ def test_exclusive_tpb_maintenance_lease(tmp_path):
 
 
 async def test_published_cover_refresh_and_komga_retry(library, httpx_mock):
-    from pullbox.services.tpb import transfer, series_transfer
+    from pullbox.services.tpb import series_transfer, transfer
 
     factory, settings = library
     settings = settings.model_copy(update=dict(
@@ -429,9 +429,10 @@ async def test_transfer_shelf_and_reader_modes_after_retirement(library):
 
 async def test_offline_conversion_and_read_only_preview(library):
     from argparse import Namespace
+
     from pullbox.api.v1.tpb import preview_transfer
     from pullbox.services.tpb.maintenance_cli import execute
-    from pullbox.utilities.models import UtilityJob, JobState
+    from pullbox.utilities.models import JobState, UtilityJob
 
     factory, settings = library
     async with factory() as db:
@@ -552,7 +553,7 @@ async def test_in_place_transfer_staging_is_verified_and_non_destructive(library
 
     factory, settings = library
     async with factory() as db:
-        b = await save(db, settings, book(101, 102))
+        await save(db, settings, book(101, 102))
         await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
     await worker.cycle(factory, settings, "build")
     original = settings.library_root / "1.cbz"
@@ -971,3 +972,432 @@ def test_symlink_escape_and_reader_root_guard(tmp_path):
         archive.safe(tmp_path, "live/test.cbz")
     with pytest.raises(ValueError):
         archive.safe(tmp_path, "../elsewhere.cbz")
+
+
+async def online_setup(library, mode="latest", ids=(101, 102)):
+    factory, settings = library
+    settings = settings.model_copy(update={"tpb_reader_root": None})
+    async with factory() as db:
+        b = await save(db, settings, book(*ids))
+        await put(
+            db,
+            "settings",
+            Preferences(enabled=True, automatic=True, in_place=True, mode=mode).model_dump(),
+        )
+        await db.commit()
+    return factory, settings, b
+
+
+async def set_mode(factory, mode):
+    async with factory() as db:
+        await put(
+            db,
+            "settings",
+            Preferences(enabled=True, automatic=True, in_place=True, mode=mode).model_dump(),
+        )
+        await db.commit()
+
+
+async def test_online_exclusion_download_import_and_request(library, monkeypatch):
+    import asyncio
+
+    from pullbox.core.library_admission import LibraryAdmissionMiddleware
+    from pullbox.services.tpb import automatic, maintenance, transfer
+    from pullbox.tasks import download_task, issue_import_task
+
+    factory, settings, _ = await online_setup(library)
+    started, release = asyncio.Event(), asyncio.Event()
+    entered = []
+    original = transfer.stage
+
+    async def stage(*args):
+        started.set()
+        await release.wait()
+        return await original(*args)
+
+    async def download(*args, **kwargs):
+        entered.append("download")
+
+    async def app(scope, receive, send):
+        entered.append(scope["path"])
+
+    async def importing(*args, **kwargs):
+        entered.append("import")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(download_task, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(download_task._download_queue, "process_completed", download)
+    monkeypatch.setattr(issue_import_task, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(issue_import_task, "prepare_manual_issue_import", importing)
+    monkeypatch.setattr(transfer, "stage", stage)
+    middleware = LibraryAdmissionMiddleware(app)
+    with maintenance.serving(settings):
+        with pytest.raises(RuntimeError):
+            with maintenance.runtime_lease(settings.data_dir, exclusive=True):
+                pytest.fail("concurrent offline writer")
+        publication_task = asyncio.create_task(worker.cycle(factory, settings, "build"))
+        await asyncio.wait_for(started.wait(), 5)
+        tasks = [
+            asyncio.create_task(download_task.process_completed()),
+            asyncio.create_task(
+                issue_import_task._run_issue_import(1, {"file_path": "/tmp/test.cbz"})
+            ),
+            asyncio.create_task(
+                middleware(
+                    {"type": "http", "path": "/api/v1/library", "method": "POST"}, None, None
+                )
+            ),
+        ]
+        await middleware({"type": "http", "path": "/ping", "method": "GET"}, None, None)
+        await asyncio.sleep(0)
+        assert entered == ["/ping"]
+        publication_task.cancel()
+        await asyncio.sleep(0)
+        assert not publication_task.done() and entered == ["/ping"]
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await publication_task
+        await asyncio.gather(*tasks, return_exceptions=True)
+        assert sorted(entered) == ["/api/v1/library", "/ping", "download", "import"]
+        async with factory() as db:
+            assert (await state(db, automatic.KEY))["phase"] == "completed"
+        assert len(list(settings.library_root.glob("TPB*.cbz"))) == 1
+
+
+async def test_online_waits_for_inflight_job_and_rechecks_database(library, monkeypatch):
+    import asyncio
+
+    from pullbox.services.tpb import automatic, maintenance
+    from pullbox.tasks import download_task
+
+    factory, settings, _ = await online_setup(library)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def downloading(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    async def pending(_db):
+        raise ValueError("Pending import")
+
+    monkeypatch.setattr(download_task, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(download_task._download_queue, "process_completed", downloading)
+    with maintenance.serving(settings):
+        task = asyncio.create_task(download_task.process_completed())
+        await entered.wait()
+        try:
+            await worker.cycle(factory, settings, "build")
+            async with factory() as db:
+                assert (await state(db, automatic.KEY))["phase"] == "queued"
+            assert (settings.library_root / "1.cbz").exists()
+        finally:
+            release.set()
+            await task
+        with monkeypatch.context() as patch:
+            patch.setattr(automatic, "require_idle", pending)
+            await automatic.reconcile(factory, settings, resume_only=True)
+        async with factory() as db:
+            assert (await state(db, automatic.KEY))["phase"] == "deferred"
+            assert (settings.library_root / "1.cbz").exists()
+
+
+async def test_online_private_issues_reversible_and_collectible(library, monkeypatch):
+    from pullbox.services import search_targets
+    from pullbox.services.tpb import automatic, maintenance
+
+    factory, settings, _ = await online_setup(library, "tpbs", (101,))
+    monkeypatch.setattr("pullbox.config.get_settings", lambda: settings)
+    folder = settings.library_root
+    originals = {i: (folder / f"{i}.cbz").read_bytes() for i in (1, 2)}
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            status = await state(db, automatic.KEY)
+            assert status["phase"] == "completed", status["status"]
+            assert not (folder / "2.cbz").exists()
+            assert (folder / "3.cbz").exists()
+            assert len(list(folder.glob("TPB*.cbz"))) == 1
+            assert (await db.get(Issue, 2)).status == IssueStatus.OWNED
+            assert (await shelf(1, None, db))["items"][2]["parked"]
+            (await db.get(Issue, 2)).status = IssueStatus.WANTED
+            await db.commit()
+            assert not await search_targets.load_series_wanted_search_targets(db, 1)
+        await set_mode(factory, "latest")
+        await worker.cycle(factory, settings, "build")
+        assert (folder / "2.cbz").read_bytes() == originals[2]
+        assert not (folder / "1.cbz").exists()
+        await set_mode(factory, "tpbs")
+        await worker.cycle(factory, settings, "build")
+        assert not (folder / "2.cbz").exists()
+        async with factory() as db:
+            draft = Draft(books=[book(101), book(102).model_copy(update={"volume": 2})], revision=1)
+            draft.token = (await boundaries(1, draft, None, db, settings, REQUEST))["token"]
+            await boundaries(1, draft, None, db, settings, REQUEST)
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            status = await state(db, automatic.KEY)
+            assert len(list(folder.glob("TPB*.cbz"))) == 2, status
+            assert "park" not in await state(db, ownership.PREFIX + "2")
+        await set_mode(factory, "legacy")
+        await worker.cycle(factory, settings, "build")
+        assert not list(folder.glob("TPB*.cbz"))
+        for i in (1, 2):
+            assert (folder / f"{i}.cbz").read_bytes() == originals[i]
+        assert list((settings.data_dir / "tpb-recovery").rglob("*.cbz"))
+
+
+async def test_online_repair_missing_and_refuse_corrupt(library):
+    from pullbox.services.tpb import automatic, maintenance
+
+    factory, settings, _ = await online_setup(library)
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = settings.library_root.glob("TPB*.cbz")
+        original = dest.read_bytes()
+        dest.unlink()
+        await worker.cycle(factory, settings, "build")
+        assert dest.read_bytes() == original
+        dest.write_bytes(b"unrelated")
+        await worker.cycle(factory, settings, "build")
+        assert dest.read_bytes() == b"unrelated"
+        async with factory() as db:
+            assert "corrupt" in (await state(db, automatic.KEY))["status"]
+            assert (await db.get(Issue, 1)).status == IssueStatus.OWNED
+
+
+async def test_online_restart_resumes_durable_retirement(library, monkeypatch):
+    from pullbox.services.tpb import maintenance, transfer
+
+    class PowerLoss(BaseException):
+        pass
+
+    factory, settings, _ = await online_setup(library)
+    remove = transfer.remove_checked
+
+    def cut(path, sha):
+        remove(path, sha)
+        raise PowerLoss
+
+    with maintenance.serving(settings), monkeypatch.context() as patch:
+        patch.setattr(transfer, "remove_checked", cut)
+        with pytest.raises(PowerLoss):
+            await worker.cycle(factory, settings, "build")
+    assert not (settings.library_root / "1.cbz").exists()
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        assert not (settings.library_root / "2.cbz").exists()
+        assert len(list(settings.library_root.glob("TPB*.cbz"))) == 1
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        assert (settings.library_root / "1.cbz").exists()
+        assert (settings.library_root / "2.cbz").exists()
+
+
+async def test_online_read_only_is_not_retired(library):
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, _ = await online_setup(library, "tpbs")
+    source = settings.library_root / "1.cbz"
+    source.chmod(0o444)
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+    assert source.is_file()
+    assert (settings.library_root / "2.cbz").exists()
+    assert not list(settings.library_root.glob("TPB*.cbz"))
+
+
+async def test_online_rejects_tpb_grabs_and_duplicate_acquisition(library, monkeypatch):
+    from pullbox.services import search_targets
+    from pullbox.services.import_file_execution import _load_owned_issue_ids
+    from pullbox.services.tpb import maintenance
+    from pullbox.services.tpb.acquisition import acquisition_blocker
+
+    factory, settings, _ = await online_setup(library)
+    monkeypatch.setattr("pullbox.config.get_settings", lambda: settings)
+    async with factory() as db:
+        assert await acquisition_blocker(db, 1, "Series 1 Vol. 1 TPB (2026).cbz")
+        assert await acquisition_blocker(db, 1, "Series 1 Trade Paperback")
+        assert not await acquisition_blocker(db, 3, "Series 2 Annual 001 (2026).cbz")
+        issue = await db.get(Issue, 5)
+        issue.issue_type = IssueType.TPB
+        issue.status = IssueStatus.WANTED
+        await db.commit()
+        assert not await search_targets.load_issue_search_target(db, 5)
+        assert not await search_targets.load_series_wanted_search_targets(db, 2)
+        assert not await search_targets.load_wanted_issue_search_targets_by_ids(db, [5])
+        assert await acquisition_blocker(db, 5, "Series 2 #1")
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        assert await acquisition_blocker(db, 1, "Series 1 001.cbz")
+        assert await _load_owned_issue_ids(db, {1, 2}) == {1, 2}
+
+
+async def test_online_reused_file_id_and_damaged_staging_preserve_ownership(library):
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, b = await online_setup(library)
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            built = await state(db, build_key(1, b))
+            (settings.data_dir / "tpb" / built["file"]).write_bytes(b"damaged")
+            assert set(await ownership.verified_sources(db, settings.data_dir)) == {1, 2}
+            # Simulate a new import reusing the old row ID.
+            unrelated = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == 3))
+            unrelated.id = 1
+            await db.commit()
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            assert (await db.get(LibraryFile, 1)).issue_id == 3
+            for i in (1, 2):
+                assert (await db.get(Issue, i)).status == IssueStatus.OWNED
+                path = await db.scalar(
+                    select(LibraryFile.file_path).where(LibraryFile.issue_id == i)
+                )
+                assert Path(path) == settings.library_root / f"{i}.cbz"
+                assert zipfile.is_zipfile(path)
+
+
+async def test_online_cover_refresh_scans_outside_lock_and_retries(library, httpx_mock):
+    import httpx
+
+    from pullbox.core.library_admission import library as admission
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, b = await online_setup(library)
+    settings = settings.model_copy(
+        update={
+            "tpb_komga_url": "https://komga.test",
+            "tpb_komga_key": "fixture",
+            "tpb_komga_library": "abc",
+        }
+    )
+    responses = iter([503, 202, 202])
+
+    def scan(request):
+        with admission.try_publish() as available:
+            assert available
+        return httpx.Response(next(responses))
+
+    httpx_mock.add_callback(
+        scan, url="https://komga.test/api/v1/libraries/abc/scan", method="POST", is_reusable=True
+    )
+    async with factory() as db:
+        await put(
+            db,
+            "settings",
+            Preferences(
+                enabled=True, automatic=True, in_place=True, mode="latest", komga=True
+            ).model_dump(),
+        )
+        await db.commit()
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = settings.library_root.glob("TPB*.cbz")
+        previous = archive.checksum(dest)
+        async with factory() as db:
+            assert (await state(db, "in-place-scan"))["pending"]
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            assert not (await state(db, "in-place-scan"))["pending"]
+            art = covers.candidate(settings.data_dir / "tpb", image(90, 800), "Test")
+            await put(db, edition_key(1, b), dict(art, staging="tpb"))
+            await db.commit()
+            await actions(
+                1,
+                Action(action="approve", revision=1, volume=1, file=art["file"]),
+                None,
+                db,
+                REQUEST,
+            )
+        await worker.cycle(factory, settings, "build")
+        await worker.cycle(factory, settings, "build")
+        assert archive.checksum(dest) != previous
+        assert len(httpx_mock.get_requests()) == 3
+        with zipfile.ZipFile(dest) as cbz:
+            assert cbz.read(cbz.namelist()[0]) == image(90, 800)
+            assert len([n for n in cbz.namelist() if n.endswith(".png")]) == 5
+
+
+async def test_online_links_original_from_older_transfer_journal(library):
+    from pullbox.services.tpb import maintenance
+
+    factory, settings, b = await online_setup(library)
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            key = ownership.PREFIX + "1"
+            old = await state(db, key)
+            backup = Path(old.pop("original")["path"])
+            await put(db, key, old)
+            await db.commit()
+            build = await state(db, build_key(1, b))
+            (settings.data_dir / "tpb" / build["file"]).unlink()
+        await worker.cycle(factory, settings, "build")
+        async with factory() as db:
+            issue = await db.get(Issue, 1)
+            assert issue.status == IssueStatus.OWNED
+            assert await ownership.recovered_source(db, settings.data_dir, issue) == backup
+            assert (await state(db, key))["original"]["path"] == str(backup)
+
+
+async def test_online_find_isbn_only_refreshes_published_metadata(library, monkeypatch):
+    import asyncio
+
+    from pullbox.services.tpb import isbn, maintenance
+
+    async def discover(*args):
+        return {"isbn": ISBN, "status": "ISBN verified"}
+
+    async def unexpected_cover(*args):
+        pytest.fail("ISBN-only discovery must not request artwork")
+
+    monkeypatch.setattr(isbn, "discover", discover)
+    monkeypatch.setattr(worker, "discover", unexpected_cover)
+    factory, settings = library
+    settings = settings.model_copy(update={"tpb_reader_root": None})
+    async with factory() as db:
+        await save(db, settings, book(101).model_copy(update={"isbn": ""}))
+        await put(
+            db, "settings", Preferences(enabled=True, in_place=True, mode="latest").model_dump()
+        )
+        await db.commit()
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = settings.library_root.glob("TPB*.cbz")
+        async with factory() as db:
+            await actions(1, Action(action="find_isbn", volume=1, revision=1), None, db, REQUEST)
+        signal = asyncio.Event()
+        await worker.cycle(factory, settings, "cover", signal)
+        assert signal.is_set()
+        await worker.cycle(factory, settings, "build")
+        with zipfile.ZipFile(dest) as cbz:
+            assert ISBN in cbz.read("ComicInfo.xml").decode()
+
+
+async def test_online_replans_when_import_changed_queued_sources(library):
+    from pullbox.core.library_admission import library as admission
+    from pullbox.services.tpb import automatic, maintenance
+
+    factory, settings, _ = await online_setup(library)
+    with maintenance.serving(settings):
+        async with admission.operation():
+            await worker.cycle(factory, settings, "build")
+            async with factory() as db:
+                assert (await state(db, automatic.KEY))["phase"] == "queued"
+            path = settings.library_root / "2.cbz"
+            with zipfile.ZipFile(path, "a") as z:
+                z.writestr("nested/11.png", image(98))
+            changed = path.read_bytes()
+        await automatic.reconcile(factory, settings, resume_only=True)
+        assert path.read_bytes() == changed
+        async with factory() as db:
+            assert (await state(db, automatic.KEY))["phase"] == "review"
+        await worker.cycle(factory, settings, "build")
+        assert not path.exists()
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        assert path.read_bytes() == changed

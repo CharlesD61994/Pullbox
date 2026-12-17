@@ -87,6 +87,11 @@ class AirDcppQueueAcquisitionService:
         queue_priority: int | None,
         replace_existing_file: bool,
     ) -> AirDcppQueueAcquisitionResult:
+        from pullbox.core.exceptions import ProviderError
+        from pullbox.services.tpb.acquisition import acquisition_blocker
+
+        if reason := await acquisition_blocker(session, issue_id, candidate.release.title):
+            raise ProviderError("airdcpp", reason)
         if not request_key or len(request_key) > 255:
             raise ValueError("Invalid Direct Connect request identity")
         existing = (

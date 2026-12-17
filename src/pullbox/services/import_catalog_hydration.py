@@ -12,6 +12,7 @@ from sqlalchemy import func, or_, update
 from sqlalchemy import select as sa_select
 
 from pullbox.core.exceptions import ProviderError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_root_resolution import preferred_managed_root_id
 from pullbox.models.series import IssueCatalogState, Series
 from pullbox.services.import_metadata_priority import catalog_metadata_work
@@ -525,6 +526,7 @@ def _catalog_hydration_methods(
     return prefetch_comicvine_bundle, add_from_comicvine_prefetched
 
 
+@library_admission.operation()
 async def run_catalog_hydration(
     session_factory: async_sessionmaker[AsyncSession],
     *,

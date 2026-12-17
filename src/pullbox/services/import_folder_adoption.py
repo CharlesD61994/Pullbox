@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from sqlalchemy import select as sa_select
 
+from pullbox.core.library_admission import library as library_admission
 from pullbox.core.library_naming import build_series_folder_name
 from pullbox.core.library_root_resolution import (
     path_is_inside_root,
@@ -175,9 +175,9 @@ async def apply_import_series_folder_adoption(
         new_folder_path=str(plan.target_folder),
     )
     await session.flush()
-    await asyncio.to_thread(plan.target_folder.parent.mkdir, parents=True, exist_ok=True)
-    await asyncio.to_thread(_remove_empty_target_folder_if_present, plan.target_folder)
-    await asyncio.to_thread(plan.source_folder.rename, plan.target_folder)
+    await library_admission.mutate(plan.target_folder.parent.mkdir, parents=True, exist_ok=True)
+    await library_admission.mutate(_remove_empty_target_folder_if_present, plan.target_folder)
+    await library_admission.mutate(plan.source_folder.rename, plan.target_folder)
     await session.commit()
     return True
 

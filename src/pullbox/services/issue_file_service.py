@@ -13,6 +13,7 @@ from sqlalchemy.orm import joinedload
 from pullbox.config import get_settings
 from pullbox.core.config_resolver import load_system_config_values
 from pullbox.core.exceptions import NotFoundError, ValidationError
+from pullbox.core.library_admission import library as library_admission
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.library import LibraryFile, LibraryFileStorageMode
 from pullbox.services.series_delete_targets import trash_relative_path
@@ -77,7 +78,7 @@ async def delete_issue_library_file(
         and await asyncio.to_thread(file_path.exists)
     ):
         if trash_dir is not None:
-            trash_path = await asyncio.to_thread(
+            trash_path = await library_admission.mutate(
                 move_file_to_utility_trash,
                 file_path,
                 trash_dir,
@@ -86,7 +87,7 @@ async def delete_issue_library_file(
             trashed = True
             file_deleted = True
         else:
-            await asyncio.to_thread(file_path.unlink)
+            await library_admission.mutate(file_path.unlink)
             file_deleted = True
 
     await session.delete(library_file)
