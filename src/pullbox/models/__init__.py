@@ -100,6 +100,7 @@ from pullbox.models.story_arc_sync import (
     StoryArcSyncWork,
     StoryArcSyncWorkState,
 )
+from pullbox.models.tpb import TPBPlan, TPBState
 from pullbox.models.user import APIKey, User
 from pullbox.models.whats_new import WhatsNewCacheKind, WhatsNewReleaseCache
 from pullbox.utilities.models import (
@@ -214,6 +215,8 @@ __all__ = [
     "StoryArcSyncWorkState",
     "SuggestionStatus",
     "SystemConfig",
+    "TPBPlan",
+    "TPBState",
     "TimestampMixin",
     "User",
     "UtilityJob",
