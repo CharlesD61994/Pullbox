@@ -15,6 +15,7 @@ from PIL import Image
 from pullbox.core.archive import ArchiveReader
 from pullbox.core.file_safety import has_archive_member_path_traversal
 from pullbox.utilities.comicinfo import generate_comicinfo_xml
+
 from .maps import Preferences
 
 PAGE_LIMIT = 64 * 1024**2

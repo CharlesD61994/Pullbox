@@ -847,7 +847,19 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         startup_tasks_pending=len([task for task in _startup_background_tasks if not task.done()]),
     )
 
-    yield
+    from pullbox.services.tpb.worker import run as run_tpb
+
+    _app.state.tpb_signals = [asyncio.Event(), asyncio.Event()]
+    tpb_tasks = [
+        asyncio.create_task(run_tpb(get_session_factory(), settings, lane, signal))
+        for lane, signal in zip(("build", "cover"), _app.state.tpb_signals, strict=True)
+    ]
+    try:
+        yield
+    finally:
+        for task in tpb_tasks:
+            task.cancel()
+        await asyncio.gather(*tpb_tasks, return_exceptions=True)
 
     remaining_startup_tasks = [task for task in _startup_background_tasks if not task.done()]
     for task in remaining_startup_tasks:

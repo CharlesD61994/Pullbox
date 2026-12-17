@@ -1,0 +1,196 @@
+"""Reader projection. Only private copies live here, never source inodes."""
+
+import asyncio
+import os
+import re
+import shutil
+import uuid
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+from sqlalchemy import select
+
+from pullbox.models.issue import Issue, IssueStatus
+from pullbox.models.library import LibraryFile, LibraryRoot
+from pullbox.models.series import Series
+from pullbox.models.tpb import TPBPlan, TPBState
+
+from .archive import checksum, safe, stamp, temporary
+from .maps import build_key, put, state
+
+
+def title(name):
+    return re.sub(r"[^\w .()-]", "_", name)[:60].strip(". ") or "Untitled"
+
+
+def source_path(path, base):
+    if not Path(path).is_relative_to(base) or Path(path).suffix.lower() not in {
+        ".cbz",
+        ".cbr",
+        ".cb7",
+        ".cbt",
+        ".pdf",
+        ".epub",
+    }:
+        raise ValueError("Unsupported format or source outside its library")
+    return Path(path)
+
+
+async def projection(db, prefs, settings):
+    root = settings.tpb_reader_root
+    if not root:
+        return {}
+    for base in [
+        settings.data_dir,
+        settings.library_root,
+        *(await db.scalars(select(LibraryRoot.path))).all(),
+    ]:
+        if root.is_relative_to(Path(base).resolve()) or Path(base).resolve().is_relative_to(root):
+            raise ValueError("Reader and source directories must be disjoint.")
+    plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
+    modes = {p.series_id: p.mode or prefs.mode for p, _ in plans}
+    wanted = {}
+    collected = set()
+    keys = {
+        build_key(p.series_id, b): (p.series_id, name, b)
+        for p, name in plans
+        if modes[p.series_id] in {"tpbs", "latest"}
+        for b in p.books
+    }
+    if keys:
+        for key, value in await db.execute(
+            select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys))
+        ):
+            sid, name, b = keys[key]
+            if not value.get("file"):
+                continue
+            file = value["file"]
+            path = safe(settings.data_dir / value["staging"], file)
+            folder = f"{title(name)} ({sid}) - TPBs"
+            wanted[f"{folder}/TPB {b['volume']:04d} - {title(b['title'])}.cbz"] = (path, path.stem)
+            if not b["missing_extras"]:
+                collected.update(r["issue_id"] for r in b["issues"])
+    if prefs.mode in {"issues", "latest"} or set(modes.values()) & {"issues", "latest"}:
+        rows = await db.execute(
+            select(
+                Series.id,
+                Series.title,
+                Issue.id,
+                Issue.issue_number_text,
+                LibraryFile.file_path,
+                LibraryRoot.path,
+            )
+            .select_from(Issue)
+            .join(Series)
+            .join(LibraryFile, LibraryFile.issue_id == Issue.id)
+            .join(LibraryRoot)
+            .where(Issue.status == IssueStatus.OWNED, LibraryRoot.enabled.is_(True))
+        )
+        for sid, name, i, num, path, base in rows:
+            mode = modes.get(sid, prefs.mode)
+            if mode == "issues" or (mode == "latest" and i not in collected):
+                source = source_path(path, base)
+                name = f"{title(name)} ({sid})/Issue {title(num or str(i))} ({i}){source.suffix.lower()}"
+                if name in wanted:
+                    raise ValueError(f"Multiple files for issue {i}. Resolve before publishing.")
+                wanted[name] = (source, None)
+    return wanted
+
+
+def prepare(root, relative, src, expected, previous):
+    dest = safe(root, "live/" + relative)
+    before = stamp(src)
+    if dest.exists():
+        current = stamp(dest)
+        if previous and previous.get("source") == before and previous.get("target") == current:
+            return None
+        if not previous or checksum(dest) not in (previous.get("sha"), previous.get("pending")):
+            raise ValueError(f"Reader destination conflict: {relative}")
+    sha = checksum(src)
+    if expected and sha != expected:
+        raise ValueError("Staged TPB checksum mismatch")
+    return {"pending": sha, "source": before, "sha": previous.get("sha") if previous else None}
+
+
+def publish(root, relative, src, record):
+    dest = safe(root, "live/" + relative)
+    sha = record["pending"]
+    with temporary(dest.parent) as (tmp, out):
+        with src.open("rb") as f:
+            shutil.copyfileobj(f, out, 1024 * 1024)
+        out.flush()
+        os.fsync(out.fileno())
+        if stamp(src) != record["source"] or checksum(tmp) != sha:
+            raise ValueError("Source changed during reader copy")
+        if dest.exists():
+            if checksum(dest) not in {record["sha"], sha}:
+                raise ValueError("Reader copy changed")
+            os.replace(tmp, dest)
+        else:
+            os.link(tmp, dest)
+    return {"source": record["source"], "sha": sha, "target": stamp(dest)}
+
+
+def retire(root, relative, record):
+    dest = safe(root, "live/" + relative)
+    if dest.exists():
+        if checksum(dest) not in {record.get("sha"), record.get("pending")}:
+            raise ValueError("Refusing to retire a modified reader copy")
+        target = safe(root, f"retired/{uuid.uuid4().hex}/{relative}")
+        target.parent.mkdir(parents=True, mode=0o750)
+        os.rename(dest, target)
+
+
+async def sync_reader(factory, prefs, settings):
+    root = settings.tpb_reader_root
+    if not root:
+        return
+    if not root.is_absolute() or root.resolve() != root or not root.is_dir():
+        raise ValueError("Mount a dedicated reader directory first.")
+    async with factory() as db:
+        wanted = await projection(db, prefs, settings)
+        ledger = (
+            await db.scalars(select(TPBState).where(TPBState.key.startswith("reader:")))
+        ).all()
+        known = {r.value["name"]: r for r in ledger}
+        await db.commit()
+        changed = False
+        for name, (src, expected) in wanted.items():
+            old = known.get(name)
+            intent = await asyncio.to_thread(
+                prepare, root, name, src, expected, old.value if old else None
+            )
+            if intent:
+                if not old:
+                    old = TPBState(key="reader:" + uuid.uuid4().hex)
+                    db.add(old)
+                old.value = {"name": name, **intent}
+                await db.commit()
+                result = await asyncio.to_thread(publish, root, name, src, intent)
+                old.value = {"name": name, **result}
+                await db.commit()
+                changed = True
+        # Publish replacements before hiding anything in the reader.
+        for name in known.keys() - wanted.keys():
+            row = known[name]
+            await asyncio.to_thread(retire, root, name, row.value)
+            await db.delete(row)
+            await db.commit()
+            changed = True
+        if changed and prefs.komga:
+            await put(db, "scan", {"pending": True})
+            await db.commit()
+        if prefs.komga and await state(db, "scan"):
+            await db.commit()
+            url = (
+                settings.tpb_komga_url.rstrip("/")
+                + "/api/v1/libraries/"
+                + quote(settings.tpb_komga_library, safe="")
+                + "/scan"
+            )
+            async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
+                response = await client.post(url, headers={"X-API-Key": settings.tpb_komga_key})
+                response.raise_for_status()
+            await put(db, "scan", {})
+            await db.commit()

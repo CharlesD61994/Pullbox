@@ -31,6 +31,7 @@ from pullbox.api.v1.story_arc_placements import router as story_arc_placements_r
 from pullbox.api.v1.story_arcs import router as story_arcs_router
 from pullbox.api.v1.suggestions import router as suggestions_router
 from pullbox.api.v1.system import router as system_router
+from pullbox.api.v1.tpb import router as tpb_router
 from pullbox.api.v1.whats_new import router as whats_new_router
 from pullbox.utilities.router import router as utilities_router
 
@@ -67,3 +68,4 @@ v1_router.include_router(suggestions_router)
 v1_router.include_router(system_router)
 v1_router.include_router(whats_new_router)
 v1_router.include_router(utilities_router)
+v1_router.include_router(tpb_router)

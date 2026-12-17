@@ -6,6 +6,7 @@ import json
 import re
 import time
 from pathlib import Path
+
 import httpx
 from PIL import Image, ImageFilter, ImageStat
 from sqlalchemy import select
@@ -16,7 +17,8 @@ from pullbox.models.issue import Issue, IssueType
 from pullbox.models.library import LibraryFile, LibraryRoot
 from pullbox.providers.metadata.comicvine import ComicVineProvider
 from pullbox.services.import_provider_cache import build_persistent_import_metadata_provider
-from .archive import pages, store, stamp
+
+from .archive import pages, stamp, store
 
 LIMIT = 20 * 1024**2
 HOSTS = {
@@ -30,7 +32,6 @@ HOSTS = {
     "prh.imgix.net",
     "comicvine.gamespot.com",
     "comicvine1.cbsistatic.com",
-    "comicvine.gamespot.com",
     "www.dc.com",
     "cdn.marvel.com",
     "i.annihil.us",

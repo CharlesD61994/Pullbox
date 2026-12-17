@@ -1,0 +1,298 @@
+"""Interactive TPB controls. Background work is signalled only after commit."""
+
+import asyncio
+from typing import Literal
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
+
+from pullbox.api.deps import DbSession, InteractiveOperatorUser, Settings
+from pullbox.models.series import Series
+from pullbox.models.tpb import TPBPlan, TPBState
+from pullbox.services.tpb import covers
+from pullbox.services.tpb.archive import safe
+from pullbox.services.tpb.maps import (
+    Draft,
+    Preferences,
+    Ref,
+    Strict,
+    build_key,
+    catalog,
+    digest,
+    edition_key,
+    eligible,
+    matches,
+    preferences,
+    put,
+    resolve,
+    state,
+)
+from pullbox.services.tpb.worker import VERIFIED, progress
+
+router = APIRouter(prefix="/tpb", tags=["TPB assembly"])
+
+
+async def commit(db, request):
+    try:
+        await db.commit()
+    except (IntegrityError, StaleDataError) as exc:
+        raise HTTPException(409, "Changes detected. Reload and review again.") from exc
+    for signal in getattr(request.app.state, "tpb_signals", []):
+        signal.set()
+
+
+async def enabled(db):
+    prefs = await preferences(db)
+    if not prefs.enabled:
+        raise HTTPException(409, "Enable TPB assembly in Settings first.")
+    return prefs
+
+
+@router.get("/settings")
+async def get_preferences(_user: InteractiveOperatorUser, db: DbSession, settings: Settings):
+    return dict(
+        options=await preferences(db),
+        reader=settings.tpb_reader_root,
+        publication=await state(db, "publication"),
+    )
+
+
+@router.put("/settings")
+async def save_preferences(
+    body: Preferences,
+    _user: InteractiveOperatorUser,
+    db: DbSession,
+    settings: Settings,
+    request: Request,
+):
+    if body.mode != "legacy" and not settings.tpb_reader_root:
+        raise HTTPException(422, "Configure PULLBOX_TPB_READER_ROOT first.")
+    if body.komga and not all(
+        (settings.tpb_komga_url, settings.tpb_komga_library, settings.tpb_komga_key)
+    ):
+        raise HTTPException(422, "Configure Komga URL, API key and library ID first.")
+    old = await state(db, "settings")
+    if (
+        old
+        and old["staging"] != body.staging
+        and await db.scalar(select(TPBPlan.series_id).limit(1))
+    ):
+        raise HTTPException(409, "Staging is locked once boundaries exist.")
+    await put(db, "settings", body.model_dump())
+    await commit(db, request)
+    return body
+
+
+async def series_plan(db, sid):
+    if not await db.get(Series, sid):
+        raise HTTPException(404, "Series not found.")
+    return await db.get(TPBPlan, sid) or TPBPlan(series_id=sid, revision=0, books=[])
+
+
+async def items_for(db, p):
+    return await catalog(db, p.series_id, [Ref(**r) for b in p.books for r in b["issues"]])
+
+
+@router.get("/{sid}")
+async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession):
+    prefs = await preferences(db)
+    if not prefs.enabled:
+        return {"enabled": False}
+    plan = await series_plan(db, sid)
+    items = await items_for(db, plan)
+    keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key)]
+    records = dict(
+        (await db.execute(select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys)))).all()
+    )
+    details = {}
+    for b in plan.books:
+        key = build_key(sid, b)
+        art = records.get(edition_key(sid, b), {})
+        build = records.get(key, {})
+        details[b["volume"]] = dict(
+            cover={k: v for k, v in art.items() if k not in ("url", "staging")},
+            approved=art.get("status") in VERIFIED,
+            build=build,
+            progress=progress.get(key),
+            eligible=eligible(b, items),
+            invalid=[
+                r["issue_id"] for r in b["issues"] if not matches(r, items.get(r["issue_id"]))
+            ],
+        )
+    return dict(
+        enabled=True,
+        items=items,
+        details=details,
+        books=plan.books,
+        revision=plan.revision,
+        mode=plan.mode,
+        default_mode=prefs.mode,
+        batch=prefs.batch,
+        publication=await state(db, "publication"),
+    )
+
+
+@router.post("/{sid}/boundaries")
+async def boundaries(
+    sid: int,
+    body: Draft,
+    _user: InteractiveOperatorUser,
+    db: DbSession,
+    settings: Settings,
+    request: Request,
+):
+    await enabled(db)
+    plan = await series_plan(db, sid)
+    if plan.revision != body.revision:
+        raise HTTPException(409, "This map changed. Reload it before editing.")
+    if body.mode not in {None, "legacy"} and not settings.tpb_reader_root:
+        raise HTTPException(422, "Configure the reader directory first.")
+    refs = [r for b in body.books for r in b.issues]
+    if len(refs) > 5000:
+        raise HTTPException(422, "Maximum 5,000 issue references per map.")
+    items = await catalog(db, sid, refs)
+    try:
+        books = resolve(body, sid, items)
+        for b in books:
+            if b["publisher_cover"]:
+                covers.allowed(b["publisher_cover"])
+    except (ValueError, httpx.InvalidURL) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    token = digest([sid, body.revision, body.mode, books])
+    if not body.token:
+        return dict(books=books, token=token, items=items)
+    if token != body.token:
+        raise HTTPException(409, "Preview is stale. Review assignments again.")
+    plan.books = books
+    plan.mode = body.mode
+    db.add(plan)
+    await commit(db, request)
+    return {"revision": plan.revision}
+
+
+class Action(Strict):
+    action: Literal["assemble", "find", "approve"]
+    revision: int
+    volume: int | None = None
+    url: str = ""
+    file: str = ""
+
+
+@router.post("/{sid}/actions")
+async def actions(
+    sid: int, body: Action, _user: InteractiveOperatorUser, db: DbSession, request: Request
+):
+    prefs = await enabled(db)
+    plan = await series_plan(db, sid)
+    if plan.revision != body.revision:
+        raise HTTPException(409, "Map changed. Reload first.")
+    if body.volume is None and (not prefs.batch or body.action == "approve" or body.url):
+        raise HTTPException(422, "Select one TPB.")
+    if body.url:
+        try:
+            covers.allowed(body.url)
+        except (ValueError, httpx.InvalidURL) as exc:
+            raise HTTPException(
+                422, "Unsupported HTTPS cover host. Upload an image instead."
+            ) from exc
+    items = await items_for(db, plan)
+    count = 0
+    for b in plan.books:
+        if body.volume is not None and body.volume != b["volume"]:
+            continue
+        if body.action == "assemble":
+            if not eligible(b, items):
+                continue
+            key = build_key(sid, b)
+            old = await state(db, key)
+            await put(db, key, {**old, "queued": True, "status": "Queued", "error": False})
+        else:
+            key = edition_key(sid, b)
+            old = await state(db, key)
+            if body.action == "approve":
+                if not body.file or old.get("file") != body.file:
+                    raise HTTPException(409, "Cover changed. Review it again.")
+                await put(
+                    db,
+                    key,
+                    {
+                        **old,
+                        "queued": False,
+                        "explicit": True,
+                        "status": "Existing cover manually approved",
+                    },
+                )
+            else:
+                if body.volume is None and old.get("file"):
+                    continue
+                if not (body.url or b["isbn"] or b["collection_cv"] or b["publisher_cover"]):
+                    continue
+                await put(db, key, {**old, "queued": True, "url": body.url})
+        count += 1
+    if not count:
+        raise HTTPException(
+            422, "No eligible TPBs. Check ownership, mapping, ISBN or collection ID."
+        )
+    await commit(db, request)
+    return {"queued": count}
+
+
+@router.post("/{sid}/cover/{volume}")
+async def upload(
+    sid: int,
+    volume: int,
+    revision: int,
+    file: UploadFile,
+    _user: InteractiveOperatorUser,
+    db: DbSession,
+    settings: Settings,
+    request: Request,
+):
+    prefs = await enabled(db)
+    plan = await series_plan(db, sid)
+    b = next((b for b in plan.books if b["volume"] == volume), None)
+    if not b or plan.revision != revision:
+        raise HTTPException(409, "Reload this TPB first.")
+    data = await file.read(covers.LIMIT + 1)
+    try:
+        result = await asyncio.to_thread(
+            covers.candidate, settings.data_dir / prefs.staging, data, "Upload"
+        )
+    except (ValueError, OSError, covers.Image.DecompressionBombError) as exc:
+        raise HTTPException(
+            422, "Invalid cover. Use a detailed JPEG, PNG or WebP up to 20 MiB."
+        ) from exc
+    await put(db, edition_key(sid, b), dict(result, staging=prefs.staging))
+    await commit(db, request)
+    return result
+
+
+@router.get("/{sid}/file/{volume}/{kind}")
+async def media(
+    sid: int,
+    volume: int,
+    kind: Literal["thumb", "cover", "cbz"],
+    v: str,
+    _user: InteractiveOperatorUser,
+    db: DbSession,
+    settings: Settings,
+):
+    await enabled(db)
+    p = await series_plan(db, sid)
+    b = next((x for x in p.books if x["volume"] == volume), None)
+    if b:
+        record = await state(db, (build_key if kind == "cbz" else edition_key)(sid, b))
+        name = record.get("thumb" if kind == "thumb" else "file")
+        if name and name == v:
+            path = safe(settings.data_dir / record["staging"], name)
+            if path.is_file():
+                return FileResponse(
+                    path,
+                    headers={"Cache-Control": "private, max-age=31536000, immutable"},
+                    filename=f"TPB-{sid}-{volume}.cbz" if kind == "cbz" else None,
+                )
+    raise HTTPException(404, "File not available.")
