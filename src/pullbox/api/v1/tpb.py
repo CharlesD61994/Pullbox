@@ -35,6 +35,7 @@ from pullbox.services.tpb.maps import (
     resolve,
     state,
 )
+from pullbox.services.tpb.scan_guard import active_transfers
 from pullbox.services.tpb.worker import progress
 
 router = APIRouter(prefix="/tpb", tags=["TPB assembly"])
@@ -116,6 +117,18 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
     records = dict(
         (await db.execute(select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys)))).all()
     )
+    transfers: dict[int, list[dict[str, Any]]] = {}
+    for row in await active_transfers(db):
+        review = row["review"]
+        if review["series_id"] != sid:
+            continue
+        transfers.setdefault(review["volume"], []).append(dict(
+            phase=row["phase"],
+            token=review["token"],
+            destination=review["destination"],
+            manifest=review["manifest"],
+            issue_count=len(review["sources"]),
+        ))
     details = {}
     for b in plan.books:
         key = build_key(sid, b)
@@ -126,6 +139,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
             can_restore=bool(art.get("previous")),
             approved=art.get("status") in VERIFIED,
             build=build,
+            transfers=transfers.get(b["volume"], []),
             progress=progress.get(key),
             eligible=eligible(b, items),
             blockers=assembly_blockers(b, items),
@@ -177,6 +191,16 @@ async def boundaries(
         return dict(books=books, token=token, items=items)
     if token != body.token:
         raise HTTPException(409, "Preview is stale. Review assignments again.")
+    # A live in-place artifact is immutable until its journal is restored.
+    # Unrelated books and future boundaries may still be edited.
+    old_by_volume = {b["volume"]: b for b in plan.books}
+    new_by_volume = {b["volume"]: b for b in books}
+    for row in await active_transfers(db):
+        review = row["review"]
+        if review["series_id"] == sid and (
+            old_by_volume.get(review["volume"]) != new_by_volume.get(review["volume"])
+        ):
+            raise HTTPException(409, "Restore the transferred TPB before changing its boundaries.")
     plan.books = books
     plan.mode = body.mode
     db.add(plan)

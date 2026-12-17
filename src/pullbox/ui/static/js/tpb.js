@@ -46,6 +46,7 @@ function tpbShelf(sid) {
     selected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
     raw:"", review:null, importOpen:false, importNotice:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
+    transferReview:null, transferBusy:false,
     init() { this.reload(); },
     destroy() { active = false; clearTimeout(timer); },
     async reload() {
@@ -97,8 +98,16 @@ function tpbShelf(sid) {
       return file ? "/api/v1/tpb/" + sid + "/file/" + g.volume + "/" + kind + "?v=" + file : null;
     },
     actions(g) {
-      this.current = g.volume; this.error = ""; this.link = "";
+      this.current = g.volume; this.error = ""; this.link = ""; this.transferReview=null;
       this.$refs.actions.showModal();
+    },
+    async previewTransfer(g) {
+      this.transferBusy=true; this.transferReview=null; this.error="";
+      try {
+        const data=await tpbRequest(sid+"/transfer/"+g.volume+"/preview");
+        if (this.current === g.volume) this.transferReview=data;
+      } catch(e) { this.error=e.message; }
+      finally { this.transferBusy=false; }
     },
     async execute(action,g=null,url="") {
       if (action === "approve" && !confirm("Approve this artwork for this edition? The existing local TPB may be rebuilt.")) return;

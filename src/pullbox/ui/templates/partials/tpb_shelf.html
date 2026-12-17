@@ -49,6 +49,10 @@
           <div class="tp-info">
             <span class="tp-badge" :class="{ok:g.build.file && !g.build.error, warn:g.build.error}" x-text="g.status"></span>
             <small x-text="g.cover.queued ? 'Finding cover…' : g.cover.status || 'Cover missing'"></small>
+            <template x-for="tr in g.transfers || []" :key="tr.token">
+              <small :class="{ok:tr.phase==='retired',warn:tr.phase!=='retired' || tr.manifest!==g.build.manifest}"
+                x-text="tr.phase==='retired' ? (tr.manifest===g.build.manifest ? 'Published in library' : 'Published · rebuild not yet applied') : 'Transfer · '+tr.phase"></small>
+            </template>
             <small class="warn" x-show="g.missing_extras" x-text="'Missing extras: '+g.missing_extras"></small>
             <small class="warn" x-show="!g.eligible" x-text="g.blockers.length+' assembly blocker(s) · see actions'"></small>
           </div>
@@ -84,6 +88,34 @@
           <p class="warn" x-show="group.build.error" x-text="group.build.status"></p>
         </div>
         <small>Assembled from individual issues. Collection extras may be absent.</small>
+        <details>
+          <summary>Library publication and recovery</summary>
+          <template x-for="tr in group.transfers || []" :key="tr.token">
+            <div class="tp-stack">
+              <strong x-text="tr.phase==='retired' ? 'In-place transfer recorded' : 'Transfer · '+tr.phase"></strong>
+              <small x-text="tr.destination"></small>
+              <small x-text="tr.issue_count+' original issues recorded in recovery journal'"></small>
+              <label>Recovery token<input readonly :value="tr.token" @focus="$el.select()"></label>
+              <small x-show="tr.manifest!==group.build.manifest" class="warn">Published file is from an earlier assembly. Restore before replacing it.</small>
+              <small>Restoration requires offline maintenance.</small>
+            </div>
+          </template>
+          <button x-show="group.build.file && !(group.transfers || []).length"
+            :disabled="transferBusy" @click="previewTransfer(group)"
+            x-text="transferBusy ? 'Verifying files…' : 'Preview in-place conversion'"></button>
+          <template x-if="transferReview">
+            <div class="tp-stack">
+              <strong>Verified conversion preview</strong>
+              <small x-text="transferReview.destination"></small>
+              <small x-text="transferReview.sources.length+' individual files would be backed up and retired.'"></small>
+              <template x-for="file in transferReview.sources" :key="file.file_id">
+                <small x-text="file.path"></small>
+              </template>
+              <label>Confirmation token<input readonly :value="transferReview.token" @focus="$el.select()"></label>
+              <p>Preview only. No file has been removed. Conversion requires offline maintenance with this token.</p>
+            </div>
+          </template>
+        </details>
         <h3>Official TPB cover</h3>
         <template x-if="group.cover.file"><img class="tp-preview" :src="media(group,'cover')" alt="Cover preview"></template>
         <small x-text="[group.publisher,group.published,group.language,group.edition,group.isbn].filter(Boolean).join(' · ')"></small>

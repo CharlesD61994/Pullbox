@@ -20,6 +20,8 @@ from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import checksum, safe, stamp, temporary
 from .maps import Preferences, Record, build_key, digest, put, state
+from .ownership import verified_sources, manifest_root
+from .archive import recover_issue
 
 
 def title(name: str) -> str:
@@ -92,7 +94,9 @@ async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSett
             .join(LibraryRoot)
             .where(Issue.status == IssueStatus.OWNED, LibraryRoot.enabled.is_(True))
         )
+        individual_ids = set()
         for sid, name, i, num, issue_path, base in rows:
+            individual_ids.add(i)
             mode = modes.get(sid, prefs.mode)
             if mode == "issues" or (mode == "latest" and i not in collected):
                 source = source_path(issue_path, base)
@@ -101,6 +105,27 @@ async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSett
                 if name in wanted:
                     raise ValueError(f"Multiple files for issue {i}. Resolve before publishing.")
                 wanted[name] = (source, None)
+        # A transferred issue has no LibraryFile row. Recreate a private CBZ
+        # for the reader projection, never overwrite the original library.
+        for i, manifest in (await verified_sources(db, settings.data_dir)).items():
+            if i in individual_ids:
+                continue
+            issue = await db.get(Issue, i)
+            if issue is None:
+                continue
+            sid = issue.series_id
+            mode = modes.get(sid, prefs.mode)
+            if mode != "issues" and not (mode == "latest" and i not in collected):
+                continue
+            series = await db.get(Series, sid)
+            if series is None:
+                continue
+            source = await asyncio.to_thread(
+                recover_issue, manifest_root(settings.data_dir, manifest), manifest, i
+            )
+            folder = f"{title(series.title)} ({sid})"
+            name = f"{folder}/Issue {title(issue.issue_number_text or str(i))} ({i}).cbz"
+            wanted[name] = (source, source.stem)
     return wanted
 
 

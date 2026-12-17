@@ -12,16 +12,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from pullbox.models.tpb import TPBState
 
-from .maps import digest
+from .maps import Record, digest
 
 
-async def reserved_paths(db: AsyncSession) -> frozenset[Path]:
+async def active_transfers(db: AsyncSession) -> list[Record]:
     rows = (
         await db.execute(
             select(TPBState.key, TPBState.value).where(TPBState.key.startswith("transfer:"))
         )
     ).all()
-    paths: set[Path] = set()
+    active: list[Record] = []
     for key, row in rows:
         if row.get("phase") not in {"prepared", "staged", "retiring", "retired", "restoring"}:
             continue
@@ -38,5 +38,9 @@ async def reserved_paths(db: AsyncSession) -> frozenset[Path]:
             continue
         path = Path(dest)
         if path.is_absolute() and ".." not in path.parts and path.suffix.lower() == ".cbz":
-            paths.add(path)
-    return frozenset(paths)
+            active.append(row)
+    return active
+
+
+async def reserved_paths(db: AsyncSession) -> frozenset[Path]:
+    return frozenset(Path(row["review"]["destination"]) for row in await active_transfers(db))

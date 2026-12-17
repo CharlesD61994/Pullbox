@@ -274,6 +274,36 @@ def test_exclusive_tpb_maintenance_lease(tmp_path):
         pass
 
 
+async def test_transfer_shelf_and_reader_modes_after_retirement(library):
+    from pullbox.services.tpb import transfer
+
+    factory, settings = library
+    async with factory() as db:
+        b = await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        review = await transfer.preview(db, settings, 1, 1)
+        await transfer.stage(db, settings, 1, 1, review["token"])
+        await transfer.retire_sources(db, settings, review["token"])
+        entry = (await shelf(1, None, db))["details"][1]["transfers"][0]
+        assert entry["phase"] == "retired"
+        assert entry["token"] == review["token"]
+        assert entry["issue_count"] == 2
+        assert entry["manifest"] == (await state(db, build_key(1, b)))["manifest"]
+        with pytest.raises(HTTPException, match="Restore"):
+            await save(db, settings, book(101), 1)
+    for mode, count in (("issues", 4), ("tpbs", 1), ("latest", 3), ("legacy", 0)):
+        await publication.sync_reader(factory, Preferences(enabled=True, mode=mode), settings)
+        assert len(list((settings.tpb_reader_root / "live").rglob("*.cbz"))) == count
+    assert Path(review["destination"]).exists()
+    assert not (settings.library_root / "1.cbz").exists()
+    async with factory() as db:
+        await transfer.restore_sources(db, settings, review["token"])
+        assert not (await shelf(1, None, db))["details"][1]["transfers"]
+        await save(db, settings, book(101), 1)
+
+
 async def test_offline_conversion_and_read_only_preview(library):
     from argparse import Namespace
     from pullbox.api.v1.tpb import preview_transfer
