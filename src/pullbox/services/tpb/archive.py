@@ -317,7 +317,7 @@ def recover_issue(root: Path, manifest: Record, issue_id: int) -> Path:
             for i, page in enumerate(pages):
                 member = page["member"]
                 if (
-                    not re.fullmatch(r"[0-9]{6}\\.[a-z0-9]+", member)
+                    not re.fullmatch(r"[0-9]{6}[.][a-z0-9]+", member)
                     or int(member.split(".", 1)[0]) != first + i
                 ):
                     raise ValueError("Invalid issue page mapping")
