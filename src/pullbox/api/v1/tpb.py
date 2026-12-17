@@ -164,7 +164,7 @@ async def boundaries(
     refs = [r for b in body.books for r in b.issues]
     if len(refs) > 5000:
         raise HTTPException(422, "Maximum 5,000 issue references per map.")
-    items = await catalog(db, sid, refs)
+    items = await catalog(db, sid, refs, data_dir=settings.data_dir)
     try:
         books = resolve(body, sid, items)
         for b in books:

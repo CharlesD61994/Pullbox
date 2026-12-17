@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from datetime import date
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
@@ -117,7 +118,9 @@ async def preferences(db: AsyncSession) -> Preferences:
     return Preferences.model_validate(await state(db, "settings"))
 
 
-async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, Record]:
+async def catalog(
+    db: AsyncSession, sid: int, refs: list[Ref], *, data_dir: Path | None = None
+) -> dict[int, Record]:
     ids = {r.issue_id for r in refs if r.issue_id}
     cvs = {r.comicvine_id for r in refs if r.comicvine_id}
     q = (
@@ -162,7 +165,24 @@ async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, Reco
             ambiguous=duplicate,
             has_file=file is not None,
             root_enabled=bool(enabled),
+            tpb_owned=False,
         )
+    candidates = {
+        i for i, item in items.items()
+        if not item["has_file"] and item["status"] in {"owned", "wanted", "skipped"}
+    }
+    if candidates:
+        # Local imports avoid the archive/maps module cycle.
+        from pullbox.config import get_settings
+        from .ownership import verified_sources
+
+        for i, manifest in (await verified_sources(
+            db, data_dir if data_dir is not None else get_settings().data_dir, candidates
+        )).items():
+            items[i].update(
+                owned=True, status="owned", tpb_owned=True,
+                source_volume=manifest["volume"], source_series=manifest["series_id"],
+            )
     return items
 
 
@@ -329,6 +349,8 @@ def assembly_blockers(book: Record, items: dict[int, Record]) -> list[str]:
             reasons.append(f"Issue {label}: invalid issue mapping.")
         elif item["ambiguous"]:
             reasons.append(f"Issue {label}: multiple source files detected.")
+        elif item.get("tpb_owned"):
+            continue
         elif item["status"] != IssueStatus.OWNED:
             reasons.append(f"Issue {label}: {item['status']}, not owned.")
         elif not item["has_file"]:

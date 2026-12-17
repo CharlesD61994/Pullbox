@@ -18,6 +18,7 @@ from pullbox.models.issue import Issue, IssueStatus, IssueType
 from pullbox.models.library import LibraryFile
 from pullbox.models.pending_match import PendingMatch, PendingMatchStatus
 from pullbox.models.series import Series
+from pullbox.services.tpb.ownership import search_exclusions
 from pullbox.models.story_arc import (
     IssueStoryArc,
     StoryArc,
@@ -299,7 +300,9 @@ async def load_series_wanted_search_targets(
         .where(Issue.status == IssueStatus.WANTED)
         .order_by(Issue.issue_number, Issue.issue_number_text, Issue.id)
     )
-    return [_target_from_row(row) for row in result.all()]
+    targets = [_target_from_row(row) for row in result.all()]
+    excluded = await search_exclusions(session, {t.issue_id for t in targets})
+    return [t for t in targets if t.issue_id not in excluded]
 
 
 async def search_issue_targets(
@@ -363,6 +366,9 @@ async def load_wanted_issue_search_targets(
             )
         ),
     ]
+    excluded = await search_exclusions(session)
+    if excluded:
+        filters.append(Issue.id.not_in(excluded))
     if after is not None:
         series_id, issue_number, issue_id = after
         filters.append(
@@ -441,4 +447,9 @@ async def load_wanted_issue_search_targets_by_ids(
     targets_by_id = {
         target.issue_id: target for target in (_target_from_row(row) for row in result.all())
     }
-    return [targets_by_id[issue_id] for issue_id in issue_ids if issue_id in targets_by_id]
+    excluded = await search_exclusions(session, set(targets_by_id))
+    return [
+        targets_by_id[issue_id]
+        for issue_id in issue_ids
+        if issue_id in targets_by_id and issue_id not in excluded
+    ]

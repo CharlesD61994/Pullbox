@@ -37,6 +37,7 @@ from .maps import (
     put,
     state,
 )
+from .ownership import identity, recovered_source
 from .ownership import reconcile as reconcile_ownership
 from .publication import source_path, sync_reader
 
@@ -44,7 +45,9 @@ log = structlog.get_logger(__name__)
 progress: dict[str, int] = {}
 
 
-async def snapshot(db: AsyncSession, book: Record) -> tuple[list[Path], list[str]]:
+async def snapshot(
+    db: AsyncSession, book: Record, data_dir: Path | None = None
+) -> tuple[list[Path], list[str]]:
     refs = book["issues"]
     rows = await db.execute(
         select(Issue, Series.title, LibraryFile, LibraryRoot.path)
@@ -66,20 +69,28 @@ async def snapshot(db: AsyncSession, book: Record) -> tuple[list[Path], list[str
     paths = []
     labels = []
     for ref in refs:
-        if ref["issue_id"] not in by_id:
-            raise ValueError("Required issue unavailable")
-        i, name, f, base = by_id[ref["issue_id"]]
-        if not matches(
-            ref,
-            dict(
-                issue_id=i.id,
-                series_id=i.series_id,
-                number=i.issue_number_text,
-                comicvine_id=i.comicvine_id,
-            ),
-        ):
+        if ref["issue_id"] in by_id:
+            i, name, f, base = by_id[ref["issue_id"]]
+            path = source_path(f.file_path, base)
+        else:
+            i = await db.get(Issue, ref["issue_id"])
+            if i is None or data_dir is None or i.manual_skip:
+                raise ValueError("Required issue unavailable")
+            # Do not silently bypass a disabled or ambiguous individual association.
+            if await db.scalar(
+                select(LibraryFile.id).where(LibraryFile.issue_id == i.id).limit(1)
+            ):
+                raise ValueError("Individual source unavailable; review library association")
+            if not matches(ref, identity(i)):
+                raise ValueError("Issue identity changed. Review boundaries.")
+            series = await db.get(Series, i.series_id)
+            if series is None:
+                raise ValueError("Required issue series unavailable")
+            name = series.title
+            path = await recovered_source(db, data_dir, i)
+        if not matches(ref, identity(i)):
             raise ValueError("Issue identity changed. Review boundaries.")
-        paths.append(source_path(f.file_path, base))
+        paths.append(path)
         labels.append(
             f"{name} #{i.issue_number_text}" + (f" [CV {i.comicvine_id}]" if i.comicvine_id else "")
         )
@@ -179,7 +190,7 @@ async def work(
                 return None
             signature = None
             try:
-                paths, labels = await snapshot(db, b)
+                paths, labels = await snapshot(db, b, settings.data_dir)
                 metadata = await enrich(db, sid, b)
                 await db.commit()
                 stats = await asyncio.to_thread(lambda: [stamp(p) for p in paths])
@@ -310,7 +321,9 @@ async def cycle(
                 refs = [r for b in plan.books for r in b["issues"]]
                 if not any(r["issue_id"] is None for r in refs):
                     continue
-                items = await catalog(db, plan.series_id, [Ref(**r) for r in refs])
+                items = await catalog(
+                    db, plan.series_id, [Ref(**r) for r in refs], data_dir=settings.data_dir
+                )
                 updated = hydrate_pending(plan.books, plan.series_id, items)
                 if updated != plan.books:
                     plan.books = updated

@@ -8,8 +8,8 @@
       <strong x-text="(r.series_id===sid ? '' : (r.series || 'Unknown')+' ')+'#'+r.number+'  '+(r.title || '')"></strong>
       <small x-text="(r.kind || 'issue').replace('_',' ') + ' · ' + (r.monitored ? 'Monitored series' : 'Unmonitored') + (r.comicvine_id ? ' · CV '+r.comicvine_id : '')"></small>
     </div>
-    <span class="tp-state" :class="{ok:r.owned,warn:r.status==='wanted'}" x-text="r.ambiguous ? 'Multiple files' : (r.status==='owned' && !r.owned ? 'Check file' : r.status)"></span>
-    <button class="tp-icon" :disabled="!r.issue_id" aria-label="Search issue" @click="openIssueManualSearch({issueId:r.issue_id,issueNum:r.number,seriesTitle:r.series,seriesYear:''})">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
+    <span class="tp-state" :class="{ok:r.owned,warn:r.status==='wanted'}" x-text="r.tpb_owned ? 'Owned · in TPB '+r.source_volume : (r.ambiguous ? 'Multiple files' : (r.status==='owned' && !r.owned ? 'Check file' : r.status))"></span>
+    <button class="tp-icon" :disabled="!r.issue_id || r.tpb_owned" aria-label="Search issue" @click="openIssueManualSearch({issueId:r.issue_id,issueNum:r.number,seriesTitle:r.series,seriesYear:''})">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
   </div>
 </template>
 {% endmacro %}

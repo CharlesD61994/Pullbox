@@ -18,7 +18,7 @@ from pullbox.models.library import LibraryFile
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBState
 
-from .archive import safe, verified_archive
+from .archive import recover_issue, safe, verified_archive
 from .maps import Record, matches, put, state
 
 if TYPE_CHECKING:
@@ -79,6 +79,70 @@ async def valid_manifest(
             return {}
         cache[key] = manifest
     return cache[key]
+
+
+async def verified_sources(
+    db: AsyncSession,
+    data_dir: Path,
+    issue_ids: set[int] | None = None,
+    *,
+    search_only: bool = False,
+) -> dict[int, Record]:
+    """Find verified sources for deliberately enrolled issues, not arbitrary maps."""
+    if issue_ids is not None and not issue_ids:
+        return {}
+    rows = []
+    if issue_ids is None:
+        rows = (await db.scalars(select(TPBState).where(TPBState.key.startswith(PREFIX)))).all()
+    else:
+        keys = [PREFIX + str(i) for i in sorted(issue_ids)]
+        for start in range(0, len(keys), 500):
+            rows.extend(
+                (await db.scalars(
+                    select(TPBState).where(TPBState.key.in_(keys[start:start + 500]))
+                )).all()
+            )
+    cache: dict[str, Record] = {}
+    result: dict[int, Record] = {}
+    for row in rows:
+        ref = row.value.get("ref", {})
+        issue_id = ref.get("issue_id")
+        if not isinstance(issue_id, int) or row.key != PREFIX + str(issue_id):
+            continue
+        issue = await db.get(Issue, issue_id)
+        if (
+            issue is None
+            or not matches(ref, identity(issue))
+            or issue.manual_skip
+            or issue.status == IssueStatus.DOWNLOADING
+            or (search_only and issue.status not in {IssueStatus.WANTED, IssueStatus.SKIPPED})
+        ):
+            continue
+        for key in row.value.get("manifests", []):
+            manifest = await valid_manifest(db, data_dir, key, cache)
+            if membership(manifest, issue):
+                result[issue_id] = manifest
+                break
+    return result
+
+
+async def recovered_source(db: AsyncSession, data_dir: Path, issue: Issue) -> Path:
+    manifests = await verified_sources(db, data_dir, {issue.id})
+    manifest = manifests.get(issue.id)
+    if not manifest:
+        raise ValueError(f"No complete verified TPB source for issue {issue.id}")
+    return await asyncio.to_thread(
+        recover_issue, manifest_root(data_dir, manifest), manifest, issue.id
+    )
+
+
+async def search_exclusions(db: AsyncSession, issue_ids: set[int] | None = None) -> set[int]:
+    """Recheck real archives before suppressing automatic acquisition."""
+    from pullbox.config import get_settings
+
+    return set(await verified_sources(
+        db, get_settings().data_dir, issue_ids, search_only=True
+    ))
 
 
 async def register(

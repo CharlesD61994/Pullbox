@@ -256,6 +256,51 @@ async def test_membership_recovery_rejects_incomplete_or_corrupt_tpb(library):
     assert original.read_bytes() == before
 
 
+async def test_tpb_sources_rebuild_and_wanted_search_exclusions(library, monkeypatch):
+    from pullbox.services import search_targets
+    from pullbox.services.tpb.maps import Ref, catalog, eligible
+
+    factory, settings = library
+    monkeypatch.setattr("pullbox.config.get_settings", lambda: settings)
+    async with factory() as db:
+        b = await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        built = await state(db, build_key(1, b))
+        issue = await db.get(Issue, 1)
+        await ownership.register(db, settings.data_dir, issue, built["manifest"])
+        f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == 1))
+        await db.delete(f)
+        (settings.library_root / "1.cbz").unlink()
+        issue.status = IssueStatus.WANTED
+        await db.commit()
+        items = await catalog(db, 1, [Ref(issue_id=1)], data_dir=settings.data_dir)
+        assert items[1]["tpb_owned"] and items[1]["owned"]
+        assert eligible(b, items)
+        assert not await search_targets.load_series_wanted_search_targets(db, 1)
+        assert not await search_targets.load_wanted_issue_search_targets_by_ids(db, [1])
+        assert not any(
+            target.issue_id == 1
+            for target in await search_targets.load_wanted_issue_search_targets(db)
+        )
+        paths, _ = await worker.snapshot(db, b, settings.data_dir)
+        with zipfile.ZipFile(paths[0]) as z:
+            assert z.read("000001.png") == image(1)
+        assert paths[1] == settings.library_root / "2.cbz"
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        rebuilt = await state(db, build_key(1, b))
+        assert rebuilt["file"] == built["file"]
+        assert not rebuilt.get("error")
+        assert (await db.get(Issue, 1)).status == IssueStatus.OWNED
+        (settings.data_dir / "tpb" / built["file"]).write_bytes(b"corrupt")
+        (await db.get(Issue, 1)).status = IssueStatus.WANTED
+        await db.commit()
+        assert [t.issue_id for t in await search_targets.load_series_wanted_search_targets(db, 1)] == [1]
+
+
 async def test_explicit_tpb_ownership_reconciliation(library):
     factory, settings = library
     async with factory() as db:

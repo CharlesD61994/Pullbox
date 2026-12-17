@@ -297,7 +297,11 @@ async def _load_fair_wanted_issue_ids(session: AsyncSession) -> list[int]:
             Issue.id,
         )
     )
-    return [int(issue_id) for issue_id in result.all()]
+    from pullbox.services.tpb.ownership import search_exclusions
+
+    ids = [int(issue_id) for issue_id in result.all()]
+    excluded = await search_exclusions(session, set(ids))
+    return [issue_id for issue_id in ids if issue_id not in excluded]
 
 
 def _parse_datetime(value: object) -> datetime:
