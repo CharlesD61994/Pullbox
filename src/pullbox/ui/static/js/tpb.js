@@ -1,0 +1,190 @@
+/* TPB shelf. Keep draft state independent from issue polling and job updates. */
+async function tpbRequest(path, method = "GET", data) {
+  const headers = JSON.parse(document.body.getAttribute("hx-headers") || "{}");
+  const form = data instanceof FormData;
+  if (data && !form) headers["Content-Type"] = "application/json";
+  const response = await fetch("/api/v1/tpb/" + path, {
+    method, headers, body: form ? data : JSON.stringify(data)
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const detail = result.detail || result.message;
+    throw Error(Array.isArray(detail) ? detail.map(e => e.loc.slice(1).join(".") + " " + e.msg).join("; ") :
+      (detail || "Request failed. Please reload and try again."));
+  }
+  return result;
+}
+
+function tpbPreferences() {
+  return {
+    options: {}, reader: "", message: "", ready: false,
+    async init() {
+      try {
+        const data = await tpbRequest("settings");
+        this.options = data.options;
+        this.reader = data.reader;
+        this.message = data.publication.status || "";
+        this.ready = true;
+      } catch (e) { this.message = e.message; }
+    },
+    async saveTPB() {
+      if (!confirm("Apply TPB settings? Changes can replace or retire managed reader copies. Original issues stay in place.")) return;
+      try {
+        await tpbRequest("settings", "PUT", this.options);
+        this.message = "TPB settings saved.";
+      } catch(e) { this.message = e.message; }
+    }
+  };
+}
+
+function tpbShelf(sid) {
+  const copy = obj => JSON.parse(JSON.stringify(obj));
+  const empty = () => ({volume:1,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
+  let generation = 0, timer, active = true;
+  return {
+    sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false,
+    selected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
+    raw:"", review:null, issueCV:"", issueLocal:"", first:"", last:"", link:"",
+    editingRevision:0, override:"", current:null, filterText:"",
+    init() { this.reload(); },
+    destroy() { active = false; clearTimeout(timer); },
+    async reload() {
+      const ticket = ++generation;
+      clearTimeout(timer);
+      try {
+        const data = await tpbRequest(sid);
+        if (ticket !== generation || !active) return;
+        if (!data.enabled) { this.shelf.enabled=false; return; }
+        const assigned = new Set();
+        this.groups = data.books.map(b => {
+          const info = data.details[b.volume];
+          const rows = b.issues.map(r => {
+            assigned.add(r.issue_id);
+            return info.invalid.includes(r.issue_id) ? {...r,title:"Mapping needs review",status:"missing"} : data.items[r.issue_id];
+          });
+          const owned = rows.filter(r => r.owned).length;
+          const status = info.progress != null ? "Assembling " + info.progress + "/" + rows.length :
+            info.build.status || (info.eligible ? "Ready to assemble" : "Waiting");
+          return {...b,...info,rows,owned,status,range:rows.map(r =>
+            (r.series_id !== sid ? r.series + " " : "") + "#" + r.number).join(", ")};
+        });
+        this.loose = Object.values(data.items).filter(r => r.series_id === sid && !assigned.has(r.issue_id))
+          .sort((a,b) => Number(a.number)-Number(b.number));
+        this.shelf = data;
+        const pending = this.groups.some(g => g.cover.queued || g.build.queued || g.progress != null);
+        timer = setTimeout(() => this.reload(),pending ? 3000 : 45000);
+      } catch(e) { this.notice = e.message; }
+    },
+    get group() { return this.groups.find(g => g.volume === this.current); },
+    get book() { return this.draft[this.index]; },
+    get choices() {
+      return Object.values(this.shelf.items).filter(r =>
+        this.label(r).toLowerCase().includes(this.filterText.toLowerCase())).slice(0,100);
+    },
+    label(r) {
+      return (r.series || "Series " + r.series_id) + " #" + r.number +
+        (r.kind && r.kind !== "issue" ? " · " + r.kind : "") + (r.title ? " · " + r.title : "");
+    },
+    refLabel(r) {
+      const item = this.shelf.items[r.issue_id] || Object.values(this.shelf.items).find(x => r.comicvine_id && r.comicvine_id === x.comicvine_id);
+      return item ? this.label(item) : (r.comicvine_id ? "Comic Vine " + r.comicvine_id : "Issue ID " + r.issue_id);
+    },
+    media(g, kind) {
+      const file = kind === "cbz" ? g.build.file : kind === "thumb" ? g.cover.thumb : g.cover.file;
+      return file ? "/api/v1/tpb/" + sid + "/file/" + g.volume + "/" + kind + "?v=" + file : null;
+    },
+    actions(g) {
+      this.current = g.volume; this.error = ""; this.link = "";
+      this.$refs.actions.showModal();
+    },
+    async execute(action,g=null,url="") {
+      if (action === "approve" && !confirm("Approve this artwork for this edition? The existing local TPB may be rebuilt.")) return;
+      if (action === "assemble" && (!g || g.build.file) && !confirm("Rebuild eligible local TPBs and refresh managed reader copies?")) return;
+      this.error = ""; this.notice = "";
+      try {
+        const resp = await tpbRequest(sid + "/actions","POST",{action,revision:this.shelf.revision,
+          volume:g?.volume || null,url,file:g?.cover.file || ""});
+        this.notice = action === "approve" ? "Cover approved." : resp.queued + " queued";
+        await this.reload();
+        if (action !== "find") this.$refs.actions.close();
+      } catch(e) { this.error = this.notice = e.message; }
+    },
+    async upload(input) {
+      if (!input.files.length) return;
+      const body = new FormData();
+      body.append("file",input.files[0]);
+      this.error = "";
+      try {
+        await tpbRequest(sid+"/cover/"+this.current+"?revision="+this.shelf.revision,"POST",body);
+        await this.reload();
+      } catch(e) { this.error = e.message; }
+      input.value = "";
+    },
+    edit(volume) {
+      this.$refs.actions.close();
+      this.error = ""; this.raw = ""; this.review = null;
+      this.editingRevision = this.shelf.revision;
+      this.override = this.shelf.mode || "";
+      this.draft = copy(this.shelf.books);
+      this.index = Math.max(0,this.draft.findIndex(b => b.volume === volume));
+      if (!this.draft.length || (!volume && this.selected.length)) this.addBook();
+      this.$refs.editor.showModal();
+    },
+    addBook() {
+      const volume = Math.max(0,...this.draft.map(b => +b.volume)) + 1;
+      this.draft.push({...empty(),volume,issues:this.selected.map(id => ({issue_id:+id}))});
+      this.index = this.draft.length - 1;
+    },
+    addRef(ref) {
+      delete this.book.issue_range;
+      this.book.issues ||= [];
+      this.book.issues.push(ref);
+    },
+    removeBook() {
+      if (confirm("Remove this TPB from the map? Its managed reader copy will be retired after saving.")) {
+        this.draft.splice(this.index,1); this.index = 0;
+      }
+    },
+    move(i,j) {
+      const list = this.book.issues;
+      if (j >= 0 && j < list.length) list.splice(j,0,list.splice(i,1)[0]);
+    },
+    importJSON() {
+      try {
+        const data = JSON.parse(this.raw);
+        const books = Array.isArray(data) ? data : data.books;
+        if (!Array.isArray(books) || books.some(b => !b || typeof b !== "object" || (b.issues && !Array.isArray(b.issues)))) throw Error("Expected a list of TPBs.");
+        this.index=0; this.draft=books; this.error="";
+      } catch(e) { this.error=e.message; }
+    },
+    exportJSON() {
+      this.raw = JSON.stringify({books:this.draft},null,2);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([this.raw],{type:"application/json"}));
+      a.download = "series-"+sid+"-tpbs.json"; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href),1000);
+    },
+    async preview() {
+      this.error=""; this.busy=true;
+      const body={books:copy(this.draft),mode:this.override || null,revision:this.editingRevision};
+      for (const b of body.books) {
+        if (!b.published) delete b.published;
+        if (!b.collection_cv) delete b.collection_cv;
+      }
+      try {
+        const data = await tpbRequest(sid+"/boundaries","POST",body);
+        this.review = {...data,body};
+      } catch(e) { this.error=e.message; }
+      finally { this.busy=false; }
+    },
+    async saveMap() {
+      const {token,body} = this.review;
+      this.$refs.editor.close();
+      this.notice="Saving boundaries…";
+      try {
+        await tpbRequest(sid+"/boundaries","POST",{...body,token});
+        this.notice="TPB boundaries saved."; await this.reload();
+      } catch(e) { this.notice=e.message; this.error=e.message; this.$refs.editor.showModal(); }
+    }
+  };
+}

@@ -1,0 +1,45 @@
+"""Review an actual operator map in a narrow viewport and check the desktop shelf."""
+import os
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import expect
+
+
+@pytest.mark.e2e
+def test_tpb_shelf(authed_page, seeded_server):
+    page = authed_page
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.set_viewport_size({"width":390,"height":844})
+    page.goto(seeded_server+"/settings?tab=media")
+    panel=page.locator("#tpb")
+    expect(panel).to_be_visible()
+    page.on("dialog", lambda dialog:dialog.accept())
+    panel.get_by_label("Enable TPB assembly").check()
+    panel.get_by_text("Save TPB settings").click()
+    expect(panel.get_by_text("TPB settings saved.")).to_be_visible()
+    try:
+        page.goto(seeded_server+"/series/1")
+        shelf=page.locator(".tp.grouped")
+        expect(shelf).to_be_visible()
+        shelf.get_by_text("TPB Boundaries",exact=True).first.click()
+        editor=page.locator("dialog[open]")
+        editor.get_by_label("Collection title").fill("First Light")
+        editor.get_by_label("From issue").fill("1")
+        editor.get_by_label("Through issue").fill("2")
+        editor.get_by_text("Replace order with range").click()
+        editor.get_by_text("Preview changes").click()
+        editor.get_by_text("Confirm and save boundaries").click(timeout=7000)
+        shelf.get_by_text("First Light").click(timeout=7000)
+        expect(shelf.locator(".tp-issue")).to_have_count(3)
+        expect(shelf.get_by_text("Uncollected issues · 1")).to_be_visible()
+        for width,height in ((390,844),(1380,900)):
+            page.set_viewport_size({"width":width,"height":height})
+            assert shelf.evaluate("(e) => e.scrollWidth <= e.clientWidth + 1")
+            if path:=os.environ.get("TPB_SCREENSHOTS"):
+                shelf.screenshot(path=Path(path)/f"shelf-{width}.png")
+        assert not errors,errors
+    finally:
+        page.evaluate("async () => { await tpbRequest('settings','PUT',{enabled:false}) }")
+

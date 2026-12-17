@@ -19720,6 +19720,7 @@ function seriesIssuesPanel() {
 }
 
 window.pullboxSeriesIssuesCanPoll = function () {
+  if (document.querySelector(".tp.grouped")) return false;
   if (!window.pullboxLiveUpdatesEnabled()) return false;
   var active = document.activeElement;
   return !(

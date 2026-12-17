@@ -1,0 +1,91 @@
+<dialog x-ref="editor" aria-label="TPB Boundaries">
+  <div class="tp-stack">
+    <div class="tp-bar"><h2>TPB Boundaries</h2><button @click="$refs.editor.close()">Close</button></div>
+    <template x-if="!review">
+      <div class="tp-stack">
+        <label>Publication for this series
+          <select x-model="override">
+            <option value="">Use global setting</option>
+            {% include "partials/tpb_modes.html" %}
+          </select>
+        </label>
+        <details>
+          <summary>Import or export JSON</summary>
+          <textarea aria-label="Boundary JSON" rows="6" x-model="raw" placeholder='{"books":[{"volume":1,"title":"Origins","issue_range":[1,6]}]}'></textarea>
+          <div class="tp-bar"><button @click="importJSON()">Load pasted JSON</button><button @click="exportJSON()">Export JSON</button></div>
+        </details>
+        <div class="tp-bar">
+          <select aria-label="TPB to edit" x-model.number="index">
+            <template x-for="(b,i) in draft" :key="i"><option :value="i" x-text="'TPB '+b.volume+' · '+(b.title || 'Untitled')"></option></template>
+          </select>
+          <button @click="addBook()">Add TPB</button>
+          <button x-show="book" @click="removeBook()">Remove</button>
+        </div>
+        <template x-if="book">
+          <div class="tp-stack">
+            <div class="tp-pair">
+              <label>Volume<input type="number" min="1" x-model.number="draft[index].volume"></label>
+              <label>Collection title<input x-model="draft[index].title"></label>
+              <label>ISBN<input x-model="draft[index].isbn"></label>
+              <label>Collection issue CV ID<input type="number" x-model.number="draft[index].collection_cv"></label>
+              <label>Source
+                <select x-model="draft[index].confidence"><option value="manual">Manual</option><option value="estimated">Estimated</option><option value="verified">Verified by me</option></select>
+              </label>
+              <label>Evidence<input x-model="draft[index].evidence"></label>
+            </div>
+            <details>
+              <summary>Edition and metadata</summary>
+              <div class="tp-pair">
+                <label>Publisher<input x-model="draft[index].publisher"></label>
+                <label>Publication date<input type="date" x-model="draft[index].published"></label>
+                <label>Language<input x-model="draft[index].language" maxlength="2"></label>
+                <label>Edition<select x-model="draft[index].edition">{% for kind in ['paperback','hardcover','deluxe','omnibus','compendium','variant'] %}<option value="{{ kind }}">{{ kind|title }}</option>{% endfor %}</select></label>
+              </div>
+              <label>Publisher cover URL<input x-model="draft[index].publisher_cover"></label>
+              <label>Summary<textarea x-model="draft[index].summary"></textarea></label>
+              <label>Known missing extras<input x-model="draft[index].missing_extras"></label>
+            </details>
+            <h3>Reading order</h3>
+            <small x-show="book.issue_range" x-text="'Range: '+book.issue_range?.join(' – ')"></small>
+            <template x-for="(r,i) in book.issues || []" :key="i">
+              <div class="tp-bar">
+                <span x-text="(i+1)+'. '+refLabel(r)"></span>
+                <button aria-label="Move up" @click="move(i,i-1)">↑</button>
+                <button aria-label="Move down" @click="move(i,i+1)">↓</button>
+                <button aria-label="Remove issue" @click="book.issues.splice(i,1)">×</button>
+              </div>
+            </template>
+            <div class="tp-pair">
+              <label>From issue<input type="number" x-model.number="first"></label>
+              <label>Through issue<input type="number" x-model.number="last"></label>
+            </div>
+            <button :disabled="first==='' || last===''" @click="book.issues=[]; book.issue_range=[first,last]">Replace order with range</button>
+            <label>Find a local issue<input type="search" x-model="filterText" placeholder="Title or #number"></label>
+            <select aria-label="Local issue" x-model="issueLocal">
+              <option value="">Choose issue</option>
+              <template x-for="r in choices" :key="r.issue_id"><option :value="r.issue_id" x-text="label(r)"></option></template>
+            </select>
+            <button :disabled="!issueLocal" @click="addRef({issue_id:+issueLocal})">Add issue</button>
+            <label>Comic Vine issue ID · any series<input type="number" x-model.number="issueCV"></label>
+            <button :disabled="!issueCV" @click="addRef({comicvine_id:issueCV}); issueCV=''">Add by ID</button>
+          </div>
+        </template>
+        <button class="tp-main" :disabled="busy" @click="preview()">Preview changes</button>
+      </div>
+    </template>
+    <template x-if="review">
+      <div class="tp-stack">
+        <p>This will replace the series map. Changed volumes need reassembly. Obsolete reader copies will be retired. Original files stay in place.</p>
+        <template x-for="b in review.books">
+          <article class="tp-card">
+            <h3 x-text="'TPB '+b.volume+' · '+b.title+' · '+b.confidence"></h3>
+            <template x-for="r in b.issues"><p x-text="label(review.items[r.issue_id])+' · '+review.items[r.issue_id].status"></p></template>
+          </article>
+        </template>
+        <button @click="review=null">Back to editing</button>
+        <button class="tp-main" @click="saveMap()">Confirm and save boundaries</button>
+      </div>
+    </template>
+    <p role="alert" class="warn" x-text="error"></p>
+  </div>
+</dialog>

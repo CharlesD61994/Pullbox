@@ -1,0 +1,29 @@
+{% macro check(field,text) %}
+<label class="tp-check"><input type="checkbox" x-model="options.{{ field }}">{{ text }}</label>
+{% endmacro %}
+<section id="tpb" class="section-card tp" x-data="tpbPreferences()">
+  <div class="section-body tp-stack">
+    <h2>TPB Assembly</h2>
+    <p>Build local collections from owned issues. Pullbox keeps the originals in your library.</p>
+    <div class="tp-stack" x-show="ready" x-cloak>
+      {{ check("enabled","Enable TPB assembly") }}
+      {{ check("automatic","Automatically assemble eligible TPBs") }}
+      {{ check("discover","Automatically find official TPB covers") }}
+      {{ check("apply","Apply verified covers during assembly") }}
+      <label>Default publication mode<select x-model="options.mode">{% include "partials/tpb_modes.html" %}</select></label>
+      <small x-text="reader ? 'Point Komga only at '+reader+'/live for managed publication.' : 'Legacy keeps your current layout. Other modes require a separate reader mount.'"></small>
+      <details>
+        <summary>Advanced options</summary>
+        <label>Staging directory under the data folder<input x-model="options.staging"></label>
+        {{ check("embed","Embed approved artwork in CBZ files") }}
+        {{ check("batch","Enable batch processing") }}
+        {{ check("retry","Retry missing covers daily (up to three retries)") }}
+        {{ check("preserve","Preserve individual issue covers (uncheck to skip first pages)") }}
+        {{ check("verify_pages","Fully decode pages during archive validation") }}
+        {{ check("komga","Request Komga scan after publication") }}
+      </details>
+      <button class="tp-main" @click="saveTPB()">Save TPB settings</button>
+    </div>
+    <p role="status" x-text="message"></p>
+  </div>
+</section>
