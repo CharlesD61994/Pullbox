@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from xml.etree import ElementTree
 
+import pytest
+
 from pullbox.providers.indexer.newznab import (
     NewznabError,
     _parse_capabilities,
@@ -258,3 +260,8 @@ class TestNewznabXmlSafety:
             assert "XML" in str(exc)
         else:  # pragma: no cover - makes a regression very loud
             raise AssertionError("Expected entity-bearing Newznab XML to be rejected")
+
+    def test_capabilities_rejects_dtd_without_entities(self) -> None:
+        xml = "<!DOCTYPE caps [<!ATTLIST caps k CDATA #IMPLIED>]><caps/>"
+        with pytest.raises(NewznabError, match="XML"):
+            _parse_capabilities(xml)

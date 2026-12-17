@@ -205,7 +205,7 @@ class NewznabIndexer:
     def _parse_search_results(self, xml_text: str) -> list[ReleaseResult]:
         """Parse Newznab RSS search results into ReleaseResult DTOs."""
         try:
-            root = DefusedElementTree.fromstring(xml_text)
+            root = DefusedElementTree.fromstring(xml_text, forbid_dtd=True)
         except (ElementTree.ParseError, DefusedXmlException) as exc:
             logger.error("newznab_xml_parse_error", error=str(exc), indexer=self._name)
             return []
@@ -249,7 +249,7 @@ class NewznabIndexer:
 def _check_xml_error(xml_text: str, indexer_name: str) -> None:
     """Check for and raise on Newznab XML error responses."""
     try:
-        root = DefusedElementTree.fromstring(xml_text)
+        root = DefusedElementTree.fromstring(xml_text, forbid_dtd=True)
         error_el = root if root.tag == "error" else root.find("error")
         if error_el is not None:
             code = error_el.get("code", "?")
@@ -262,7 +262,7 @@ def _check_xml_error(xml_text: str, indexer_name: str) -> None:
 def _parse_capabilities(xml_text: str) -> IndexerCapabilities:
     """Parse a Newznab ?t=caps XML response."""
     try:
-        root = DefusedElementTree.fromstring(xml_text)
+        root = DefusedElementTree.fromstring(xml_text, forbid_dtd=True)
     except (ElementTree.ParseError, DefusedXmlException) as exc:
         raise NewznabError(f"Failed to parse capabilities XML: {exc}") from None
 

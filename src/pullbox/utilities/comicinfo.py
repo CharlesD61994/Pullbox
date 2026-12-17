@@ -164,7 +164,7 @@ def _parse_existing_comicinfo(
     xml_content: str,
 ) -> tuple[dict[str, str], list[ET.Element]]:
     """Parse existing ComicInfo.xml into known-field data plus extra nodes."""
-    root = DefusedET.fromstring(xml_content)
+    root = DefusedET.fromstring(xml_content, forbid_dtd=True)
     existing_data: dict[str, str] = {}
     extra_nodes: list[ET.Element] = []
 

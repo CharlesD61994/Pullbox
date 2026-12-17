@@ -30,3 +30,9 @@ def test_parse_comicinfo_rejects_xml_entities() -> None:
     result = parse_comicinfo(xml)
 
     assert result.series is None
+
+
+def test_parse_comicinfo_rejects_dtd_without_entities() -> None:
+    xml = """<!DOCTYPE ComicInfo [<!ATTLIST ComicInfo tag CDATA #IMPLIED>]>
+    <ComicInfo><Series>Untrusted</Series></ComicInfo>"""
+    assert parse_comicinfo(xml).series is None

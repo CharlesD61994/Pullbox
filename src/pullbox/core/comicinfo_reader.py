@@ -109,7 +109,7 @@ def _read_from_rar(path: Path) -> str | None:
 def _parse_comicinfo_xml(xml_content: str, archive_path: str) -> ComicInfoData | None:
     """Parse ComicInfo.xml string into ComicInfoData."""
     try:
-        root = DefusedET.fromstring(xml_content)
+        root = DefusedET.fromstring(xml_content, forbid_dtd=True)
     except (DefusedET.ParseError, DefusedXmlException):
         logger.debug("comicinfo_xml_malformed", path=archive_path)
         return None

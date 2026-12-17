@@ -88,7 +88,7 @@ class JackettClient:
             raise JackettError("Jackett response exceeded the 1 MiB safety limit")
 
         try:
-            root = DefusedElementTree.fromstring(content)
+            root = DefusedElementTree.fromstring(content, forbid_dtd=True)
         except (ElementTree.ParseError, DefusedXmlException):
             raise JackettError("Jackett returned an invalid indexer response") from None
 

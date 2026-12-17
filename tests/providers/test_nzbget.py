@@ -616,3 +616,23 @@ class TestUnicodeHandling:
             result = await client.get_download_status("70")
 
         assert result.title == "バットマン 001.nzb"
+
+
+def test_nzbget_parser_rejects_dtd_without_entities() -> None:
+    from defusedxml.common import DTDForbidden
+
+    from pullbox.providers.download.nzbget import _TimeoutTransport
+
+    transport = _TimeoutTransport()
+    response = (
+        b"<methodResponse><params><param><value><int>42</int></value>"
+        b"</param></params></methodResponse>"
+    )
+    parser, target = transport.getparser()
+    parser.feed(response)
+    parser.close()
+    assert target.close() == (42,)
+
+    parser, _ = transport.getparser()
+    with pytest.raises(DTDForbidden):
+        parser.feed(b"<!DOCTYPE methodResponse [<!ATTLIST value k CDATA #IMPLIED>]>" + response)

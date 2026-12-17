@@ -104,7 +104,7 @@ def collect_config_xml_snapshot() -> tuple[str, bytes] | None:
         return None
 
     try:
-        root = DefusedET.fromstring(config_path.read_text(encoding="utf-8"))
+        root = DefusedET.fromstring(config_path.read_text(encoding="utf-8"), forbid_dtd=True)
         for element in root.iter():
             if element.text is None:
                 continue

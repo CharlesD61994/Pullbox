@@ -73,7 +73,7 @@ class ConfigFileProvider:
         Returns None-like behavior is handled by callers checking file existence.
         """
         try:
-            tree = DefusedET.parse(self._config_path)
+            tree = DefusedET.parse(self._config_path, forbid_dtd=True)
         except (ET.ParseError, DefusedXmlException) as exc:
             raise ConfigFileError(f"Malformed config.xml at {self._config_path}: {exc}") from exc
 

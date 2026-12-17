@@ -60,7 +60,7 @@ def parse_comicinfo(xml_string: str) -> ComicInfoData:
         xml_string: Raw XML content of a ComicInfo.xml file.
     """
     try:
-        root = DefusedElementTree.fromstring(xml_string)
+        root = DefusedElementTree.fromstring(xml_string, forbid_dtd=True)
     except (ElementTree.ParseError, DefusedXmlException) as exc:
         logger.warning("comicinfo_parse_error", error=str(exc))
         return ComicInfoData()

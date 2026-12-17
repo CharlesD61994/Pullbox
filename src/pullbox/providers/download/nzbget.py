@@ -15,6 +15,7 @@ import xmlrpc.client  # nosec B411
 from typing import Any
 
 import structlog
+from defusedxml.xmlrpc import DefusedExpatParser
 from defusedxml.xmlrpc import monkey_patch as _defusedxml_xmlrpc_monkey_patch
 
 from pullbox.core.config_resolver import resolve_runtime_service_url
@@ -462,6 +463,14 @@ class _TimeoutTransport(xmlrpc.client.Transport):
     def __init__(self, timeout: float = _REQUEST_TIMEOUT) -> None:
         super().__init__()
         self._timeout = timeout
+
+    def getparser(self) -> tuple[DefusedExpatParser, xmlrpc.client.Unmarshaller]:
+        # The gzip safeguards from monkey_patch still apply. Its default parser
+        # forbids entities but would accept an internal DTD with attribute lists.
+        target = xmlrpc.client.Unmarshaller(
+            use_datetime=self._use_datetime, use_builtin_types=self._use_builtin_types
+        )
+        return DefusedExpatParser(target, forbid_dtd=True), target
 
     def make_connection(
         self,
