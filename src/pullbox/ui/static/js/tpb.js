@@ -187,6 +187,9 @@ function tpbShelf(sid) {
     exportJSON() {
       const books = copy(this.draft);
       for (const book of books) {
+        const group = this.groups.find(g => g.volume === book.volume && g.title === book.title &&
+          g.edition === book.edition && g.publisher === book.publisher && g.language === book.language);
+        if (!book.isbn && group?.isbn_info?.isbn) book.isbn = group.isbn_info.isbn;
         if (book.issues) book.issues = book.issues.map(r => r.comicvine_id ? {comicvine_id:r.comicvine_id} : r);
       }
       this.raw = JSON.stringify({books},null,2);

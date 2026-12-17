@@ -328,6 +328,18 @@ def edition_key(sid: int, book: Record) -> str:
     )
 
 
+def isbn_key(sid: int, book: Record) -> str:
+    # Discovery is metadata, not a new boundary or assembly identity.
+    return "isbn:" + edition_key(sid, book)
+
+
+async def effective_book(db: AsyncSession, sid: int, book: Record) -> Record:
+    if book["isbn"]:
+        return book
+    info = await state(db, isbn_key(sid, book))
+    return {**book, "isbn": info.get("isbn", "")} if info.get("isbn") else book
+
+
 def build_key(sid: int, book: Record) -> str:
     return digest([sid, book])
 

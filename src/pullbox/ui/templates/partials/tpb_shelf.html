@@ -141,12 +141,17 @@
         </details>
         <h3>Official TPB cover</h3>
         <template x-if="group.cover.file"><img class="tp-preview" :src="media(group,'cover')" alt="Cover preview"></template>
-        <small x-text="[group.publisher,group.published,group.language,group.edition,group.isbn].filter(Boolean).join(' · ')"></small>
+        <small x-text="[group.publisher,group.published,group.language,group.edition].filter(Boolean).join(' · ')"></small>
+        <div class="tp-stack">
+          <label>ISBN-13<input readonly :value="group.isbn || group.isbn_info?.isbn || ''" placeholder="Not found yet"></label>
+          <small x-text="group.isbn_info?.status || 'ISBN not supplied'"></small>
+          <button x-show="!group.isbn && !group.isbn_info?.isbn" :disabled="group.cover.queued" @click="execute('find_isbn',group)">Find ISBN only</button>
+        </div>
         <p x-text="[group.cover.queued?'Searching…':group.cover.status || 'Cover missing',group.cover.provider,group.cover.dimensions,group.cover.quality,group.cover.last_search].filter(Boolean).join(' · ')"></p>
         <button x-show="group.cover.file && !group.approved" @click="execute('approve',group)">Keep and approve existing cover</button>
         <button x-show="group.can_restore" @click="execute('restore',group)">Discard preview and restore approved cover</button>
         <div class="tp-bar">
-          <button @click="execute('find',group)">Find official cover</button>
+          <button :disabled="group.cover.queued" @click="execute('find',group)">Find official cover</button>
           <label class="tp-upload">Upload cover<input class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" @change="upload($el)"></label>
         </div>
         <label>Cover URL<input type="url" x-model="link" placeholder="https://…"></label>

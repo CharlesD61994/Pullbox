@@ -31,6 +31,8 @@ from .maps import (
     catalog,
     digest,
     edition_key,
+    effective_book,
+    isbn_key,
     hydrate_pending,
     matches,
     preferences,
@@ -121,8 +123,6 @@ async def enrich(db: AsyncSession, sid: int, book: Record) -> Record:
 
 
 def should_search(prefs: Preferences, book: Record, old: Record) -> bool:
-    if not (old.get("url") or any(book[k] for k in ("collection_cv", "isbn", "publisher_cover"))):
-        return False
     if old.get("queued"):
         return True
     if not prefs.discover:
@@ -162,9 +162,34 @@ async def work(
         if lane == "cover":
             if not should_search(prefs, b, old):
                 return None
+            from .isbn import discover as discover_isbn
+
+            effective = await effective_book(db, sid, b)
+            isbn_only = bool(old.get("isbn_only"))
+            supplied = bool(effective["isbn"])
             await db.commit()
+            if not supplied and not old.get("url"):
+                try:
+                    info = await asyncio.wait_for(discover_isbn(series, effective), timeout=35)
+                except Exception:
+                    info = {"status": "ISBN provider unavailable"}
+                # Store independently of boundaries and cover approval. Recheck
+                # the exact edition still exists before persisting discovery.
+                plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
+                if plan and any(edition_key(sid, item) == key for item in plan.books):
+                    await put(db, isbn_key(sid, b), info)
+                    await db.commit()
+                if info.get("isbn"):
+                    effective = {**effective, "isbn": info["isbn"]}
+            if isbn_only:
+                result = {k: v for k, v in old.items() if k not in {"queued", "isbn_only", "url"}}
+                result.setdefault("status", "Cover missing")
+                if row:
+                    row.value = result
+                    await db.commit()
+                return False
             try:
-                result = await discover(factory, root, series, b, old.get("url", ""))
+                result = await discover(factory, root, series, {**effective, "prefer_hd": True}, old.get("url", ""))
             except Exception:
                 log.warning("tpb_cover_provider_failed", series_id=sid)
                 result = {"status": "Provider unavailable"}
@@ -174,6 +199,7 @@ async def work(
                 result = {**old, "last_search": result["status"]}
                 result.pop("url", None)
                 result.pop("queued", None)
+                result.pop("isbn_only", None)
             else:
                 if result.get("status") not in VERIFIED:
                     result = preview(old, result)
@@ -191,7 +217,7 @@ async def work(
             signature = None
             try:
                 paths, labels = await snapshot(db, b, settings.data_dir)
-                metadata = await enrich(db, sid, b)
+                metadata = await enrich(db, sid, await effective_book(db, sid, b))
                 await db.commit()
                 stats = await asyncio.to_thread(lambda: [stamp(p) for p in paths])
                 signature = digest(
@@ -200,6 +226,7 @@ async def work(
                         labels,
                         metadata["creators"],
                         metadata["publisher"],
+                        metadata["isbn"],
                         stats,
                         cover,
                         prefs.preserve,

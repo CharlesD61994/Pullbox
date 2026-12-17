@@ -28,6 +28,7 @@ from pullbox.services.tpb.maps import (
     catalog,
     digest,
     edition_key,
+    isbn_key,
     eligible,
     matches,
     preferences,
@@ -129,7 +130,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         return {"enabled": False}
     plan = await series_plan(db, sid)
     items = await items_for(db, plan)
-    keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key)]
+    keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key, isbn_key)]
     records = dict(
         (await db.execute(select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys)))).all()
     )
@@ -156,6 +157,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
             can_restore=bool(art.get("previous")),
             approved=art.get("status") in VERIFIED,
             build=build,
+            isbn_info={"isbn": b["isbn"], "status": "ISBN supplied"} if b["isbn"] else records.get(isbn_key(sid, b), {}),
             transfers=transfers.get(b["volume"], []),
             progress=progress.get(key),
             eligible=eligible(b, items),
@@ -254,7 +256,7 @@ async def preview_series_transfer(
 
 
 class Action(Strict):
-    action: Literal["assemble", "find", "approve", "restore"]
+    action: Literal["assemble", "find", "find_isbn", "approve", "restore"]
     revision: int
     volume: int | None = None
     url: str = ""
@@ -315,11 +317,16 @@ async def actions(
                     },
                 )
             else:
-                if body.volume is None and old.get("file"):
-                    continue
-                if not (body.url or b["isbn"] or b["collection_cv"] or b["publisher_cover"]):
-                    continue
-                await put(db, key, {**old, "queued": True, "url": body.url})
+                if body.action == "find_isbn":
+                    if b["isbn"] or (await state(db, isbn_key(sid, b))).get("isbn"):
+                        continue
+                    await put(db, key, {**old, "queued": True, "isbn_only": True, "url": ""})
+                else:
+                    if body.volume is None and old.get("file") and (
+                        b["isbn"] or (await state(db, isbn_key(sid, b))).get("isbn")
+                    ):
+                        continue
+                    await put(db, key, {**old, "queued": True, "isbn_only": False, "url": body.url})
         count += 1
     if not count:
         raise HTTPException(

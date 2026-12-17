@@ -367,7 +367,12 @@ async def discover(
                 AttributeError,
             ):
                 failures.append("Provider unavailable")
-            if any(c["status"] == "Official cover verified" for c in results):
+            if any(c["status"] == "Official cover verified" and c["quality"] == "Preferred"
+                   for c in results):
+                break
+            # Keep the established explicit-ISBN behavior, unless this is a
+            # discovery-assisted search explicitly requesting higher resolution.
+            if not b.get("prefer_hd") and any(c["status"] == "Official cover verified" for c in results):
                 break
     if not results:
         return {
@@ -384,8 +389,8 @@ async def discover(
         key=lambda c: (
             c["status"] == "Official cover verified",
             c["status"] != "Low resolution",
-            c["provider"] == "Existing collection",
             {"Preferred": 3, "Recommended": 2, "Standard": 1}[c["quality"]],
+            c["provider"] == "Existing collection",
         ),
         reverse=True,
     )
@@ -395,6 +400,7 @@ async def discover(
             if (
                 item["provider"] == "Existing collection"
                 and item["status"] != "Low resolution"
+                and (not b.get("prefer_hd") or item["quality"] == best["quality"])
                 and (
                     item["file"] == best["file"]
                     or await asyncio.to_thread(same_art, root, item["file"], best["file"])

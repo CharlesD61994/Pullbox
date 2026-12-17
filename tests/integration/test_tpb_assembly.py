@@ -745,6 +745,57 @@ def test_cover_quality_cache_and_editions(tmp_path):
             covers.allowed(url)
 
 
+async def test_discover_missing_isbn_then_cover_without_changing_boundaries(library, httpx_mock, monkeypatch):
+    from pullbox.services.tpb.maps import isbn_key
+
+    monkeypatch.setattr(covers, "_last_request", {})
+    monkeypatch.setattr(covers, "_cooldown", {})
+    factory, settings = library
+    async with factory() as db:
+        b = await save(db, settings, Book(volume=1, title="Origins", publisher="Example",
+                        published="2020-02-04", issues=[{"comicvine_id":101}]))
+        await actions(1, Action(action="find", volume=1, revision=1), None, db, REQUEST)
+    edition = {"title":"Series 1 Vol. 1 Origins", "isbn_13":[ISBN],
+               "publishers":["Example"], "publish_date":"2020",
+               "languages":[{"key":"/languages/eng"}], "physical_format":"Paperback"}
+    httpx_mock.add_response(json={"docs":[{"edition_key":["OL1M"]}]})
+    httpx_mock.add_response(url="https://openlibrary.org/books/OL1M.json", json=edition)
+    httpx_mock.add_response(url=f"https://openlibrary.org/isbn/{ISBN}.json", json=edition)
+    httpx_mock.add_response(content=image(99, 1600))
+    await worker.cycle(factory, settings, "cover")
+    async with factory() as db:
+        result = await state(db, isbn_key(1, b))
+        assert result["isbn"] == ISBN
+        assert (await db.get(TPBPlan, 1)).books[0]["isbn"] == ""
+        assert (await db.get(TPBPlan, 1)).revision == 1
+        art = await state(db, edition_key(1, b))
+        assert art["status"] == "Official cover verified"
+        assert art["quality"] == "Preferred"
+        data = await shelf(1, None, db)
+        assert data["details"][1]["isbn_info"]["isbn"] == ISBN
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        build = await state(db, build_key(1, b))
+        with zipfile.ZipFile(settings.data_dir / "tpb" / build["file"]) as z:
+            assert ISBN in z.read("ComicInfo.xml").decode()
+
+
+async def test_isbn_only_rejects_ambiguous_editions(tmp_path, httpx_mock, monkeypatch):
+    from pullbox.services.tpb import isbn
+
+    monkeypatch.setattr(covers, "_last_request", {})
+    monkeypatch.setattr(covers, "_cooldown", {})
+    b = Book(volume=1,title="Origins",publisher="Example",published="2020-02-04").model_dump(mode="json")
+    edition = {"title":"S Vol. 1 Origins", "publishers":["Example"], "publish_date":"2020",
+               "languages":[{"key":"/languages/eng"}], "physical_format":"Paperback"}
+    httpx_mock.add_response(json={"docs":[{"edition_key":["OL1M","OL2M"]}]})
+    httpx_mock.add_response(json={**edition,"isbn_13":[ISBN]})
+    httpx_mock.add_response(json={**edition,"isbn_13":["9781569319000"]})
+    result = await isbn.discover("S", b)
+    assert not result.get("isbn") and "Multiple" in result["status"]
+
+
 async def test_isbn_discovery_and_fallback(tmp_path, httpx_mock):
     b = book(101, published="2020-02-04", publisher="Example").model_dump(mode="json")
     httpx_mock.add_response(
