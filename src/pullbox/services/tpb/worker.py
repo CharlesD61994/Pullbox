@@ -3,27 +3,27 @@
 import asyncio
 import logging
 import time
+from contextlib import contextmanager, nullcontext, suppress
+from itertools import chain
 
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
+from pullbox.models.creator import Creator, IssueCreator
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.models.library import LibraryFile, LibraryRoot
+from pullbox.models.publisher import Publisher
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import assemble, stamp
-from .covers import discover
+from .covers import VERIFIED, discover, preview
 from .maps import build_key, digest, edition_key, matches, preferences, put, state
 from .publication import source_path, sync_reader
 
 log = logging.getLogger(__name__)
 progress: dict[str, int] = {}
-VERIFIED = {
-    "Official cover verified",
-    "Existing cover verified",
-    "Existing cover manually approved",
-}
 
 
 async def snapshot(db, book):
@@ -68,6 +68,29 @@ async def snapshot(db, book):
     return paths, labels
 
 
+async def enrich(db, sid, book):
+    """Use existing catalog credits without changing the recorded edition or ownership."""
+    fields = {
+        k.lower(): k for k in ("Writer", "Penciller", "Inker", "Colorist", "Letterer", "Editor")
+    }
+    roles = {}
+    for role, creator in await db.execute(
+        select(IssueCreator.role, Creator.name)
+        .join(Creator)
+        .where(IssueCreator.issue_id.in_([r["issue_id"] for r in book["issues"]]))
+    ):
+        field = fields.get(role.lower())
+        if field:
+            roles.setdefault(field, set()).add(creator)
+    credits = {k: ", ".join(sorted(names)) for k, names in roles.items()}
+    publisher = book["publisher"] or await db.scalar(
+        select(Publisher.name)
+        .join(Series, Series.publisher_id == Publisher.id)
+        .where(Series.id == sid)
+    )
+    return {**book, "publisher": publisher, "creators": {**credits, **book["creators"]}}
+
+
 async def work(factory, settings, sid, series, b, lane):
     key = edition_key(sid, b) if lane == "cover" else build_key(sid, b)
     async with factory() as db:
@@ -96,7 +119,11 @@ async def work(factory, settings, sid, series, b, lane):
             ):
                 return
             await db.commit()
-            result = await discover(factory, root, series, b, old.get("url", ""))
+            try:
+                result = await discover(factory, root, series, b, old.get("url", ""))
+            except Exception:
+                log.warning("TPB cover provider failed for series %s", sid)
+                result = {"status": "Provider unavailable"}
             if old.get("file") and (
                 not result.get("file") or (old.get("status") in VERIFIED and not old.get("url"))
             ):
@@ -104,6 +131,8 @@ async def work(factory, settings, sid, series, b, lane):
                 result.pop("url", None)
                 result.pop("queued", None)
             else:
+                if result.get("status") not in VERIFIED:
+                    result = preview(old, result)
                 result.update(
                     staging=prefs.staging, tries=old.get("tries", 0) + 1, next=time.time() + 86400
                 )
@@ -111,6 +140,8 @@ async def work(factory, settings, sid, series, b, lane):
             if b["confidence"] == "estimated":
                 return
             art = await state(db, edition_key(sid, b))
+            if art.get("status") not in VERIFIED:
+                art = art.get("previous", {})
             cover = (
                 art["file"]
                 if prefs.embed
@@ -124,12 +155,15 @@ async def work(factory, settings, sid, series, b, lane):
             signature = None
             try:
                 paths, labels = await snapshot(db, b)
+                metadata = await enrich(db, sid, b)
                 await db.commit()
                 stats = await asyncio.to_thread(lambda: [stamp(p) for p in paths])
                 signature = digest(
                     [
                         series,
                         labels,
+                        metadata["creators"],
+                        metadata["publisher"],
                         stats,
                         cover,
                         prefs.preserve,
@@ -137,7 +171,11 @@ async def work(factory, settings, sid, series, b, lane):
                         prefs.staging,
                     ]
                 )
-                if not old.get("queued") and old.get("signature") == signature:
+                if (
+                    not old.get("queued")
+                    and old.get("signature") == signature
+                    and (old.get("error") or (root / old["file"]).is_file())
+                ):
                     return
                 if cover and art["staging"] != prefs.staging:
                     raise ValueError("Cover belongs to another staging directory")
@@ -146,7 +184,7 @@ async def work(factory, settings, sid, series, b, lane):
                     assemble,
                     root,
                     series,
-                    b,
+                    metadata,
                     paths,
                     labels,
                     cover,
@@ -179,9 +217,41 @@ async def work(factory, settings, sid, series, b, lane):
                 return
             db.add(TPBState(key=key, value=result))
         await db.commit()
+        return lane == "cover" and result.get("status") in VERIFIED
 
 
-async def cycle(factory, settings, lane):
+@contextmanager
+def import_notifications(wakeup):
+    """Wake one worker per committed batch. Periodic reconciliation covers bulk SQL."""
+    target = AsyncSession.sync_session_class
+    loop = asyncio.get_running_loop()
+    flag = f"tpb-import-{id(wakeup)}"
+
+    def flushed(session, _context):
+        for obj in chain(session.new, session.dirty, session.deleted):
+            if isinstance(obj, (Issue, LibraryFile, LibraryRoot)):
+                session.info[flag] = True
+                break
+
+    def committed(session):
+        if not session.in_nested_transaction() and session.info.pop(flag, False):
+            loop.call_soon_threadsafe(wakeup.set)
+
+    def rollback(session):
+        if not session.in_nested_transaction():
+            session.info.pop(flag, None)
+
+    hooks = {"after_flush": flushed, "after_commit": committed, "after_rollback": rollback}
+    for name, hook in hooks.items():
+        event.listen(target, name, hook)
+    try:
+        yield
+    finally:
+        for name, hook in hooks.items():
+            event.remove(target, name, hook)
+
+
+async def cycle(factory, settings, lane, build_signal=None):
     async with factory() as db:
         prefs = await preferences(db)
         if not prefs.enabled:
@@ -190,13 +260,19 @@ async def cycle(factory, settings, lane):
     for plan, series in plans:
         for book in plan.books:
             try:
-                await work(factory, settings, plan.series_id, series, book, lane)
+                updated = await work(factory, settings, plan.series_id, series, book, lane)
+                if updated and build_signal:
+                    build_signal.set()
             except StaleDataError:
                 continue
             except Exception:
                 log.exception("TPB work failed for series %s", plan.series_id)
     if lane == "build" and settings.tpb_reader_root:
         try:
+            async with factory() as db:
+                prefs = await preferences(db)
+            if not prefs.enabled:
+                return
             await sync_reader(factory, prefs, settings)
             report = {"status": "Reader synchronized"}
         except Exception as exc:
@@ -206,14 +282,16 @@ async def cycle(factory, settings, lane):
             await db.commit()
 
 
-async def run(factory, settings, lane, wakeup):
-    while True:
-        try:
-            await asyncio.wait_for(wakeup.wait(), timeout=30 if lane == "build" else 90)
-        except TimeoutError:
-            pass
-        wakeup.clear()
-        try:
-            await cycle(factory, settings, lane)
-        except Exception:
-            log.exception("TPB %s reconciliation failed", lane)
+async def run(factory, settings, lane, wakeup, build_signal):
+    # One local writer, one independent provider queue. Recover committed intents at boot.
+    with import_notifications(wakeup) if lane == "build" else nullcontext():
+        wakeup.set()
+        while True:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wakeup.wait(), timeout=300)
+            await asyncio.sleep(1)
+            wakeup.clear()
+            try:
+                await cycle(factory, settings, lane, build_signal)
+            except Exception:
+                log.exception("TPB %s reconciliation failed", lane)

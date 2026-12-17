@@ -138,7 +138,7 @@ class PullboxSettings(BaseSettings):
     library_root: Path = Path("/comics")
     tpb_reader_root: Path | None = None
     tpb_komga_url: str = ""
-    tpb_komga_key: str = ""
+    tpb_komga_key: str = Field("", exclude=True, repr=False)
     tpb_komga_library: str = ""
     naming_series_format: str = "{series} ({year})"
     naming_issue_format: str = "{series} ({year}) #{issue:03d}"

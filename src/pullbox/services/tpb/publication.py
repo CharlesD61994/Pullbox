@@ -17,7 +17,7 @@ from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import checksum, safe, stamp, temporary
-from .maps import build_key, put, state
+from .maps import build_key, digest, put, state
 
 
 def title(name):
@@ -91,7 +91,8 @@ async def projection(db, prefs, settings):
             mode = modes.get(sid, prefs.mode)
             if mode == "issues" or (mode == "latest" and i not in collected):
                 source = source_path(path, base)
-                name = f"{title(name)} ({sid})/Issue {title(num or str(i))} ({i}){source.suffix.lower()}"
+                folder = f"{title(name)} ({sid})"
+                name = f"{folder}/Issue {title(num or str(i))} ({i}){source.suffix.lower()}"
                 if name in wanted:
                     raise ValueError(f"Multiple files for issue {i}. Resolve before publishing.")
                 wanted[name] = (source, None)
@@ -163,7 +164,7 @@ async def sync_reader(factory, prefs, settings):
             )
             if intent:
                 if not old:
-                    old = TPBState(key="reader:" + uuid.uuid4().hex)
+                    old = TPBState(key="reader:" + digest(name))
                     db.add(old)
                 old.value = {"name": name, **intent}
                 await db.commit()

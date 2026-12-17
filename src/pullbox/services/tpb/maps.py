@@ -11,7 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pullbox.models.issue import Issue, IssueStatus, IssueType
-from pullbox.models.library import LibraryFile
+from pullbox.models.library import LibraryFile, LibraryRoot
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBState
 
@@ -45,7 +45,7 @@ class Ref(Strict):
 
 
 class Book(Strict):
-    volume: PositiveInt
+    volume: PositiveInt = Field(le=999999)
     title: str = Field(min_length=1, max_length=230)
     isbn: str = ""
     publisher: str = ""
@@ -131,14 +131,18 @@ async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, dict
             Series.title,
             Series.monitored,
             LibraryFile.id,
+            LibraryRoot.enabled,
         )
         .join(Series, Series.id == Issue.series_id)
         .outerjoin(LibraryFile, LibraryFile.issue_id == Issue.id)
+        .outerjoin(LibraryRoot, LibraryRoot.id == LibraryFile.library_root_id)
         .where(or_(Series.id == sid, Issue.id.in_(ids), Issue.comicvine_id.in_(cvs)))
         .order_by(Issue.issue_number, Issue.id)
     )
     items = {}
-    for i, cv, n, kind, status, title, series, name, monitored, file in await db.execute(q):
+    for i, cv, n, kind, status, title, series, name, monitored, file, enabled in await db.execute(
+        q
+    ):
         duplicate = i in items
         items[i] = dict(
             issue_id=i,
@@ -150,7 +154,10 @@ async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, dict
             series_id=series,
             series=name,
             monitored=monitored,
-            owned=status == IssueStatus.OWNED and file is not None and not duplicate,
+            owned=status == IssueStatus.OWNED
+            and file is not None
+            and bool(enabled)
+            and not duplicate,
             ambiguous=duplicate,
         )
     return items
@@ -167,6 +174,7 @@ def resolve(draft: Draft, sid: int, items: dict[int, dict]) -> list[dict]:
         for x in items.values()
         if x["series_id"] == sid and x["kind"] == IssueType.ISSUE
     }
+    count = 0
     volumes = set()
     result = []
     for b in draft.books:
@@ -190,11 +198,15 @@ def resolve(draft: Draft, sid: int, items: dict[int, dict]) -> list[dict]:
             found = cvs.get(r.comicvine_id) if r.comicvine_id else items.get(r.issue_id)
             if not found or not matches(r.model_dump(), found):
                 raise ValueError(
-                    f"Unknown or conflicting issue in TPB {b.volume}: {r.model_dump(exclude_none=True)}"
+                    f"Unknown or conflicting issue in TPB {b.volume}: "
+                    f"{r.model_dump(exclude_none=True)}"
                 )
             selected.append(found)
         if len({x["issue_id"] for x in selected}) != len(selected):
             raise ValueError(f"Repeated issue in TPB {b.volume}")
+        count += len(selected)
+        if count > 5000:
+            raise ValueError("Maximum 5,000 issue references per map.")
         row = b.model_dump(mode="json", exclude={"issue_range"})
         row["issues"] = [{k: x[k] for k in Ref.model_fields} for x in selected]
         result.append(row)

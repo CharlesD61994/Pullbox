@@ -1,6 +1,6 @@
 """Versioned operator maps and durable, independent work records."""
 
-from typing import Any
+from typing import Any, ClassVar
 
 from sqlalchemy import JSON, ForeignKey, String
 from sqlalchemy.orm import Mapped, mapped_column
@@ -16,7 +16,7 @@ class TPBPlan(Base):
     revision: Mapped[int] = mapped_column()
     mode: Mapped[str | None] = mapped_column(String(20))
     books: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
-    __mapper_args__ = {"version_id_col": revision}
+    __mapper_args__: ClassVar[dict] = {"version_id_col": revision}
 
 
 class TPBState(Base):
@@ -26,4 +26,4 @@ class TPBState(Base):
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     revision: Mapped[int] = mapped_column()
     value: Mapped[dict[str, Any]] = mapped_column(JSON)
-    __mapper_args__ = {"version_id_col": revision}
+    __mapper_args__: ClassVar[dict] = {"version_id_col": revision}

@@ -15,6 +15,7 @@ from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 from pullbox.services.tpb import covers
 from pullbox.services.tpb.archive import safe
+from pullbox.services.tpb.covers import VERIFIED
 from pullbox.services.tpb.maps import (
     Draft,
     Preferences,
@@ -31,7 +32,7 @@ from pullbox.services.tpb.maps import (
     resolve,
     state,
 )
-from pullbox.services.tpb.worker import VERIFIED, progress
+from pullbox.services.tpb.worker import progress
 
 router = APIRouter(prefix="/tpb", tags=["TPB assembly"])
 
@@ -114,7 +115,8 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession):
         art = records.get(edition_key(sid, b), {})
         build = records.get(key, {})
         details[b["volume"]] = dict(
-            cover={k: v for k, v in art.items() if k not in ("url", "staging")},
+            cover={k: v for k, v in art.items() if k not in ("url", "staging", "previous")},
+            can_restore=bool(art.get("previous")),
             approved=art.get("status") in VERIFIED,
             build=build,
             progress=progress.get(key),
@@ -175,7 +177,7 @@ async def boundaries(
 
 
 class Action(Strict):
-    action: Literal["assemble", "find", "approve"]
+    action: Literal["assemble", "find", "approve", "restore"]
     revision: int
     volume: int | None = None
     url: str = ""
@@ -190,7 +192,9 @@ async def actions(
     plan = await series_plan(db, sid)
     if plan.revision != body.revision:
         raise HTTPException(409, "Map changed. Reload first.")
-    if body.volume is None and (not prefs.batch or body.action == "approve" or body.url):
+    if body.volume is None and (
+        not prefs.batch or body.action in {"approve", "restore"} or body.url
+    ):
         raise HTTPException(422, "Select one TPB.")
     if body.url:
         try:
@@ -213,14 +217,18 @@ async def actions(
         else:
             key = edition_key(sid, b)
             old = await state(db, key)
-            if body.action == "approve":
+            if body.action == "restore":
+                if not old.get("previous") or old.get("file") != body.file:
+                    raise HTTPException(409, "Preview changed. Review it again.")
+                await put(db, key, old["previous"])
+            elif body.action == "approve":
                 if not body.file or old.get("file") != body.file:
                     raise HTTPException(409, "Cover changed. Review it again.")
                 await put(
                     db,
                     key,
                     {
-                        **old,
+                        **{k: v for k, v in old.items() if k not in {"previous", "url"}},
                         "queued": False,
                         "explicit": True,
                         "status": "Existing cover manually approved",
@@ -266,7 +274,8 @@ async def upload(
         raise HTTPException(
             422, "Invalid cover. Use a detailed JPEG, PNG or WebP up to 20 MiB."
         ) from exc
-    await put(db, edition_key(sid, b), dict(result, staging=prefs.staging))
+    key = edition_key(sid, b)
+    await put(db, key, covers.preview(await state(db, key), dict(result, staging=prefs.staging)))
     await commit(db, request)
     return result
 

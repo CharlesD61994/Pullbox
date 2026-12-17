@@ -8,14 +8,14 @@ import time
 from pathlib import Path
 
 import httpx
-from PIL import Image, ImageFilter, ImageStat
+from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 from sqlalchemy import select
 
 from pullbox.core.archive import ArchiveReader
 from pullbox.core.comicvine_key import get_comicvine_api_key
 from pullbox.models.issue import Issue, IssueType
 from pullbox.models.library import LibraryFile, LibraryRoot
-from pullbox.providers.metadata.comicvine import ComicVineProvider
+from pullbox.providers.metadata.comicvine import ComicVineError, ComicVineProvider
 from pullbox.services.import_provider_cache import build_persistent_import_metadata_provider
 
 from .archive import pages, stamp, store
@@ -40,6 +40,13 @@ HOSTS = {
     "archive.org",
 }
 _cooldown = {}
+_last_request: dict[str, float] = {}
+DISTRIBUTED = {"dark horse comics", "marvel", "marvel comics", "dc comics", "idw publishing"}
+VERIFIED = {
+    "Official cover verified",
+    "Existing cover verified",
+    "Existing cover manually approved",
+}
 
 
 def allowed(url):
@@ -49,7 +56,7 @@ def allowed(url):
     return u
 
 
-class Limited(Exception):
+class LimitedError(Exception):
     pass
 
 
@@ -57,14 +64,18 @@ async def fetch(client, url, limit=LIMIT):
     for _ in range(4):
         u = allowed(url)
         if time.monotonic() < _cooldown.get(u.host, 0):
-            raise Limited()
+            raise LimitedError()
+        wait = _last_request.get(u.host, 0) + 1 - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_request[u.host] = time.monotonic()
         async with client.stream("GET", u) as response:
             if response.status_code == 429:
                 delay = response.headers.get("retry-after", "")
                 _cooldown[u.host] = time.monotonic() + max(
                     60, min(int(delay) if delay.isdecimal() else 900, 86400)
                 )
-                raise Limited()
+                raise LimitedError()
             if response.is_redirect:
                 url = str(u.join(response.headers["location"]))
                 continue
@@ -92,11 +103,14 @@ def candidate(root: Path, data: bytes, provider: str, proof="Manual review requi
         gray = image.convert("L")
         if gray.getextrema()[0] == gray.getextrema()[1]:
             raise ValueError("Blank cover")
+        quant = getattr(image, "quantization", {})
+        poor_compression = bool(quant.get(0) and sum(quant[0]) / len(quant[0]) > 70)
         if w < 800 or h < 1200:
             proof = "Low resolution"
         elif (
             ImageStat.Stat(gray.filter(ImageFilter.FIND_EDGES).crop((2, 2, w - 2, h - 2))).stddev[0]
             < 6
+            or poor_compression
             or "watermark" in str(image.info.get("comment", "")).lower()
         ):
             proof = "Manual review required"
@@ -114,10 +128,21 @@ def candidate(root: Path, data: bytes, provider: str, proof="Manual review requi
         file=store(root, data, ext),
         thumb=store(root, thumb.getvalue(), ".jpg"),
         provider=provider,
-        dimensions=f"{w} × {h}",
+        dimensions=f"{w} x {h}",
         quality=quality,
         status=proof,
     )
+
+
+def preview(old, result):
+    # Never remove approved artwork while its replacement awaits consent.
+    if old.get("status") in VERIFIED:
+        result["previous"] = {
+            k: v for k, v in old.items() if k not in {"previous", "url", "queued"}
+        }
+    elif old.get("previous"):
+        result["previous"] = old["previous"]
+    return result
 
 
 def norm(text):
@@ -222,6 +247,16 @@ def existing(root, path):
     )
 
 
+def same_art(root, left, right):
+    """Require an edition-verified reference first. Reject even modest visual differences."""
+    samples = []
+    for candidate_file in (left, right):
+        with Image.open(root / candidate_file) as im:
+            samples.append(ImageOps.exif_transpose(im).convert("RGB").resize((72, 108)))
+    diff = ImageChops.difference(*samples)
+    return max(ImageStat.Stat(diff).rms) < 5 and max(hi for _, hi in diff.getextrema()) < 45
+
+
 async def discover(factory, root, series, b, url=""):
     results = []
     failures = []
@@ -243,6 +278,10 @@ async def discover(factory, root, series, b, url=""):
         async def search(source):
             if source == "URL":
                 await lookup(source, url)
+            elif source == "PRH":
+                # Distributor artwork is evidence for review, never proof of binding.
+                link = "https://images.penguinrandomhouse.com/cover/m/" + b["isbn"] + "?alt=none"
+                await lookup(source, link)
             elif source == "Publisher":
                 await lookup(source, b["publisher_cover"])
             elif source == "Comic Vine":
@@ -283,14 +322,30 @@ async def discover(factory, root, series, b, url=""):
             if url
             else (["Comic Vine"] if cv else [])
             + (["Publisher"] if b["publisher_cover"] else [])
-            + (["Open Library", "Google Books"] if b["isbn"] else [])
+            + (["Open Library"] if b["isbn"] else [])
+            + (["PRH"] if b["isbn"] and norm(b["publisher"]) in DISTRIBUTED else [])
+            + (["Google Books"] if b["isbn"] else [])
         )
         for source in sources:
             try:
                 await asyncio.wait_for(search(source), timeout=25)
-            except Limited:
+            except LimitedError:
                 failures.append("Rate limited")
-            except Exception:
+            except ComicVineError as exc:
+                failures.append(
+                    "Rate limited" if exc.status_code == 429 else "Provider unavailable"
+                )
+            except (
+                httpx.HTTPError,
+                ValueError,
+                OSError,
+                TimeoutError,
+                KeyError,
+                TypeError,
+                Image.DecompressionBombError,
+                httpx.InvalidURL,
+                AttributeError,
+            ):
                 failures.append("Provider unavailable")
             if any(c["status"] == "Official cover verified" for c in results):
                 break
@@ -310,12 +365,20 @@ async def discover(factory, root, series, b, url=""):
             c["status"] == "Official cover verified",
             c["status"] != "Low resolution",
             c["provider"] == "Existing collection",
+            {"Preferred": 3, "Recommended": 2, "Standard": 1}[c["quality"]],
         ),
         reverse=True,
     )
     best = results[0]
-    if best["status"] == "Official cover verified" and any(
-        x["file"] == best["file"] and x["provider"] == "Existing collection" for x in results
-    ):
-        best["status"] = "Existing cover verified"
+    if best["status"] == "Official cover verified":
+        for item in results:
+            if (
+                item["provider"] == "Existing collection"
+                and item["status"] != "Low resolution"
+                and (
+                    item["file"] == best["file"]
+                    or await asyncio.to_thread(same_art, root, item["file"], best["file"])
+                )
+            ):
+                return {**item, "status": "Existing cover verified"}
     return best

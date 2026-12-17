@@ -851,7 +851,9 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
 
     _app.state.tpb_signals = [asyncio.Event(), asyncio.Event()]
     tpb_tasks = [
-        asyncio.create_task(run_tpb(get_session_factory(), settings, lane, signal))
+        asyncio.create_task(
+            run_tpb(get_session_factory(), settings, lane, signal, _app.state.tpb_signals[0])
+        )
         for lane, signal in zip(("build", "cover"), _app.state.tpb_signals, strict=True)
     ]
     try:

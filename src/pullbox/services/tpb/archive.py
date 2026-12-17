@@ -6,7 +6,7 @@ import os
 import re
 import uuid
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
@@ -63,7 +63,7 @@ def install(root, path, out, suffix):
         os.link(path, target)
     except FileExistsError:
         if checksum(target) != sha:
-            raise ValueError("Staged object has changed. Quarantine it before retrying.")
+            raise ValueError("Staged object has changed. Quarantine it before retrying.") from None
     return name
 
 
@@ -87,7 +87,7 @@ def metadata(series, book, refs, count, covered):
         Title=book["title"],
         Summary=book["summary"],
         Publisher=book["publisher"],
-        Format="Trade Paperback",
+        Format="Trade Paperback" if book["edition"] == "paperback" else book["edition"].title(),
         Notes=notes,
         LanguageISO=book["language"],
         PageCount=count,
@@ -144,6 +144,8 @@ def assemble(
     if len(sources) != len(book["issues"]) or not sources or book["confidence"] == "estimated":
         raise ValueError("Incomplete or estimated mapping")
     original = [stamp(p) for p in sources]
+    if len({tuple(x[:2]) for x in original}) != len(original):
+        raise ValueError("More than one issue points to the same file.")
     expected = []
     size = 0
 
@@ -175,10 +177,18 @@ def assemble(
                 names = pages(reader)
                 if not prefs.preserve and len(names) > 1:
                     names = names[1:]
-                for name in names:
-                    append(
-                        z, reader.read_file(name, max_bytes=PAGE_LIMIT), Path(name).suffix.lower()
-                    )
+                # Keep the central directory open for CBZs instead of parsing it per page.
+                context = ZipFile(source) if reader.format == "cbz" else nullcontext()
+                with context as source_zip:
+                    for name in names:
+                        if source_zip:
+                            with source_zip.open(name) as member:
+                                data = member.read(PAGE_LIMIT + 1)
+                            if len(data) > PAGE_LIMIT:
+                                raise ValueError("Page exceeds the safety limit")
+                        else:
+                            data = reader.read_file(name, max_bytes=PAGE_LIMIT)
+                        append(z, data, Path(name).suffix.lower())
                 progress(i + 1)
             xml = metadata(series, book, refs, len(expected), bool(cover))
             z.writestr(ZipInfo("ComicInfo.xml"), xml)
