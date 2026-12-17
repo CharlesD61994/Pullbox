@@ -1,0 +1,127 @@
+# Production fallback for builders without DHI access. The upstream Dockerfile is unchanged.
+# Optional BuildKit secret build_ca overlays the CA bundle only while fetching dependencies.
+FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS python-base
+
+FROM python-base AS builder
+
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:/usr/local/bin:${PATH}" \
+    PIP_NO_COMPILE=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
+    --mount=type=bind,source=src,target=/project/src,rw \
+    --mount=type=bind,source=pyproject.toml,target=/project/pyproject.toml \
+    --mount=type=bind,source=README.md,target=/project/README.md \
+    cd /project \
+    && python -m venv "$VIRTUAL_ENV" \
+    && python -m pip install --no-cache-dir --upgrade pip wheel \
+    && python -m pip install --no-cache-dir --no-compile ".[prod]" \
+    && python -m pip check \
+    && chmod -R a+rX "$VIRTUAL_ENV" \
+    && find "$VIRTUAL_ENV" -type d -name __pycache__ -prune -exec rm -rf {} +
+
+FROM python-base AS native
+
+ARG MEGA_SDK_SOURCE_URL="https://github.com/meganz/sdk/archive/e11a1a4648bdee70dac67ecb2200c1507e4de53c.tar.gz"
+ARG MEGA_SDK_SOURCE_SHA256="fd4d37848ed3c3cf799695e3aa47cb69c2f5938e6efe530a718d3f1fbf7c46e8"
+
+ARG UNRAR_SOURCE_URL="https://deb.debian.org/debian/pool/non-free/u/unrar-nonfree/unrar-nonfree_7.3.3.orig.tar.gz"
+ARG UNRAR_SOURCE_SHA256="d4221a218c58be33154e0aba4249b6f5eb022e9f72fa7ba3d61906f63be8c970"
+
+ARG MEGA_BUILD_JOBS=2
+
+RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
+    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        build-essential curl \
+        cmake \
+        git \
+        libcrypto++-dev \
+        libcurl4-openssl-dev \
+        libicu-dev \
+        libsodium-dev \
+        libsqlite3-dev \
+        libssl-dev \
+        ninja-build \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
+    --mount=type=bind,source=native/mega_bridge,target=/tmp/pullbox-mega-bridge \
+    set -eu; \
+    curl --retry 4 -fsSL "${MEGA_SDK_SOURCE_URL}" -o /tmp/mega-sdk.tar.gz; \
+    echo "${MEGA_SDK_SOURCE_SHA256}  /tmp/mega-sdk.tar.gz" | sha256sum -c -; \
+    mkdir -p /tmp/mega-sdk; \
+    tar -xzf /tmp/mega-sdk.tar.gz -C /tmp/mega-sdk --strip-components=1; \
+    rm /tmp/mega-sdk.tar.gz; \
+    curl --retry 4 -fsSL "${UNRAR_SOURCE_URL}" -o /tmp/unrarsrc.tar.gz || \
+        curl --retry 4 -fsSL "https://snapshot.debian.org/file/052f5a102c0ddb9fd1ca5627f54f3c83915dc3df" -o /tmp/unrarsrc.tar.gz; \
+    echo "${UNRAR_SOURCE_SHA256}  /tmp/unrarsrc.tar.gz" | sha256sum -c -; \
+    mkdir -p /tmp/unrar-src; \
+    tar -xzf /tmp/unrarsrc.tar.gz -C /tmp/unrar-src --strip-components=1; \
+    make -C /tmp/unrar-src -j2 unrar; \
+    cmake \
+        -S /tmp/pullbox-mega-bridge \
+        -B /tmp/pullbox-mega-bridge-build \
+        -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DMEGA_SDK_SOURCE_DIR=/tmp/mega-sdk \
+    && cmake --build /tmp/pullbox-mega-bridge-build --parallel "${MEGA_BUILD_JOBS}" --target pullbox-mega-bridge; \
+    install -D -m 0755 /tmp/pullbox-mega-bridge-build/pullbox-mega-bridge /artifacts/usr/bin/pullbox-mega-bridge; \
+    install -D -m 0755 /tmp/unrar-src/unrar /artifacts/usr/bin/unrar; \
+    install -D -m 0644 /tmp/unrar-src/license.txt /artifacts/usr/share/licenses/unrar/license.txt; \
+    install -D -m 0644 /tmp/mega-sdk/LICENSE /artifacts/usr/share/licenses/mega-sdk/LICENSE
+
+FROM python-base AS runtime
+
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}" \
+    PYTHONPATH="/opt/venv/lib/python3.14/site-packages" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PULLBOX_DB_URL="sqlite+aiosqlite:////data/pullbox.db"
+
+WORKDIR /app
+
+# Install the native dependency closure as Debian packages so scanners can identify it.
+RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
+    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
+    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+        7zip ca-certificates poppler-utils tzdata \
+        libcrypto++8t64 libcurl4t64 libicu76 libsodium23 libsqlite3-0 libssl3t64 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && install -d -m 0755 -o 65532 -g 65532 /data /data/logs /data/backups /data/tmp \
+        /comics /comics/.covers /downloads /imports
+
+COPY --from=native /artifacts/ /
+COPY --from=builder /opt/venv /opt/venv
+COPY --chmod=u=rwX,go=rX alembic/ alembic/
+
+VOLUME /data
+
+ARG BUILD_DATE
+ARG GIT_SHA
+ARG GIT_BRANCH
+ARG VERSION
+ENV PULLBOX_BUILD_DATE="${BUILD_DATE}" \
+    PULLBOX_GIT_SHA="${GIT_SHA}" \
+    PULLBOX_GIT_BRANCH="${GIT_BRANCH}" \
+    PULLBOX_BUILD_VERSION="${VERSION}"
+LABEL org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.revision="${GIT_SHA}" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.title="Pullbox" \
+      org.opencontainers.image.description="Modern comic book management and acquisition platform"
+
+USER 65532:65532
+
+EXPOSE 8585
+
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
+  CMD ["python", "-m", "pullbox.docker_healthcheck"]
+
+ENTRYPOINT ["python", "-m", "pullbox.docker_entrypoint"]
+CMD ["python", "-m", "pullbox"]
