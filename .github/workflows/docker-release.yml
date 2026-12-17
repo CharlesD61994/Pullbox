@@ -5,8 +5,9 @@
 # registries with Cosign, and verifies the published release.
 #
 # Security: All actions pinned to full SHA. Release tags or explicit manual
-# develop dispatches are the only publishing triggers. Development tags are
-# promoted only after exact-commit validation and both registry signatures pass.
+# develop dispatches publish upstream images. The separate TPB job only
+# publishes to the fork package on manual dispatch from feature/tpb-assembly.
+# Development tags require exact-commit validation and both registry signatures.
 
 name: Docker Release
 
@@ -31,6 +32,7 @@ concurrency:
 jobs:
   # Resolve release metadata once without occupying a Docker runner.
   build:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox') }}
     name: Prepare Docker Release
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -947,4 +949,66 @@ jobs:
             echo '```'
             echo "${TAGS}"
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  tpb-image:
+    name: Publish tested TPB image to GHCR
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TPB_BASE: ${{ vars.TPB_BASE || 'public' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to DHI for the upstream Dockerfile
+        if: env.TPB_BASE == 'dhi'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DHI_USERNAME }}
+          password: ${{ secrets.DHI_TOKEN }}
+
+      - name: Build, migrate, assemble and restart offline
+        id: image
+        run: bash scripts/build_tpb_image.sh
+
+      - name: Scan the tested production image
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: pullbox:${{ steps.image.outputs.tag }}
+          grype-version: v0.110.0
+          fail-build: true
+          severity-cutoff: high
+          output-format: table
+          config: .grype.yaml
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish the validated image to the fork package
+        env:
+          TAG: ${{ steps.image.outputs.tag }}
+          PACKAGE: ghcr.io/charlesd61994/pullbox-tpb
+        run: |
+          set -euo pipefail
+          docker tag "pullbox:$TAG" "$PACKAGE:$TAG"
+          docker push "$PACKAGE:$TAG"
+          digest=$(docker buildx imagetools inspect "$PACKAGE:$TAG" | awk '$1 == "Digest:" {print $2}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "### Pullbox TPB · linux/amd64"
+            echo
+            echo "    $PACKAGE:$TAG"
+            echo "    $PACKAGE@$digest"
+            echo "    $GITHUB_SHA"
           } >> "$GITHUB_STEP_SUMMARY"

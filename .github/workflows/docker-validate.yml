@@ -36,6 +36,7 @@ env:
 
 jobs:
   release_sync_check:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox') }}
     name: Release Sync Check
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -70,6 +71,7 @@ jobs:
           python /tmp/pullbox-release-sync-validator.py
 
   full_ci_check:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox') }}
     name: Full Docker Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -263,7 +265,7 @@ jobs:
       - full_ci_check
       - untrusted-sanity
       - trusted-production-validate
-    if: always()
+    if: always() && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox')
     timeout-minutes: 5
     permissions:
       contents: read
@@ -331,3 +333,39 @@ jobs:
           print("Docker validation gate resolved to no runnable validation path.", file=sys.stderr)
           sys.exit(1)
           PY
+
+  tpb-image:
+    name: Validate TPB production image
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/feature/tpb-assembly' && github.repository == 'CharlesD61994/Pullbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      TPB_BASE: ${{ vars.TPB_BASE || 'public' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to DHI for the upstream Dockerfile
+        if: env.TPB_BASE == 'dhi'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DHI_USERNAME }}
+          password: ${{ secrets.DHI_TOKEN }}
+
+      - name: Build, migrate, assemble and restart offline
+        id: image
+        run: bash scripts/build_tpb_image.sh
+
+      - name: Scan the tested production image
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: pullbox:${{ steps.image.outputs.tag }}
+          grype-version: v0.110.0
+          fail-build: true
+          severity-cutoff: high
+          output-format: table
+          config: .grype.yaml
