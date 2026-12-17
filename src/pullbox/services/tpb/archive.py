@@ -1,6 +1,8 @@
 """Immutable staging objects. Source files are only ever opened for reading."""
 
+import base64
 import hashlib
+import re
 import io
 import os
 import uuid
@@ -13,7 +15,7 @@ from zipfile import ZipFile, ZipInfo
 
 from PIL import Image
 
-from pullbox.core.archive import ArchiveReader
+from pullbox.core.archive import ArchiveReader, comicinfo_member_sort_key
 from pullbox.core.file_safety import has_archive_member_path_traversal
 from pullbox.core.page_sources import ReaderResourceLimits, detect_comic_format
 from pullbox.core.page_sources.archive import validate_archive_members
@@ -23,6 +25,7 @@ from pullbox.utilities.comicinfo import generate_comicinfo_xml
 from .maps import Preferences, Record
 
 PAGE_LIMIT = 64 * 1024**2
+METADATA_LIMIT = 1024**2
 LIMITS = ReaderResourceLimits(max_page_bytes=PAGE_LIMIT, max_image_pixels=50_000_000)
 
 
@@ -149,6 +152,8 @@ def assemble(
     cover: str,
     prefs: Preferences,
     progress: Callable[[int], None] = lambda i: None,
+    *,
+    manifest: Record | None = None,
 ) -> str:
     if len(sources) != len(book["issues"]) or not sources or book["confidence"] == "estimated":
         raise ValueError("Incomplete or estimated mapping")
@@ -156,6 +161,7 @@ def assemble(
     if len({tuple(x[:2]) for x in original}) != len(original):
         raise ValueError("More than one issue points to the same file.")
     expected: list[tuple[str, bytes]] = []
+    memberships: list[Record] = []
     size = 0
 
     def append(archive: ZipFile, data: bytes, suffix: str) -> None:
@@ -186,8 +192,27 @@ def assemble(
             for i, source in enumerate(sources):
                 reader = ArchiveReader(source)
                 names = pages(reader)
+                original_count = len(names)
                 if not prefs.preserve and len(names) > 1:
                     names = names[1:]
+                first = len(expected)
+                source_metadata = None
+                if manifest is not None:
+                    candidates = [
+                        m.name
+                        for m in reader.list_members()
+                        if m.is_regular_file
+                        and not m.is_link
+                        and m.name.replace(chr(92), "/").split("/")[-1].casefold()
+                        == "comicinfo.xml"
+                    ]
+                    if candidates:
+                        source_metadata = base64.b64encode(
+                            reader.read_file(
+                                min(candidates, key=comicinfo_member_sort_key),
+                                max_bytes=METADATA_LIMIT,
+                            )
+                        ).decode("ascii")
                 # Keep the central directory open for CBZs instead of parsing it per page.
                 context = ZipFile(source) if reader.format == "cbz" else nullcontext()
                 with context as source_zip:
@@ -200,6 +225,23 @@ def assemble(
                         else:
                             data = reader.read_file(name, max_bytes=PAGE_LIMIT)
                         append(z, data, Path(name).suffix.lower())
+                if manifest is not None:
+                    memberships.append(
+                        dict(
+                            ref=book["issues"][i],
+                            label=refs[i],
+                            source_name=source.name,
+                            original_count=original_count,
+                            first_page=first + 1,
+                            last_page=len(expected),
+                            complete=len(names) == original_count,
+                            comicinfo=source_metadata,
+                            pages=[
+                                dict(member=n, sha256=sha.hex())
+                                for n, sha in expected[first:]
+                            ],
+                        )
+                    )
                 progress(i + 1)
             xml = metadata(series, book, refs, len(expected), bool(cover))
             z.writestr(ZipInfo("ComicInfo.xml"), xml)
@@ -216,4 +258,83 @@ def assemble(
                     raise ValueError("Page verification failed")
         if original != [stamp(p) for p in sources]:
             raise ValueError("Source changed during assembly. Retry.")
-        return install(root, path, out, ".cbz")
+        name = install(root, path, out, ".cbz")
+        if manifest is not None:
+            manifest.update(
+                schema_version=1,
+                archive=name,
+                sha256=Path(name).stem,
+                volume=book["volume"],
+                cover_pages=int(bool(cover)),
+                page_count=len(expected),
+                issues=memberships,
+            )
+        return name
+
+
+def verified_archive(root: Path, manifest: Record) -> Path:
+    """Check the immutable artifact before trusting its membership evidence."""
+    sha = manifest.get("sha256", "")
+    if (
+        manifest.get("schema_version") != 1
+        or not isinstance(sha, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", sha)
+        or manifest.get("archive") != sha + ".cbz"
+    ):
+        raise ValueError("Invalid TPB membership manifest")
+    path = safe(root, manifest["archive"])
+    if checksum(path) != sha:
+        raise ValueError("TPB checksum mismatch")
+    return path
+
+
+def recover_issue(root: Path, manifest: Record, issue_id: int) -> Path:
+    """Recreate a complete issue's reading pages and ComicInfo in private staging.
+
+    This is a new CBZ, not a byte-for-byte copy of the original archive.
+    No original or published file is changed.
+    """
+    path = verified_archive(root, manifest)
+    entries = [m for m in manifest["issues"] if m["ref"]["issue_id"] == issue_id]
+    if len(entries) != 1:
+        raise ValueError("Issue is absent or ambiguous in this TPB")
+    entry = entries[0]
+    pages = entry["pages"]
+    first, last = entry["first_page"], entry["last_page"]
+    if (
+        not entry["complete"]
+        or not pages
+        or len(pages) != entry["original_count"]
+        or len(pages) != last - first + 1
+        or first <= manifest["cover_pages"]
+        or last > manifest["page_count"]
+    ):
+        raise ValueError("Issue pages are incomplete")
+    recovered = safe(root, "recovered")
+    before = stamp(path)
+    with temporary(recovered) as (temp, out):
+        with ZipFile(path) as source, ZipFile(out, "w", allowZip64=True) as target:
+            for i, page in enumerate(pages):
+                member = page["member"]
+                if (
+                    not re.fullmatch(r"[0-9]{6}\\.[a-z0-9]+", member)
+                    or int(member.split(".", 1)[0]) != first + i
+                ):
+                    raise ValueError("Invalid issue page mapping")
+                with source.open(member) as stream:
+                    data = stream.read(PAGE_LIMIT + 1)
+                if len(data) > PAGE_LIMIT or hashlib.sha256(data).hexdigest() != page["sha256"]:
+                    raise ValueError("Recovered page checksum mismatch")
+                target.writestr(ZipInfo(f"{i + 1:06d}{Path(member).suffix}"), data)
+            if entry["comicinfo"] is not None:
+                xml = base64.b64decode(entry["comicinfo"], validate=True)
+                if len(xml) > METADATA_LIMIT:
+                    raise ValueError("Issue metadata exceeds safety limit")
+                target.writestr(ZipInfo("ComicInfo.xml"), xml)
+        out.flush()
+        with ZipFile(temp) as result:
+            if result.testzip() is not None:
+                raise ValueError("Recovered archive verification failed")
+        if stamp(path) != before or checksum(path) != manifest["sha256"]:
+            raise ValueError("TPB changed during recovery")
+        return safe(recovered, install(recovered, temp, out, ".cbz"))

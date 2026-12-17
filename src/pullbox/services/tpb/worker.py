@@ -204,6 +204,7 @@ async def work(
                 if cover and art["staging"] != prefs.staging:
                     raise ValueError("Cover belongs to another staging directory")
                 progress[key] = 0
+                manifest: Record = {}
                 name = await asyncio.to_thread(
                     assemble,
                     root,
@@ -214,9 +215,19 @@ async def work(
                     cover,
                     prefs,
                     lambda i: progress.update({key: i}),
+                    manifest=manifest,
+                )
+                # Membership survives changes to the series map and later rebuilds.
+                # Persist it in the same transaction as the new build record.
+                manifest_key = "manifest:" + digest([sid, key, name])
+                await put(
+                    db,
+                    manifest_key,
+                    {**manifest, "series_id": sid, "build_key": key, "staging": prefs.staging},
                 )
                 result = dict(
                     file=name,
+                    manifest=manifest_key,
                     signature=signature,
                     staging=prefs.staging,
                     cover=cover,

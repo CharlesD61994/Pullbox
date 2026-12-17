@@ -189,6 +189,23 @@ async def test_publish_rebuild_recover_and_modes(library):
         assert info.get("file"), info
         assert (await state(db, "publication"))["status"] == "Reader synchronized"
         assert (await shelf(1, None, db))["details"][1]["approved"]
+        manifest = await state(db, info["manifest"])
+        assert manifest["archive"] == info["file"]
+        assert manifest["cover_pages"] == 1
+        assert [m["ref"]["issue_id"] for m in manifest["issues"]] == [3, 1, 4]
+        assert [(m["first_page"], m["last_page"]) for m in manifest["issues"]] == [
+            (2, 3), (4, 5), (6, 7)
+        ]
+        assert all(m["complete"] for m in manifest["issues"])
+    recovered = archive.recover_issue(settings.data_dir / "tpb", manifest, 1)
+    with zipfile.ZipFile(recovered) as z:
+        assert z.read("000001.png") == image(1)
+        assert z.read("000002.png") == image(10)
+        assert z.read("ComicInfo.xml") == b"<ComicInfo/>"
+        assert z.testzip() is None
+    assert recovered == archive.recover_issue(settings.data_dir / "tpb", manifest, 1)
+    with pytest.raises(ValueError, match="absent"):
+        archive.recover_issue(settings.data_dir / "tpb", manifest, 2)
     files = list(root.rglob("*.cbz"))
     assert len(files) == 2
     target = next(root.rglob("TPB*.cbz"))
@@ -213,6 +230,30 @@ async def test_publish_rebuild_recover_and_modes(library):
     async with factory() as db:
         assert len((await db.scalars(select(LibraryFile))).all()) == 5
         assert (await db.get(Issue, 5)).status == IssueStatus.SKIPPED
+
+
+async def test_membership_recovery_rejects_incomplete_or_corrupt_tpb(library):
+    factory, settings = library
+    root = settings.data_dir / "tpb"
+    async with factory() as db:
+        b = await save(db, settings, book(101))
+        await put(
+            db, "settings", Preferences(enabled=True, automatic=True, preserve=False).model_dump()
+        )
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        built = await state(db, build_key(1, b))
+        manifest = await state(db, built["manifest"])
+    assert not manifest["issues"][0]["complete"]
+    with pytest.raises(ValueError, match="incomplete"):
+        archive.recover_issue(root, manifest, 1)
+    original = settings.library_root / "1.cbz"
+    before = original.read_bytes()
+    (root / manifest["archive"]).write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="checksum"):
+        archive.verified_archive(root, manifest)
+    assert original.read_bytes() == before
 
 
 async def test_import_rechecks_skips_and_missing(library):

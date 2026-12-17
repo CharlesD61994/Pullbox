@@ -156,6 +156,12 @@ L’entrée Docker exécute Alembic. La révision `o6i7j8k9l012` suit `n5h6i7j8k
 4. Ouvrir le menu du recueil. Chercher la couverture, téléverser une image ou fournir une URL HTTPS autorisée. Examiner volume, éditeur, année, langue, format et ISBN avant toute approbation. L’image précédente reste dans l’archive tant que sa remplaçante attend une décision. **Assemble** puis **Download CBZ** permettent de contrôler le résultat. Vérifier l’ordre et `ComicInfo.xml`, puis relancer **Rebuild**. Les actions par lot se trouvent dans le menu en haut de la liste.
 5. Vérifier l’appartenance des fichiers d’origine dans **All issues**. Les imports ORM validés réveillent le traitement local, avec un contrôle périodique de secours de cinq minutes. Les recherches de couvertures s’exécutent dans une file séparée. Les travaux enregistrés repartent au redémarrage. En cas de conflit, conserver les deux fichiers, examiner le message et mettre la copie modifiée à l’abri avant de relancer. Aucun nettoyage automatique des anciennes versions ou des copies retirées.
 
+## Manifestes d’appartenance (préparation du stockage regroupé)
+
+Chaque nouvel assemblage validé enregistre un manifeste durable dans la base : identités des issues, ordre, plages de pages (couverture du TPB exclue), empreintes SHA-256 des pages, empreinte du CBZ et ComicInfo original s’il existe. Les manifestes restent indépendants des changements de boundaries. Le moteur peut recréer un CBZ individuel dans le staging à partir d’un manifeste et d’un TPB intègre. Il ne recrée pas l’archive d’origine octet pour octet ; les fichiers annexes ne sont pas tous conservés. Si des pages ont été omises, la récupération complète est refusée.
+
+Les assemblages anciens nécessitent une reconstruction explicite pour produire un manifeste. Cette étape est non destructive : les statuts natifs, la bibliothèque et les règles de publication ne changent pas encore. Aucun fichier individuel n’est retiré sur la seule base du manifeste.
+
 ## Bascule Komga et Komic
 
 | Mode | Contenu de la vue gérée |
