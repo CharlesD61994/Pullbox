@@ -172,7 +172,7 @@ def _run_process(command: list[str]) -> int:
     return exit_code
 
 
-def main(argv: list[str] | None = None) -> None:
+def _main(argv: list[str] | None = None) -> None:
     """Run migrations, launch Pullbox, and honor graceful restart requests."""
     command = list(argv if argv is not None else sys.argv[1:]) or list(DEFAULT_COMMAND)
     startup_log = _configure_runtime_environment()
@@ -192,6 +192,14 @@ def main(argv: list[str] | None = None) -> None:
             print(render_launching(), flush=True)
     finally:
         mirror.close()
+
+
+def main(argv: list[str] | None = None) -> None:
+    from pullbox.services.tpb.maintenance import runtime_lease
+
+    data_dir = Path(os.environ.get("PULLBOX_DATA_DIR", "/data"))
+    with runtime_lease(data_dir):
+        _main(argv)
 
 
 if __name__ == "__main__":

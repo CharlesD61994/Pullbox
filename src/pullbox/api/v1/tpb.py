@@ -184,6 +184,20 @@ async def boundaries(
     return {"revision": plan.revision}
 
 
+@router.get("/{sid}/transfer/{volume}/preview")
+async def preview_transfer(
+    sid: int, volume: int, _user: InteractiveOperatorUser, db: DbSession, settings: Settings
+) -> dict[str, Any]:
+    """Read-only preview; actual retirement is restricted to offline maintenance."""
+    from pullbox.services.tpb.transfer import preview
+
+    await enabled(db)
+    try:
+        return await preview(db, settings, sid, volume)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 class Action(Strict):
     action: Literal["assemble", "find", "approve", "restore"]
     revision: int

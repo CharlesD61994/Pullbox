@@ -54,7 +54,14 @@ def main() -> None:
 
     from pullbox.config import get_settings
 
+    from pullbox.services.tpb.maintenance import runtime_lease
+
     settings = get_settings()
+    with runtime_lease(settings.data_dir):
+        _serve(uvicorn, settings)
+
+
+def _serve(uvicorn, settings) -> None:
     db_path = _resolve_db_path(settings.db_url)
     ensure_host_secret(settings.data_dir, db_path=db_path)
     https_settings = resolve_https_runtime_settings(settings=settings)

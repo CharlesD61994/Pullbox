@@ -257,6 +257,55 @@ async def test_membership_recovery_rejects_incomplete_or_corrupt_tpb(library):
     assert original.read_bytes() == before
 
 
+def test_exclusive_tpb_maintenance_lease(tmp_path):
+    pytest.importorskip("fcntl")
+    from pullbox.services.tpb.maintenance import runtime_lease
+
+    with runtime_lease(tmp_path):
+        with runtime_lease(tmp_path):
+            with pytest.raises(RuntimeError, match="active"):
+                with runtime_lease(tmp_path, exclusive=True):
+                    pytest.fail("exclusive lease admitted while server active")
+    with runtime_lease(tmp_path, exclusive=True):
+        with pytest.raises(RuntimeError, match="active"):
+            with runtime_lease(tmp_path):
+                pytest.fail("server admitted during offline maintenance")
+    with runtime_lease(tmp_path):
+        pass
+
+
+async def test_offline_conversion_and_read_only_preview(library):
+    from argparse import Namespace
+    from pullbox.api.v1.tpb import preview_transfer
+    from pullbox.services.tpb.maintenance_cli import execute
+    from pullbox.utilities.models import UtilityJob, JobState
+
+    factory, settings = library
+    async with factory() as db:
+        await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        review = await preview_transfer(1, 1, None, db, settings)
+        assert not Path(review["destination"]).exists()
+        args = Namespace(command="convert", series=1, volume=1, token=review["token"])
+        job = UtilityJob(id="busy", job_type="file_convert", display_name="Busy",
+                         state=JobState.RUNNING)
+        db.add(job)
+        await db.commit()
+        with pytest.raises(ValueError, match="utility jobs"):
+            await execute(db, settings, args)
+        assert (settings.library_root / "1.cbz").exists()
+        await db.delete(job)
+        await db.commit()
+        result = await execute(db, settings, args)
+        assert result["phase"] == "retired"
+        assert not (settings.library_root / "1.cbz").exists()
+        restored = await execute(db, settings, Namespace(command="restore", token=review["token"]))
+        assert restored["phase"] == "restored"
+        assert (settings.library_root / "1.cbz").exists()
+
+
 async def test_published_tpb_reserved_from_native_discovery(library):
     from pullbox.core.collection_scanner import CollectionScanner
     from pullbox.services.db_check_service import register_stale_library_file
