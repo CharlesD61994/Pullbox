@@ -160,7 +160,7 @@ L’entrée Docker exécute Alembic. La révision `o6i7j8k9l012` suit `n5h6i7j8k
 
 Chaque nouvel assemblage validé enregistre un manifeste durable dans la base : identités des issues, ordre, plages de pages (couverture du TPB exclue), empreintes SHA-256 des pages, empreinte du CBZ et ComicInfo original s’il existe. Les manifestes restent indépendants des changements de boundaries. Le moteur peut recréer un CBZ individuel dans le staging à partir d’un manifeste et d’un TPB intègre. Il ne recrée pas l’archive d’origine octet pour octet ; les fichiers annexes ne sont pas tous conservés. Si des pages ont été omises, la récupération complète est refusée.
 
-Les assemblages anciens nécessitent une reconstruction explicite pour produire un manifeste. Cette étape est non destructive : les statuts natifs, la bibliothèque et les règles de publication ne changent pas encore. Aucun fichier individuel n’est retiré sur la seule base du manifeste.
+Les assemblages anciens nécessitent une reconstruction explicite pour produire un manifeste. Un registre interne distinct permet désormais d’inscrire explicitement une issue après un futur transfert validé. Le worker réconcilie le statut natif des issues inscrites sans fichier individuel associé : un manifeste complet et intègre conserve Owned ; en l’absence de preuve valide, le statut revient à Wanted ou Skipped selon la surveillance. Les exclusions manuelles et les téléchargements en cours sont respectés. L’assemblage seul n’inscrit aucune issue. La publication n’utilise pas encore ce registre et aucun fichier individuel n’est retiré. Les scans, recherches et chemins de reconstruction doivent encore être intégrés avant d’activer les transferts en production.
 
 ## Bascule Komga et Komic
 

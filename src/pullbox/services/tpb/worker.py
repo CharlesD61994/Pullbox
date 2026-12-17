@@ -37,6 +37,7 @@ from .maps import (
     put,
     state,
 )
+from .ownership import reconcile as reconcile_ownership
 from .publication import source_path, sync_reader
 
 log = structlog.get_logger(__name__)
@@ -302,6 +303,8 @@ async def cycle(
             return
         plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
         if lane == "build":
+            if await reconcile_ownership(db, settings.data_dir):
+                await db.commit()
             changed = False
             for plan, _ in plans:
                 refs = [r for b in plan.books for r in b["issues"]]

@@ -19,7 +19,7 @@ from pullbox.models.issue import Issue, IssueStatus, IssueType
 from pullbox.models.library import FileFormat, LibraryFile, LibraryRoot
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan
-from pullbox.services.tpb import archive, covers, publication, worker
+from pullbox.services.tpb import archive, covers, ownership, publication, worker
 from pullbox.services.tpb.maps import Book, Draft, Preferences, build_key, edition_key, put, state
 
 REQUEST = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
@@ -254,6 +254,47 @@ async def test_membership_recovery_rejects_incomplete_or_corrupt_tpb(library):
     with pytest.raises(ValueError, match="checksum"):
         archive.verified_archive(root, manifest)
     assert original.read_bytes() == before
+
+
+async def test_explicit_tpb_ownership_reconciliation(library):
+    factory, settings = library
+    async with factory() as db:
+        b = await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        built = await state(db, build_key(1, b))
+        issue = await db.get(Issue, 1)
+        second = await db.get(Issue, 2)
+        await ownership.register(db, settings.data_dir, issue, built["manifest"])
+        # Simulate a future successful transfer, not a destructive production action.
+        for i in (1, 2):
+            f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+            await db.delete(f)
+            (settings.library_root / f"{i}.cbz").unlink()
+        issue.status = IssueStatus.WANTED
+        second.status = IssueStatus.WANTED
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        assert (await db.get(Issue, 1)).status == IssueStatus.OWNED
+        # Assembly alone does not enroll an issue or reverse a deliberate deletion.
+        assert (await db.get(Issue, 2)).status == IssueStatus.WANTED
+        issue = await db.get(Issue, 1)
+        issue.status = IssueStatus.SKIPPED
+        issue.manual_skip = True
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        issue = await db.get(Issue, 1)
+        assert issue.status == IssueStatus.SKIPPED
+        issue.manual_skip = False
+        issue.status = IssueStatus.OWNED
+        await db.commit()
+    (settings.data_dir / "tpb" / built["file"]).write_bytes(b"corrupt")
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        assert (await db.get(Issue, 1)).status == IssueStatus.WANTED
 
 
 async def test_import_rechecks_skips_and_missing(library):
