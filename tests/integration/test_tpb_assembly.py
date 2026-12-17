@@ -278,7 +278,7 @@ async def test_supervised_automatic_transfer_and_mode_restore(library):
     from pullbox.services.tpb import automatic
 
     factory, settings = library
-    settings.tpb_reader_root = None
+    settings = settings.model_copy(update={"tpb_reader_root": None})
     async with factory() as db:
         await save(db, settings, book(101, 102))
         await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
