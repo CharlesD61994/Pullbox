@@ -62,6 +62,7 @@ async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSett
         for p, name in plans
         if modes[p.series_id] in {"tpbs", "latest"}
         for b in p.books
+        if not b["missing_extras"]
     }
     if keys:
         for key, value in await db.execute(
@@ -74,8 +75,7 @@ async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSett
             path = safe(settings.data_dir / value["staging"], file)
             folder = f"{title(name)} ({sid}) - TPBs"
             wanted[f"{folder}/TPB {b['volume']:04d} - {title(b['title'])}.cbz"] = (path, path.stem)
-            if not b["missing_extras"]:
-                collected.update(r["issue_id"] for r in b["issues"])
+            collected.update(r["issue_id"] for r in b["issues"])
     if prefs.mode in {"issues", "latest"} or set(modes.values()) & {"issues", "latest"}:
         rows = await db.execute(
             select(

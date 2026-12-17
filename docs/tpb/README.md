@@ -68,6 +68,7 @@ PULLBOX_TPB_READER_ROOT=/reader
 Créer sur l’hôte un nouveau dossier vide et sa sous-arborescence `live`. L’image prévoit l’UID/GID 65532:65532, mais vérifier l’utilisateur réellement utilisé, les éventuels mappages Docker et les groupes de Komga. Exemple pour un hôte sans remappage, avec `KOMGA_UID` défini sur l’UID hôte de Komga
 
 ```sh
+set -eu
 test ! -e /srv/pullbox/reader
 install -d -m 0750 -o 65532 -g 65532 /srv/pullbox/reader
 install -d -m 0750 -o 65532 -g 65532 /srv/pullbox/reader/live
@@ -96,7 +97,7 @@ L’entrée Docker exécute Alembic. La révision `o6i7j8k9l012` suit `n5h6i7j8k
 | TPBs Only | Recueils assemblés et validés. Les dossiers d’origine restent privés. |
 | TPBs + Latest Issues | Recueils et numéros non couverts. Les numéros d’un recueil avec des suppléments manquants restent visibles. |
 
-Les dérogations se règlent par série dans l’éditeur. En mode mixte, choisir **Issues Only** pour conserver les numéros d’une série dans la nouvelle vue. Une série laissée en **Legacy** n’y apparaît pas. Les modes gérés ne copient pas les fichiers non associés, les dossiers personnalisés de story arcs ou les fichiers hors catalogue. Vérifier les écarts avant la bascule.
+Un recueil avec des suppléments déclarés manquants reste téléchargeable en local mais est exclu de la publication gérée. Les dérogations se règlent par série dans l’éditeur. En mode mixte, choisir **Issues Only** pour conserver les numéros d’une série dans la nouvelle vue. Une série laissée en **Legacy** n’y apparaît pas. Les modes gérés ne copient pas les fichiers non associés, les dossiers personnalisés de story arcs ou les fichiers hors catalogue. Vérifier les écarts avant la bascule.
 
 1. Garder l’ancien index le temps de contrôler `/srv/pullbox/reader/live`. Choisir le mode, enregistrer et attendre **Reader synchronized**. Les copies retirées sont déplacées sous `/reader/retired`. Les sources restent dans `/comics`.
 2. Monter **uniquement** `/srv/pullbox/reader/live:/pullbox-live:ro` dans Komga. Remplacer la source de la bibliothèque Komga par `/pullbox-live`, ou tester dans une bibliothèque temporaire isolée. Ne pas indexer simultanément l’ancienne source et la nouvelle dans la vue destinée aux lecteurs. Ne jamais indexer `/reader` en entier. Relancer une analyse manuelle, contrôler les séries `(TPBs)`, la numérotation, les couvertures et la lecture dans Komic. Un changement de chemin peut modifier les identités ou la progression de lecture dans Komga.
@@ -124,4 +125,3 @@ Redéployer l’ancienne image et ses variables. Ne pas mélanger un fichier SQL
 - Les mappages doivent être fournis. Pas de preuve automatique du sommaire par Wikipédia, de devinette sur les numéros futurs, de recherche automatique de numéros non surveillés ou d’équivalence visuelle au pixel près. La page classique reste accessible. L’assemblage lit CBZ, CBR, CB7 et CBT selon les codecs installés, sans conversion PDF ou EPUB. La détection ne peut pas garantir l’absence d’une page jamais publiée dans les numéros sources.
 - La réécriture des couvertures se limite aux assemblages locaux. Le premier visuel d’un recueil identifié dans Pullbox peut être examiné. Les images candidates utilisent Comic Vine avec la configuration Pullbox, les URL éditeur, Open Library, Google Books et des liens distributeur PRH pour certains éditeurs. L’autovérification est volontairement stricte et dépend des données de reliure disponibles. Les URL sont limitées à des hôtes HTTPS connus dans `services/tpb/covers.py`. Pas de conversion automatique TIFF ou de récupération de contenu protégé. Les téléchargements sont plafonnés et les couvertures stockées par empreinte. Les échecs sont retentés quotidiennement au maximum trois fois si les deux options de recherche et de relance sont actives.
 - Les tests utilisent des images synthétiques et des réponses HTTP simulées. Les captures proviennent de Chromium, pas d’un iPhone physique. Les performances d’une grande bibliothèque sur le VPS, les services externes réels, les ACL de production, Komga et Komic réels doivent être validés dans votre environnement de préproduction.
-

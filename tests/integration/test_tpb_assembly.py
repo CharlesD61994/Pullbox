@@ -193,7 +193,9 @@ async def test_import_rechecks_skips_and_missing(library):
     await worker.cycle(factory, settings, "build")
     async with factory() as db:
         assert "extras missing" in (await state(db, build_key(1, b)))["status"]
-    assert len(list((settings.tpb_reader_root / "live").rglob("*.cbz"))) == 6
+    live = settings.tpb_reader_root / "live"
+    assert len(list(live.rglob("*.cbz"))) == 5
+    assert not list(live.rglob("TPB*.cbz"))
 
 
 def test_reader_no_clobber_and_crash_replay(tmp_path):
