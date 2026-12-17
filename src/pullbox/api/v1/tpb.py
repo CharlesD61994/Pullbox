@@ -142,7 +142,8 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
             phase=row["phase"],
             token=review["token"],
             destination=review["destination"],
-            manifest=review["manifest"],
+            manifest=row.get("current_manifest", review["manifest"]),
+            replacement_pending=bool(row.get("replacement_pending")),
             issue_count=len(review["sources"]),
         ))
     details = {}

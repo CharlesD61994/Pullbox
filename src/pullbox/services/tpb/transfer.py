@@ -323,6 +323,7 @@ async def retire_sources(db: AsyncSession, settings: PullboxSettings, token: str
         await db.commit()
     row = {**row, "phase": "retired"}
     await put(db, "transfer:" + token, row)
+    await put(db, "in-place-scan", {"pending": True})
     await db.commit()
     return row
 
@@ -335,6 +336,8 @@ async def restore_sources(db: AsyncSession, settings: PullboxSettings, token: st
     if row["phase"] not in {"retiring", "retired", "restoring"}:
         raise ValueError("Transfer has no retired sources")
     review = row["review"]
+    if row.get("replacement_pending"):
+        raise ValueError("Finish pending TPB replacement before restoring")
     backups = {b["file_id"]: b for b in row["backups"]}
     files = {f["id"]: f for f in row["files"]}
     row = {**row, "phase": "restoring"}
@@ -373,7 +376,8 @@ async def restore_sources(db: AsyncSession, settings: PullboxSettings, token: st
         previous = row["previous_ownership"].get(str(issue.id), {})
         keys = list(dict.fromkeys([
             *previous.get("manifests", []),
-            *(k for k in current.get("manifests", []) if k != review["manifest"]),
+            *(k for k in current.get("manifests", [])
+              if k not in {review["manifest"], *row.get("replacement_manifests", [])}),
         ]))
         if keys:
             await put(db, own_key, {"ref": identity(issue), "manifests": keys})
@@ -385,9 +389,104 @@ async def restore_sources(db: AsyncSession, settings: PullboxSettings, token: st
     # Original issues and their associations are durable before hiding the TPB.
     if not row.get("preexisting"):
         await asyncio.to_thread(
-            remove_checked, Path(review["destination"]), review["sha256"]
+            remove_checked, Path(review["destination"]), row.get("current_sha256", review["sha256"])
         )
     row = {**row, "phase": "restored"}
     await put(db, "transfer:" + token, row)
+    await put(db, "in-place-scan", {"pending": True})
+    await db.commit()
+    return row
+
+
+def issue_content(manifest: Record) -> list:
+    """Compare actual ordered issue pages and metadata, excluding the TPB cover."""
+    return [
+        (entry["ref"], entry["original_count"], entry["comicinfo"],
+         [p["sha256"] for p in entry["pages"]])
+        for entry in manifest["issues"]
+        if entry["complete"]
+    ]
+
+
+async def replacement_preview(db: AsyncSession, settings: PullboxSettings, row: Record) -> Record | None:
+    """Permit only a rebuilt artifact with identical complete issue content."""
+    review = row["review"]
+    if row["phase"] != "retired":
+        return None
+    plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == review["series_id"]))
+    book = next((b for b in plan.books if b["volume"] == review["volume"]), None) if plan else None
+    if not book or build_key(review["series_id"], book) != review["build_key"]:
+        raise ValueError("Boundaries changed; restore before replacing")
+    build = await state(db, review["build_key"])
+    current = row.get("current_manifest", review["manifest"])
+    target = row.get("replacement_pending", {}).get("manifest") or build.get("manifest")
+    if not target or target == current:
+        return None
+    if row.get("preexisting"):
+        raise ValueError("Preexisting destination requires manual replacement")
+    if build.get("error") or build.get("queued"):
+        raise ValueError("Wait for successful TPB rebuild")
+    cache: dict[str, Record] = {}
+    old = await valid_manifest(db, settings.data_dir, current, cache)
+    new = await valid_manifest(db, settings.data_dir, target, cache)
+    if (
+        not old or not new or new.get("build_key") != review["build_key"]
+        or len(old["issues"]) != len(new["issues"])
+        or any(not i["complete"] for i in old["issues"] + new["issues"])
+        or issue_content(old) != issue_content(new)
+    ):
+        raise ValueError("Rebuild changes issue content; restore before replacing")
+    return {"action": "refresh", "volume": review["volume"], "token": review["token"],
+            "manifest": target, "sha256": new["sha256"]}
+
+
+def replace_verified(source: Path, dest: Path, old_sha: str, new_sha: str) -> None:
+    before = stamp(dest)
+    found = checksum(dest)
+    if found == new_sha:
+        return
+    if found != old_sha:
+        raise ValueError("Published TPB changed; refusing replacement")
+    with temporary(dest.parent) as (tmp, out):
+        with source.open("rb") as stream:
+            shutil.copyfileobj(stream, out, 1024 * 1024)
+        out.flush()
+        os.fsync(out.fileno())
+        if checksum(tmp) != new_sha or stamp(dest) != before or checksum(dest) != old_sha:
+            raise ValueError("TPB replacement verification failed")
+        os.replace(tmp, dest)
+    if checksum(dest) != new_sha:
+        raise ValueError("Published replacement verification failed")
+
+
+async def refresh_published(db: AsyncSession, settings: PullboxSettings, action: Record) -> Record:
+    """Replace an existing verified TPB under exclusive maintenance; retain backups."""
+    token = action["token"]
+    row = await journal(db, token)
+    review = row["review"]
+    if row.get("current_manifest", review["manifest"]) == action["manifest"]:
+        return row
+    if await replacement_preview(db, settings, row) != action:
+        raise ValueError("TPB replacement preview changed")
+    new = await valid_manifest(db, settings.data_dir, action["manifest"], {})
+    dest = Path(review["destination"])
+    for item in review["sources"]:
+        source = await checked_location(db, item)
+        if source.parent != dest.parent:
+            raise ValueError("Published TPB directory changed")
+        issue = await db.get(Issue, item["ref"]["issue_id"])
+        if not issue or identity(issue) != item["ref"] or not membership(new, issue):
+            raise ValueError("Issue identity changed")
+        await register(db, settings.data_dir, issue, action["manifest"])
+    row = {**row, "replacement_pending": {"manifest": action["manifest"], "sha256": action["sha256"]}}
+    await put(db, "transfer:" + token, row)
+    await db.commit()
+    src = safe(manifest_root(settings.data_dir, new), new["archive"])
+    await asyncio.to_thread(replace_verified, src, dest, row.get("current_sha256", review["sha256"]), action["sha256"])
+    row = {**row, "current_manifest": action["manifest"], "current_sha256": action["sha256"],
+           "replacement_manifests": list(dict.fromkeys([*row.get("replacement_manifests", []), action["manifest"]]))}
+    row.pop("replacement_pending", None)
+    await put(db, "transfer:" + token, row)
+    await put(db, "in-place-scan", {"pending": True})
     await db.commit()
     return row

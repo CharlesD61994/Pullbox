@@ -119,7 +119,7 @@
               <small x-text="tr.destination"></small>
               <small x-text="tr.issue_count+' original issues recorded in recovery journal'"></small>
               <label>Recovery token<input readonly :value="tr.token" @focus="$el.select()"></label>
-              <small x-show="tr.manifest!==group.build.manifest" class="warn">Published file is from an earlier assembly. Restore before replacing it.</small>
+              <small x-show="tr.manifest!==group.build.manifest" class="warn">Published file is from an earlier assembly. A verified same-content rebuild can be published during maintenance.</small>
               <small>Restoration requires offline maintenance.</small>
             </div>
           </template>

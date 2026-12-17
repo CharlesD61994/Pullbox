@@ -40,6 +40,12 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
                 blocked.append({"volume": r["volume"], "reason": "Resume individual transfer first"})
             else:
                 collected.update(i["ref"]["issue_id"] for i in r["sources"])
+                try:
+                    update = await transfer.replacement_preview(db, settings, row)
+                    if update:
+                        actions.append(update)
+                except (ValueError, OSError) as exc:
+                    waiting.append({"volume": r["volume"], "reason": str(exc)})
         for volume in sorted(volumes):
             if volume in active_volumes:
                 continue
@@ -106,6 +112,8 @@ async def apply(db, settings, sid: int, mode: str, token: str) -> Record:
         itoken = item["token"]
         if item["action"] == "restore":
             await transfer.restore_sources(db, settings, itoken)
+        elif item["action"] == "refresh":
+            await transfer.refresh_published(db, settings, item)
         else:
             old = await state(db, "transfer:" + itoken)
             if old.get("phase") not in {"retiring", "retired"}:

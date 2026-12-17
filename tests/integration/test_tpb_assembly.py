@@ -274,6 +274,53 @@ def test_exclusive_tpb_maintenance_lease(tmp_path):
         pass
 
 
+async def test_published_cover_refresh_and_komga_retry(library, httpx_mock):
+    from pullbox.services.tpb import transfer, series_transfer
+
+    factory, settings = library
+    settings = settings.model_copy(update=dict(
+        tpb_reader_root=None, tpb_komga_url="https://komga.test",
+        tpb_komga_key="fixture", tpb_komga_library="abc"))
+    async with factory() as db:
+        b = await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    originals = {i: (settings.library_root / f"{i}.cbz").read_bytes() for i in (1, 2)}
+    async with factory() as db:
+        review = await transfer.preview(db, settings, 1, 1)
+        await transfer.stage(db, settings, 1, 1, review["token"])
+        await transfer.retire_sources(db, settings, review["token"])
+        dest = Path(review["destination"])
+        art = covers.candidate(settings.data_dir / "tpb", image(88, 800), "Test")
+        await put(db, edition_key(1, b), dict(art, staging="tpb"))
+        await db.commit()
+        await actions(1, Action(action="approve", revision=1, volume=1, file=art["file"]), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        batch = await series_transfer.preview(db, settings, 1, "latest")
+        assert batch["actions"][0]["action"] == "refresh", batch
+        await series_transfer.apply(db, settings, 1, "latest", batch["token"])
+        row = await transfer.journal(db, review["token"])
+        assert row["current_sha256"] != review["sha256"]
+        assert archive.checksum(dest) == row["current_sha256"]
+        with zipfile.ZipFile(dest) as z:
+            assert z.read(z.namelist()[0]) == image(88, 800)
+        assert not (settings.library_root / "1.cbz").exists()
+        assert not (await series_transfer.preview(db, settings, 1, "latest"))["actions"]
+        opts = Preferences(enabled=True, komga=True)
+        httpx_mock.add_response(url="https://komga.test/api/v1/libraries/abc/scan", method="POST", status_code=503)
+        httpx_mock.add_response(url="https://komga.test/api/v1/libraries/abc/scan", method="POST", status_code=202)
+        assert not await publication.scan_in_place(db, opts, settings)
+        assert (await state(db, "in-place-scan"))["pending"]
+        assert await publication.scan_in_place(db, opts, settings)
+        assert not await publication.scan_in_place(db, opts, settings)
+        await transfer.restore_sources(db, settings, review["token"])
+        assert not dest.exists()
+        for i in (1, 2):
+            assert (settings.library_root / f"{i}.cbz").read_bytes() == originals[i]
+            assert not await state(db, ownership.PREFIX + str(i))
+
+
 async def test_supervised_automatic_transfer_and_mode_restore(library):
     from pullbox.services.tpb import automatic
 

@@ -370,6 +370,10 @@ async def cycle(
     if lane == "build" and not settings.tpb_reader_root:
         from .automatic import reconcile as reconcile_automatic
 
+        from .publication import scan_in_place
+
+        async with factory() as db:
+            await scan_in_place(db, await preferences(db), settings)
         await reconcile_automatic(factory, settings)
     if lane == "build" and settings.tpb_reader_root:
         try:

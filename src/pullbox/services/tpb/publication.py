@@ -229,3 +229,28 @@ async def sync_reader(
                 response.raise_for_status()
             await put(db, "scan", {})
             await db.commit()
+
+
+async def scan_in_place(db: AsyncSession, prefs: Preferences, settings: PullboxSettings) -> bool:
+    """Retry a durable scan request only after a successful library mutation."""
+    pending = await state(db, "in-place-scan")
+    if not prefs.komga or not pending.get("pending"):
+        return False
+    if not all((settings.tpb_komga_url, settings.tpb_komga_key, settings.tpb_komga_library)):
+        return False
+    await db.commit()
+    url = (
+        settings.tpb_komga_url.rstrip("/") + "/api/v1/libraries/"
+        + quote(settings.tpb_komga_library, safe="") + "/scan"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=8, trust_env=False) as client:
+            response = await client.post(url, headers={"X-API-Key": settings.tpb_komga_key})
+            response.raise_for_status()
+    except httpx.HTTPError:
+        await put(db, "in-place-scan", {"pending": True, "status": "Komga scan failed; will retry"})
+        await db.commit()
+        return False
+    await put(db, "in-place-scan", {"pending": False, "status": "Komga scan requested"})
+    await db.commit()
+    return True
