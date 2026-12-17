@@ -23,7 +23,16 @@ from alembic import command
 from pullbox.app import STATIC_DIR
 from pullbox.core.rar_backend import configure_rarfile_backend
 from pullbox.services.tpb.archive import assemble, store
-from pullbox.services.tpb.maps import Book, Preferences, Ref
+from pullbox.services.tpb.maps import (
+    Book,
+    Draft,
+    Preferences,
+    Ref,
+    assembly_blockers,
+    eligible,
+    hydrate_pending,
+    resolve,
+)
 
 PULLBOX_130 = "n5h6i7j8k901"
 DATABASE = Path("/data/pullbox.db")
@@ -217,6 +226,40 @@ def png(color: str) -> bytes:
     return buf.getvalue()
 
 
+def check_boundaries() -> None:
+    """Exercise series imports and future-reference binding in the packaged code."""
+    first = dict(
+        issue_id=1, comicvine_id=101, series_id=42, number="1", kind="issue",
+        status="owned", owned=True, ambiguous=False, has_file=True, root_enabled=True,
+    )
+    items = {1: first}
+    draft = Draft(
+        books=[
+            Book(volume=1, title="First", issue_range=(1, 1)),
+            Book(volume=2, title="Future", issue_range=(2, 3)),
+            Book(volume=3, title="Special", issues=[Ref(comicvine_id=999)]),
+        ]
+    )
+    books = resolve(draft, 42, items)
+    check(len(books) == 3 and eligible(books[0], items), "Series map import failed")
+    check(not eligible(books[1], items), "Future issue must not be owned")
+    check(not eligible(books[2], items), "Unknown Comic Vine issue must not be owned")
+    check(
+        "not yet catalogued" in assembly_blockers(books[1], items)[0],
+        "Missing assembly diagnostic",
+    )
+    items[2] = {
+        **first, "issue_id": 2, "comicvine_id": 102, "number": "2",
+        "status": "wanted", "owned": False, "has_file": False,
+    }
+    updated = hydrate_pending(books, 42, items)
+    check(updated[0] == books[0], "Unchanged TPB mapping was modified")
+    check(updated[1]["issues"][0]["issue_id"] == 2, "Future issue did not bind")
+    check(updated[1]["issues"][1]["issue_id"] is None, "Uncatalogued issue was invented")
+    check(not eligible(updated[1], items), "Unowned issue must block assembly")
+    print("Series-wide boundaries, pending references and assembly diagnostics verified")
+
+
 def check_assembly(restarted: bool) -> None:
     root = Path("/data/assembly-smoke")
     issue = root / "synthetic.cbz"
@@ -254,5 +297,6 @@ if __name__ == "__main__":
         sys.exit(0)
     check_runtime()
     check_migrations(sys.argv[1] == "upgrade")
+    check_boundaries()
     check_assembly(sys.argv[1] == "restart")
     print("Native tools, assets, SQLite and TPB assembly verified", sys.argv[1])
