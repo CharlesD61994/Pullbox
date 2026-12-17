@@ -9,9 +9,10 @@ from unittest.mock import AsyncMock, call
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from pullbox.core.exceptions import ProviderError
+from pullbox.models import Base
 from pullbox.models.import_job import (
     ImportedFile,
     ImportedFileStatus,
@@ -34,7 +35,23 @@ from pullbox.services.import_comicinfo_enrichment import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
+
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+@pytest.fixture
+async def async_engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
+    # Progress and enrichment use simultaneous transactions. In-memory SQLite's
+    # single connection lets a session rollback discard the other session's work.
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'enrichment.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        yield engine
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
