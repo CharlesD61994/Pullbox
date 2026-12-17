@@ -1,0 +1,31 @@
+{
+  "books": [
+    {
+      "volume": 1,
+      "title": "First Light",
+      "issue_range": [1, 4],
+      "confidence": "manual"
+    },
+    {
+      "volume": 2,
+      "title": "Crossroads",
+      "isbn": "9780306406157",
+      "collection_cv": 800001,
+      "publisher": "Example Press",
+      "published": "2024-03-19",
+      "language": "en",
+      "edition": "paperback",
+      "summary": "A crossover with an annual and a special.",
+      "creators": { "Writer": "A. Example", "Penciller": "B. Example" },
+      "confidence": "verified",
+      "evidence": "Example only. Replace with the edition's contents page.",
+      "missing_extras": "Exclusive sketchbook",
+      "issues": [
+        { "comicvine_id": 500005 },
+        { "comicvine_id": 720001 },
+        { "comicvine_id": 500006 },
+        { "issue_id": 42, "series_id": 17, "number": "1" }
+      ]
+    }
+  ]
+}
