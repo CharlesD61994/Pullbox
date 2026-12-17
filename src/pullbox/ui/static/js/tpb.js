@@ -44,7 +44,7 @@ function tpbShelf(sid) {
   return {
     sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false, menu:false,
     selected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
-    raw:"", review:null, issueCV:"", issueLocal:"", first:"", last:"", link:"",
+    raw:"", review:null, importOpen:false, importNotice:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
     init() { this.reload(); },
     destroy() { active = false; clearTimeout(timer); },
@@ -58,7 +58,9 @@ function tpbShelf(sid) {
         const assigned = new Set();
         this.groups = data.books.map(b => {
           const info = data.details[b.volume];
-          const rows = b.issues.map(r => {
+          const rows = b.issues.map((r,i) => {
+            if (r.issue_id == null) return {...r,pending_key:"pending-"+i,number:r.number || "CV "+r.comicvine_id,
+              series_id:r.series_id || sid,title:"Not yet catalogued",status:"Pending catalogue",kind:"issue",owned:false};
             assigned.add(r.issue_id);
             return info.invalid.includes(r.issue_id) ? {...r,title:"Mapping needs review",status:"missing"} : data.items[r.issue_id];
           });
@@ -86,9 +88,9 @@ function tpbShelf(sid) {
       return (r.series || "Series " + r.series_id) + " #" + r.number +
         (r.kind && r.kind !== "issue" ? " · " + r.kind : "") + (r.title ? " · " + r.title : "");
     },
-    refLabel(r) {
-      const item = this.shelf.items[r.issue_id] || Object.values(this.shelf.items).find(x => r.comicvine_id && r.comicvine_id === x.comicvine_id);
-      return item ? this.label(item) : (r.comicvine_id ? "Comic Vine " + r.comicvine_id : "Issue ID " + r.issue_id);
+    refLabel(r, items=this.shelf.items) {
+      const item = items[r.issue_id] || Object.values(items).find(x => r.comicvine_id && r.comicvine_id === x.comicvine_id);
+      return item ? this.label(item) : (r.number ? "Issue #"+r.number : r.comicvine_id ? "Comic Vine "+r.comicvine_id : "Issue ID "+r.issue_id);
     },
     media(g, kind) {
       const file = kind === "cbz" ? g.build.file : kind === "thumb" ? g.cover.thumb : g.cover.file;
@@ -122,14 +124,15 @@ function tpbShelf(sid) {
       } catch(e) { this.error = e.message; }
       input.value = "";
     },
-    edit(volume) {
+    edit(volume, importing=false) {
       this.$refs.actions.close();
       this.error = ""; this.raw = ""; this.review = null;
+      this.importOpen = importing; this.importNotice = "";
       this.editingRevision = this.shelf.revision;
       this.override = this.shelf.mode || "";
       this.draft = copy(this.shelf.books);
       this.index = Math.max(0,this.draft.findIndex(b => b.volume === volume));
-      if (!this.draft.length || (!volume && this.selected.length)) this.addBook();
+      if (!importing && (!this.draft.length || (!volume && this.selected.length))) this.addBook();
       this.$refs.editor.showModal(); this.$refs.editor?.scrollTo(0,0);
     },
     addBook() {
@@ -157,6 +160,7 @@ function tpbShelf(sid) {
         const books = Array.isArray(data) ? data : data.books;
         if (!Array.isArray(books) || books.some(b => !b || typeof b !== "object" || (b.issues && !Array.isArray(b.issues)))) throw Error("Expected a list of TPBs.");
         this.index=0; this.draft=books; this.error="";
+        this.importNotice=books.length+" TPBs loaded for this series. Preview and confirm once to apply all boundaries.";
       } catch(e) { this.error=e.message; }
     },
     exportJSON() {

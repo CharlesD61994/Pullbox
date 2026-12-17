@@ -160,6 +160,8 @@ async def catalog(db: AsyncSession, sid: int, refs: list[Ref]) -> dict[int, Reco
             and bool(enabled)
             and not duplicate,
             ambiguous=duplicate,
+            has_file=file is not None,
+            root_enabled=bool(enabled),
         )
     return items
 
@@ -168,13 +170,61 @@ def matches(ref: Record, item: Record | None) -> bool:
     return bool(item and all(item[k] == v for k, v in ref.items() if v is not None))
 
 
-def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
+def reference_indexes(sid: int, items: dict[int, Record]) -> tuple[dict, dict]:
     cvs = {x["comicvine_id"]: x for x in items.values() if x["comicvine_id"]}
     numbers = {
         x["number"]: x
         for x in items.values()
         if x["series_id"] == sid and x["kind"] == IssueType.ISSUE
     }
+    return cvs, numbers
+
+
+def reference(item: Record) -> Record:
+    return {k: item[k] for k in Ref.model_fields}
+
+
+def reference_identity(ref: Record) -> tuple:
+    if ref["issue_id"] is not None:
+        return ("local", ref["issue_id"])
+    if ref["comicvine_id"] is not None:
+        return ("cv", ref["comicvine_id"])
+    return ("number", ref["series_id"], ref["number"])
+
+
+def pending_match(ref: Record, sid: int, cvs: dict, numbers: dict) -> Record | None:
+    if ref["comicvine_id"] is not None:
+        item = cvs.get(ref["comicvine_id"])
+    elif ref["series_id"] == sid and ref["number"] is not None:
+        item = numbers.get(ref["number"])
+    else:
+        return None
+    return reference(item) if matches(ref, item) else None
+
+
+def hydrate_pending(books: list[Record], sid: int, items: dict[int, Record]) -> list[Record]:
+    """Bind future references only when their exact catalog identities become available."""
+    cvs, numbers = reference_indexes(sid, items)
+    result = []
+    for book in books:
+        refs = book["issues"]
+        used = {r["issue_id"] for r in refs if r["issue_id"] is not None}
+        updated = []
+        for ref in refs:
+            found = (
+                pending_match(ref, sid, cvs, numbers) if ref["issue_id"] is None else None
+            )
+            if found and found["issue_id"] not in used:
+                used.add(found["issue_id"])
+                updated.append(found)
+            else:
+                updated.append(ref)
+        result.append({**book, "issues": updated})
+    return result
+
+
+def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
+    cvs, numbers = reference_indexes(sid, items)
     count = 0
     volumes = set()
     result = []
@@ -192,24 +242,45 @@ def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
             if hi < lo or hi - lo >= 500:
                 raise ValueError("Invalid range (maximum 500 issues).")
             for num in range(lo, hi + 1):
-                if str(num) not in numbers:
-                    raise ValueError(f"Missing regular issue #{num}. Use explicit identifiers.")
-                selected.append(numbers[str(num)])
-        for r in b.issues:
-            found = cvs.get(r.comicvine_id) if r.comicvine_id else items.get(r.issue_id or -1)
-            if not found or not matches(r.model_dump(), found):
-                raise ValueError(
-                    f"Unknown or conflicting issue in TPB {b.volume}: "
-                    f"{r.model_dump(exclude_none=True)}"
+                found = numbers.get(str(num))
+                selected.append(
+                    reference(found)
+                    if found
+                    else Ref(series_id=sid, number=str(num)).model_dump()
                 )
-            selected.append(found)
-        if len({x["issue_id"] for x in selected}) != len(selected):
+        for r in b.issues:
+            ref = r.model_dump()
+            if r.issue_id is not None:
+                found = items.get(r.issue_id)
+                if found and matches(ref, found):
+                    selected.append(reference(found))
+                    continue
+            else:
+                found = pending_match(ref, sid, cvs, numbers)
+                if found:
+                    selected.append(found)
+                    continue
+                # Unknown remote IDs and exact regular numbers in this series are
+                # intentional pending references, not acquired issues.
+                if (r.comicvine_id and r.comicvine_id not in cvs) or (
+                    not r.comicvine_id
+                    and r.series_id == sid
+                    and r.number
+                    and r.number not in numbers
+                ):
+                    selected.append(ref)
+                    continue
+            raise ValueError(
+                f"Unknown or conflicting issue in TPB {b.volume}: "
+                f"{r.model_dump(exclude_none=True)}"
+            )
+        if len({reference_identity(x) for x in selected}) != len(selected):
             raise ValueError(f"Repeated issue in TPB {b.volume}")
         count += len(selected)
         if count > 5000:
             raise ValueError("Maximum 5,000 issue references per map.")
         row = b.model_dump(mode="json", exclude={"issue_range"})
-        row["issues"] = [{k: x[k] for k in Ref.model_fields} for x in selected]
+        row["issues"] = selected
         result.append(row)
     return result
 
@@ -240,12 +311,32 @@ def build_key(sid: int, book: Record) -> str:
     return digest([sid, book])
 
 
-def eligible(book: Record, items: dict[int, Record]) -> bool:
-    return (
-        bool(book["issues"])
-        and book["confidence"] != "estimated"
-        and all(
-            matches(r, items.get(r["issue_id"])) and items[r["issue_id"]]["owned"]
-            for r in book["issues"]
+def assembly_blockers(book: Record, items: dict[int, Record]) -> list[str]:
+    reasons = []
+    if not book["issues"]:
+        reasons.append("No issues assigned.")
+    if book["confidence"] == "estimated":
+        reasons.append("Boundaries require confirmation (Manual or Verified).")
+    for ref in book["issues"]:
+        label = (
+            f"#{ref['number']}" if ref["number"] else f"CV {ref['comicvine_id']}"
         )
-    )
+        if ref["issue_id"] is None:
+            reasons.append(f"Issue {label}: not yet catalogued or mapping needs review.")
+            continue
+        item = items.get(ref["issue_id"])
+        if not matches(ref, item):
+            reasons.append(f"Issue {label}: invalid issue mapping.")
+        elif item["ambiguous"]:
+            reasons.append(f"Issue {label}: multiple source files detected.")
+        elif item["status"] != IssueStatus.OWNED:
+            reasons.append(f"Issue {label}: {item['status']}, not owned.")
+        elif not item["has_file"]:
+            reasons.append(f"Issue {label}: missing individual file association.")
+        elif not item["root_enabled"]:
+            reasons.append(f"Issue {label}: library root disabled or unavailable.")
+    return reasons
+
+
+def eligible(book: Record, items: dict[int, Record]) -> bool:
+    return not assembly_blockers(book, items)

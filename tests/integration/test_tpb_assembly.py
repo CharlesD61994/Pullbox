@@ -114,9 +114,9 @@ async def test_range_preview_round_trip_and_concurrency(library):
         with pytest.raises(HTTPException, match="changed"):
             await save(db, settings, book(101))
         for b in [
-            book(issue_range=(1, 3)),
+            book(issue_range=(3, 1)),
             book(101, 101),
-            book(999),
+            book(999, 999),
             book(101, confidence="verified"),
             Book(volume=1, title="Conflict", issues=[{"comicvine_id": 101, "issue_id": 2}]),
         ]:
@@ -124,6 +124,46 @@ async def test_range_preview_round_trip_and_concurrency(library):
                 await save(db, settings, b, 1)
         await save(db, settings, book(104, 101, 103), 1)
         assert (await db.get(TPBPlan, 1)).revision == 2
+
+
+async def test_series_import_with_future_ranges_and_catalog_reconciliation(library):
+    factory, settings = library
+    async with factory() as db:
+        draft = Draft(
+            books=[
+                book(issue_range=(1, 2)),
+                Book(volume=2, title="Future", issue_range=(3, 4)),
+                Book(volume=3, title="Special", issues=[{"comicvine_id": 999}]),
+            ]
+        )
+        preview = await boundaries(1, draft, None, db, settings, REQUEST)
+        assert len(preview["books"]) == 3
+        assert preview["books"][1]["issues"][0]["issue_id"] is None
+        draft.token = preview["token"]
+        await boundaries(1, draft, None, db, settings, REQUEST)
+        data = await shelf(1, None, db)
+        assert data["details"][1]["eligible"]
+        assert not data["details"][2]["eligible"]
+        assert "not yet catalogued" in data["details"][2]["blockers"][0]
+        assert not data["details"][3]["eligible"]
+        with pytest.raises(HTTPException, match="not yet catalogued"):
+            await actions(1, Action(action="assemble", revision=1, volume=2), None, db, REQUEST)
+        db.add(
+            Issue(
+                id=6, series_id=1, issue_type=IssueType.ISSUE,
+                issue_number=3.0, comicvine_id=106, status=IssueStatus.WANTED,
+            )
+        )
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        data = await shelf(1, None, db)
+        assert data["revision"] == 2
+        assert data["books"][1]["issues"][0]["issue_id"] == 6
+        assert data["books"][1]["issues"][1]["issue_id"] is None
+        assert not data["details"][2]["eligible"]
+        assert any("not owned" in r for r in data["details"][2]["blockers"])
+        assert data["books"][0] == preview["books"][0]
 
 
 async def test_publish_rebuild_recover_and_modes(library):

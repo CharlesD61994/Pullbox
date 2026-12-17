@@ -9,10 +9,12 @@
             {% include "partials/tpb_modes.html" %}
           </select>
         </label>
-        <details>
-          <summary>Import or export JSON</summary>
+        <details :open="importOpen">
+          <summary>Import or export JSON (whole series)</summary>
           <textarea aria-label="Boundary JSON" rows="6" x-model="raw" placeholder='{"books":[{"volume":1,"title":"Origins","issue_range":[1,6]}]}'></textarea>
           <div class="tp-bar"><button @click="importJSON()">Load pasted JSON</button><button @click="exportJSON()">Export JSON</button></div>
+          <p role="status" x-show="importNotice" x-text="importNotice"></p>
+          <small>The JSON replaces the series map. Future issues remain pending until catalogued.</small>
         </details>
         <div class="tp-bar">
           <select aria-label="TPB to edit" x-model.number="index">
@@ -75,11 +77,12 @@
     </template>
     <template x-if="review">
       <div class="tp-stack">
+        <p x-text="'Review all '+review.books.length+' TPBs in this series.'"></p>
         <p>This will replace the series map. Changed volumes need reassembly. Obsolete reader copies will be retired. Original files stay in place.</p>
         <template x-for="b in review.books">
           <article class="tp-card">
             <h3 x-text="'TPB '+b.volume+' · '+b.title+' · '+b.confidence"></h3>
-            <template x-for="r in b.issues"><p x-text="label(review.items[r.issue_id])+' · '+review.items[r.issue_id].status"></p></template>
+            <template x-for="(r,i) in b.issues" :key="i"><p x-text="refLabel(r,review.items)+' · '+(review.items[r.issue_id]?.status || 'Pending catalogue')"></p></template>
           </article>
         </template>
         <button @click="review=null">Back to editing</button>

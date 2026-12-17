@@ -26,9 +26,12 @@ from .covers import VERIFIED, discover, preview
 from .maps import (
     Preferences,
     Record,
+    Ref,
     build_key,
+    catalog,
     digest,
     edition_key,
+    hydrate_pending,
     matches,
     preferences,
     put,
@@ -287,6 +290,20 @@ async def cycle(
         if not prefs.enabled:
             return
         plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
+        if lane == "build":
+            changed = False
+            for plan, _ in plans:
+                refs = [r for b in plan.books for r in b["issues"]]
+                if not any(r["issue_id"] is None for r in refs):
+                    continue
+                items = await catalog(db, plan.series_id, [Ref(**r) for r in refs])
+                updated = hydrate_pending(plan.books, plan.series_id, items)
+                if updated != plan.books:
+                    plan.books = updated
+                    changed = True
+            if changed:
+                await db.commit()
+                plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
         # Batch preflight. Idle/manual volumes should not open a session each.
         jobs: list[tuple[int, str, Record]] = []
         for plan, series in plans:
@@ -305,6 +322,8 @@ async def cycle(
                 if lane == "cover":
                     if not should_search(prefs, book, art):
                         continue
+                elif any(r["issue_id"] is None for r in book["issues"]):
+                    continue
                 elif not (
                     prefs.automatic
                     or build.get("queued")

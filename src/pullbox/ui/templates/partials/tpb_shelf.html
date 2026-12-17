@@ -1,15 +1,15 @@
 {% macro icon(path) %}<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{ path }}"/></svg>{% endmacro %}
 {% macro issues(list) %}
-<template x-for="r in {{ list }}" :key="r.issue_id">
+<template x-for="r in {{ list }}" :key="r.issue_id || r.pending_key">
   <div class="tp-issue">
-    <input type="checkbox" x-model="selected" :value="r.issue_id" :aria-label="'Select issue '+r.number">
-    <img width="30" height="43" loading="lazy" :src="'/api/v1/issues/'+r.issue_id+'/cover'" alt="" @error="$el.style.visibility='hidden'">
+    <input type="checkbox" x-model="selected" :value="r.issue_id" :disabled="!r.issue_id" :aria-label="'Select issue '+r.number">
+    <img width="30" height="43" loading="lazy" :src="r.issue_id ? '/api/v1/issues/'+r.issue_id+'/cover' : null" :style="!r.issue_id ? 'visibility:hidden' : ''" alt="" @error="$el.style.visibility='hidden'">
     <div>
       <strong x-text="(r.series_id===sid ? '' : (r.series || 'Unknown')+' ')+'#'+r.number+'  '+(r.title || '')"></strong>
       <small x-text="(r.kind || 'issue').replace('_',' ') + ' · ' + (r.monitored ? 'Monitored series' : 'Unmonitored') + (r.comicvine_id ? ' · CV '+r.comicvine_id : '')"></small>
     </div>
     <span class="tp-state" :class="{ok:r.owned,warn:r.status==='wanted'}" x-text="r.ambiguous ? 'Multiple files' : (r.status==='owned' && !r.owned ? 'Check file' : r.status)"></span>
-    <button class="tp-icon" aria-label="Search issue" @click="openIssueManualSearch({issueId:r.issue_id,issueNum:r.number,seriesTitle:r.series,seriesYear:''})">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
+    <button class="tp-icon" :disabled="!r.issue_id" aria-label="Search issue" @click="openIssueManualSearch({issueId:r.issue_id,issueNum:r.number,seriesTitle:r.series,seriesYear:''})">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
   </div>
 </template>
 {% endmacro %}
@@ -18,6 +18,9 @@
     <h2 x-text="'TPBs · '+groups.length"></h2>
     <button class="tp-boundaries" @click="edit()" x-text="selected.length ? 'Create from '+selected.length+' selected' : 'TPB Boundaries'"></button>
     <button @click="menu=!menu" :aria-expanded="menu" aria-label="More TPB options" class="tp-icon">{{ icon('M4 6h16M4 12h16M4 18h16') }}</button>
+  </div>
+  <div class="tp-bar">
+    <button @click="edit(undefined,true)">Import series JSON</button>
   </div>
   <div class="tp-bar" x-show="menu">
     <button @click="classic=!classic" x-text="classic ? 'Grouped issues' : 'All issues'"></button>
@@ -47,6 +50,7 @@
             <span class="tp-badge" :class="{ok:g.build.file && !g.build.error, warn:g.build.error}" x-text="g.status"></span>
             <small x-text="g.cover.queued ? 'Finding cover…' : g.cover.status || 'Cover missing'"></small>
             <small class="warn" x-show="g.missing_extras" x-text="'Missing extras: '+g.missing_extras"></small>
+            <small class="warn" x-show="!g.eligible" x-text="g.blockers.length+' assembly blocker(s) · see actions'"></small>
           </div>
           <div class="tp-actions">
             <button class="tp-icon" :aria-label="'Actions for TPB '+g.volume" @click="actions(g)">{{ icon('M4 12h1m6 0h1m6 0h1') }}</button>
@@ -72,6 +76,12 @@
           <button class="tp-main" :disabled="!group.eligible || group.build.queued" @click="execute('assemble',group)" x-text="group.build.file ? 'Rebuild' : 'Assemble'"></button>
           <a x-show="group.build.file" :href="media(group,'cbz')" hx-boost="false">Download CBZ</a>
           <button @click="edit(group.volume)">Edit boundaries</button>
+        </div>
+        <div class="tp-stack" x-show="!group.eligible || group.build.queued || group.build.error">
+          <strong>Assembly status</strong>
+          <template x-for="(reason,i) in group.blockers" :key="i"><p class="warn" x-text="reason"></p></template>
+          <p x-show="group.build.queued">Assembly already queued.</p>
+          <p class="warn" x-show="group.build.error" x-text="group.build.status"></p>
         </div>
         <small>Assembled from individual issues. Collection extras may be absent.</small>
         <h3>Official TPB cover</h3>

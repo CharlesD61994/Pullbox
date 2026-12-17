@@ -23,6 +23,7 @@ from pullbox.services.tpb.maps import (
     Preferences,
     Ref,
     Strict,
+    assembly_blockers,
     build_key,
     catalog,
     digest,
@@ -127,6 +128,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
             build=build,
             progress=progress.get(key),
             eligible=eligible(b, items),
+            blockers=assembly_blockers(b, items),
             invalid=[
                 r["issue_id"] for r in b["issues"] if not matches(r, items.get(r["issue_id"]))
             ],
@@ -215,7 +217,10 @@ async def actions(
         if body.volume is not None and body.volume != b["volume"]:
             continue
         if body.action == "assemble":
-            if not eligible(b, items):
+            blockers = assembly_blockers(b, items)
+            if blockers:
+                if body.volume is not None:
+                    raise HTTPException(422, "; ".join(blockers))
                 continue
             key = build_key(sid, b)
             old = await state(db, key)
