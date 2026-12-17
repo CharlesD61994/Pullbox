@@ -125,3 +125,19 @@ Redéployer l’ancienne image et ses variables. Ne pas mélanger un fichier SQL
 - Les mappages doivent être fournis. Pas de preuve automatique du sommaire par Wikipédia, de devinette sur les numéros futurs, de recherche automatique de numéros non surveillés ou d’équivalence visuelle au pixel près. La page classique reste accessible. L’assemblage lit CBZ, CBR, CB7 et CBT selon les codecs installés, sans conversion PDF ou EPUB. La détection ne peut pas garantir l’absence d’une page jamais publiée dans les numéros sources.
 - La réécriture des couvertures se limite aux assemblages locaux. Le premier visuel d’un recueil identifié dans Pullbox peut être examiné. Les images candidates utilisent Comic Vine avec la configuration Pullbox, les URL éditeur, Open Library, Google Books et des liens distributeur PRH pour certains éditeurs. L’autovérification est volontairement stricte et dépend des données de reliure disponibles. Les URL sont limitées à des hôtes HTTPS connus dans `services/tpb/covers.py`. Pas de conversion automatique TIFF ou de récupération de contenu protégé. Les téléchargements sont plafonnés et les couvertures stockées par empreinte. Les échecs sont retentés quotidiennement au maximum trois fois si les deux options de recherche et de relance sont actives.
 - Les tests utilisent des images synthétiques et des réponses HTTP simulées. Les captures proviennent de Chromium, pas d’un iPhone physique. Les performances d’une grande bibliothèque sur le VPS, les services externes réels, les ACL de production, Komga et Komic réels doivent être validés dans votre environnement de préproduction.
+
+## Compte rendu de vérification
+
+Le code final testé est celui de `4731afa`. Pour un premier déploiement, utiliser cette révision ou une révision ultérieure de la branche. Si la migration expérimentale du commit intermédiaire `dc7b528` a déjà été appliquée à une base de test, repartir de sa sauvegarde antérieure. Les tables TPB ont reçu entre-temps les identifiants et horodatages standard sous le même numéro de migration. Cette précaution ne concerne pas une installation Pullbox 1.3 d’origine.
+
+| Contrôle | Résultat |
+| --- | --- |
+| Suite générale hors navigateur en cours de développement | 11 222 réussites, 14 tests ignorés, 1 échec attendu, 11 échecs et 8 erreurs, soit 18 cas distincts à reprendre |
+| Relance après correction des modèles, des journaux et de la détection SQLite en mémoire sous SQLAlchemy 2.1 | 86 réussites incluant les 18 cas précédents et les 16 tests d’intégration TPB |
+| Cinq modules d’import complets après correction | 309 réussites |
+| Migrations | 58 réussites pendant le développement, puis 3 tests ciblés sur le schéma final incluant le nouvel aller-retour avec un annual ignoré |
+| Chromium, fenêtre de 390 × 844 puis 1 380 × 900 | Parcours réussi depuis les paramètres, création et aperçu du plan, expansion, téléversement et approbation |
+| Paquet et contrôles statiques | Wheel construite et contrôlée, Tailwind compilé, Ruff et mypy ciblés réussis |
+| Image de production | Construction bloquée avant compilation par le refus HTTP 403 du registre DHI |
+
+Ces groupes se recoupent. La suite générale entière n’a pas été relancée après les corrections. Les échecs d’import ont aussi été reproduits sur le code d’origine. Les chemins SQLite réels conservent leurs sessions séparées. La correction lit le nom de la base directement pour éviter que l’encodage de `:memory:` en `%3Amemory%3A` n’ouvre des sessions concurrentes sur la même connexion de test.
