@@ -24,6 +24,7 @@ from pullbox.models.tpb import TPBPlan, TPBState
 from .archive import assemble, stamp
 from .covers import VERIFIED, discover, preview
 from .maps import (
+    Preferences,
     Record,
     build_key,
     digest,
@@ -104,6 +105,29 @@ async def enrich(db: AsyncSession, sid: int, book: Record) -> Record:
     return {**book, "publisher": publisher, "creators": {**credits, **book["creators"]}}
 
 
+def should_search(prefs: Preferences, book: Record, old: Record) -> bool:
+    if not (old.get("url") or any(book[k] for k in ("collection_cv", "isbn", "publisher_cover"))):
+        return False
+    if old.get("queued"):
+        return True
+    if not prefs.discover:
+        return False
+    return not old or (
+        prefs.retry
+        and not old.get("file")
+        and time.time() > old.get("next", 0)
+        and old.get("tries", 0) < 4
+    )
+
+
+def selected_cover(prefs: Preferences, art: Record) -> str:
+    if art.get("status") not in VERIFIED:
+        art = art.get("previous", {})
+    if prefs.embed and (prefs.apply or art.get("explicit")) and art.get("status") in VERIFIED:
+        return str(art["file"])
+    return ""
+
+
 async def work(
     factory: async_sessionmaker[AsyncSession],
     settings: PullboxSettings,
@@ -121,22 +145,7 @@ async def work(
         row = await db.get(TPBState, key)
         old = row.value if row else {}
         if lane == "cover":
-            if not old.get("queued") and not (
-                prefs.discover
-                and (
-                    not old
-                    or (
-                        prefs.retry
-                        and not old.get("file")
-                        and time.time() > old.get("next", 0)
-                        and old.get("tries", 0) < 4
-                    )
-                )
-            ):
-                return None
-            if not old.get("url") and not any(
-                b[k] for k in ("collection_cv", "isbn", "publisher_cover")
-            ):
+            if not should_search(prefs, b, old):
                 return None
             await db.commit()
             try:
@@ -160,15 +169,7 @@ async def work(
             if b["confidence"] == "estimated":
                 return None
             art = await state(db, edition_key(sid, b))
-            if art.get("status") not in VERIFIED:
-                art = art.get("previous", {})
-            cover = (
-                art["file"]
-                if prefs.embed
-                and (prefs.apply or art.get("explicit"))
-                and art.get("status") in VERIFIED
-                else ""
-            )
+            cover = selected_cover(prefs, art)
             changed = old.get("file") and old.get("cover") != cover
             if not (prefs.automatic or old.get("queued") or changed):
                 return None
@@ -286,16 +287,40 @@ async def cycle(
         if not prefs.enabled:
             return
         plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
-    for plan, series in plans:
-        for book in plan.books:
-            try:
-                updated = await work(factory, settings, plan.series_id, series, book, lane)
-                if updated and build_signal:
-                    build_signal.set()
-            except StaleDataError:
-                continue
-            except Exception:
-                log.exception("TPB work failed for series %s", plan.series_id)
+        # Batch preflight. Idle/manual volumes should not open a session each.
+        jobs: list[tuple[int, str, Record]] = []
+        for plan, series in plans:
+            sid = plan.series_id
+            keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key)]
+            records = dict(
+                (
+                    await db.execute(
+                        select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys))
+                    )
+                ).all()
+            )
+            for book in plan.books:
+                art = records.get(edition_key(sid, book), {})
+                build = records.get(build_key(sid, book), {})
+                if lane == "cover":
+                    if not should_search(prefs, book, art):
+                        continue
+                elif not (
+                    prefs.automatic
+                    or build.get("queued")
+                    or (build.get("file") and build.get("cover") != selected_cover(prefs, art))
+                ):
+                    continue
+                jobs.append((sid, series, book))
+    for sid, series, book in jobs:
+        try:
+            updated = await work(factory, settings, sid, series, book, lane)
+            if updated and build_signal:
+                build_signal.set()
+        except StaleDataError:
+            continue
+        except Exception:
+            log.exception("TPB work failed for series %s", sid)
     if lane == "build" and settings.tpb_reader_root:
         try:
             async with factory() as db:
