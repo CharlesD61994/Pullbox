@@ -1250,6 +1250,12 @@ class TestSettingsPage:
         trigger = dropdown.locator("[data-dropdown-select-trigger]").first
         panel = authed_page.locator("[data-dropdown-select-panel]:visible").first
 
+        # The previews expand asynchronously. Leave room below the trigger so
+        # the viewport-aware menu opens downward past the card.
+        naming_card.locator(
+            "#preview-nonstandard-single[data-preview-ready='true'] > div"
+        ).first.wait_for(state="visible")
+        trigger.evaluate("el => el.scrollIntoView({block: 'center', behavior: 'instant'})")
         trigger.click()
         panel.wait_for(state="visible", timeout=5000)
 
