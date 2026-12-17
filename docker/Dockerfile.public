@@ -1,6 +1,12 @@
 # Production fallback for builders without DHI access. The upstream Dockerfile is unchanged.
 # Optional BuildKit secret build_ca overlays the CA bundle only while fetching dependencies.
-FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS python-base
+FROM python:3.14-alpine3.25@sha256:f7fe79c2ed17558835aaeeaa1a5236a14834ce5341bd1ef89d93646b9feaa7b3 AS python-base
+
+# Keep the signed APK database and apply backports newer than the pinned base.
+# sqlite-libs r1 backports CVE-2026-119586 without changing sqlite_version().
+RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
+    apk upgrade --no-cache \
+    && apk add --no-cache 'sqlite-libs>=3.54.1-r1' libstdc++
 
 FROM python-base AS builder
 
@@ -31,22 +37,12 @@ ARG UNRAR_SOURCE_SHA256="d4221a218c58be33154e0aba4249b6f5eb022e9f72fa7ba3d61906f
 
 ARG MEGA_BUILD_JOBS=2
 
+# Upstream MEGA requests the Debian name for Alpine's libcryptopp.pc.
 RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
-    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
-    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-        build-essential curl \
-        cmake \
-        git \
-        libcrypto++-dev \
-        libcurl4-openssl-dev \
-        libicu-dev \
-        libsodium-dev \
-        libsqlite3-dev \
-        libssl-dev \
-        ninja-build \
-        pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+    apk add --no-cache build-base cmake curl git linux-headers ninja pkgconf \
+        crypto++-dev curl-dev icu-dev libsodium-dev openssl-dev sqlite-dev \
+    && ln -s libcryptopp.pc /usr/lib/pkgconfig/libcrypto++.pc \
+    && pkg-config --modversion libcrypto++ libcurl sqlite3
 
 RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
     --mount=type=bind,source=native/mega_bridge,target=/tmp/pullbox-mega-bridge \
@@ -67,8 +63,9 @@ RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certifica
         -B /tmp/pullbox-mega-bridge-build \
         -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
-        -DMEGA_SDK_SOURCE_DIR=/tmp/mega-sdk \
-    && cmake --build /tmp/pullbox-mega-bridge-build --parallel "${MEGA_BUILD_JOBS}" --target pullbox-mega-bridge; \
+        -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,relro,-z,now,-z,stack-size=8388608" \
+        -DMEGA_SDK_SOURCE_DIR=/tmp/mega-sdk; \
+    cmake --build /tmp/pullbox-mega-bridge-build --parallel "${MEGA_BUILD_JOBS}" --target pullbox-mega-bridge; \
     install -D -m 0755 /tmp/pullbox-mega-bridge-build/pullbox-mega-bridge /artifacts/usr/bin/pullbox-mega-bridge; \
     install -D -m 0755 /tmp/unrar-src/unrar /artifacts/usr/bin/unrar; \
     install -D -m 0644 /tmp/unrar-src/license.txt /artifacts/usr/share/licenses/unrar/license.txt; \
@@ -85,14 +82,11 @@ ENV VIRTUAL_ENV=/opt/venv \
 
 WORKDIR /app
 
-# Install the native dependency closure as Debian packages so scanners can identify it.
+# Retain package metadata for the entire native dependency chain in the final image.
 RUN --mount=type=secret,id=build_ca,mode=0444,target=/etc/ssl/certs/ca-certificates.crt \
-    sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update \
-    && apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-        7zip ca-certificates poppler-utils tzdata \
-        libcrypto++8t64 libcurl4t64 libicu76 libsodium23 libsqlite3-0 libssl3t64 libstdc++6 \
-    && rm -rf /var/lib/apt/lists/* \
+    apk add --no-cache '7zip>=26.06' ca-certificates poppler-utils tzdata \
+        crypto++ 'libcurl>=8.24.0' icu-libs icu-data-full libsodium libssl3 \
+    && apk list --installed \
     && install -d -m 0755 -o 65532 -g 65532 /data /data/logs /data/backups /data/tmp \
         /comics /comics/.covers /downloads /imports
 

@@ -46,7 +46,10 @@ def test_public_image_preserves_production_entrypoint_and_dependencies() -> None
     upstream = (ROOT / "docker/Dockerfile").read_text()
     public = (ROOT / "docker/Dockerfile.public").read_text()
     assert "dhi.io/" in upstream and "dhi.io/" not in public
-    assert "FROM python:3.14-slim-trixie@sha256:" in public
+    assert "FROM python:3.14-alpine3.25@sha256:" in public
+    assert "apk upgrade --no-cache" in public
+    for floor in ("sqlite-libs>=3.54.1-r1", "libcurl>=8.24.0", "7zip>=26.06"):
+        assert floor in public
     assert public.partition("VOLUME /data")[2] == upstream.partition("VOLUME /data")[2]
     for line in upstream.splitlines():
         if line.startswith(("ARG MEGA_SDK_SOURCE_", "    PULLBOX_DB_URL=")):
