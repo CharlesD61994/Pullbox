@@ -95,7 +95,9 @@ async def save_preferences(
 async def series_plan(db: AsyncSession, sid: int) -> TPBPlan:
     if not await db.get(Series, sid):
         raise HTTPException(404, "Series not found.")
-    return await db.get(TPBPlan, sid) or TPBPlan(series_id=sid, revision=0, books=[])
+    return await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid)) or TPBPlan(
+        series_id=sid, revision=0, books=[]
+    )
 
 
 async def items_for(db: AsyncSession, p: TPBPlan) -> dict[int, dict[str, Any]]:

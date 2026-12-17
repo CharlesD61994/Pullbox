@@ -101,12 +101,12 @@ def digest(value: Any) -> str:
 
 
 async def state(db: AsyncSession, key: str) -> Record:
-    row = await db.get(TPBState, key)
+    row = await db.scalar(select(TPBState).where(TPBState.key == key))
     return row.value if row else {}
 
 
 async def put(db: AsyncSession, key: str, value: Record) -> None:
-    row = await db.get(TPBState, key)
+    row = await db.scalar(select(TPBState).where(TPBState.key == key))
     if row:
         row.value = value
     else:

@@ -1,7 +1,6 @@
 """Persistent intents and bounded reconciliation after imports and restarts."""
 
 import asyncio
-import logging
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
@@ -9,6 +8,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
+import structlog
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
@@ -36,7 +36,7 @@ from .maps import (
 )
 from .publication import source_path, sync_reader
 
-log = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 progress: dict[str, int] = {}
 
 
@@ -142,7 +142,7 @@ async def work(
         if not prefs.enabled:
             return None
         root = settings.data_dir / prefs.staging
-        row = await db.get(TPBState, key)
+        row = await db.scalar(select(TPBState).where(TPBState.key == key))
         old = row.value if row else {}
         if lane == "cover":
             if not should_search(prefs, b, old):
@@ -151,7 +151,7 @@ async def work(
             try:
                 result = await discover(factory, root, series, b, old.get("url", ""))
             except Exception:
-                log.warning("TPB cover provider failed for series %s", sid)
+                log.warning("tpb_cover_provider_failed", series_id=sid)
                 result = {"status": "Provider unavailable"}
             if old.get("file") and (
                 not result.get("file") or (old.get("status") in VERIFIED and not old.get("url"))
@@ -234,7 +234,7 @@ async def work(
         if row:
             row.value = result
         else:
-            if await db.get(TPBState, key):
+            if await db.scalar(select(TPBState).where(TPBState.key == key)):
                 return None
             db.add(TPBState(key=key, value=result))
         await db.commit()
@@ -320,7 +320,7 @@ async def cycle(
         except StaleDataError:
             continue
         except Exception:
-            log.exception("TPB work failed for series %s", sid)
+            log.exception("tpb_work_failed", series_id=sid)
     if lane == "build" and settings.tpb_reader_root:
         try:
             async with factory() as db:
@@ -354,4 +354,4 @@ async def run(
             try:
                 await cycle(factory, settings, lane, build_signal)
             except Exception:
-                log.exception("TPB %s reconciliation failed", lane)
+                log.exception("tpb_reconciliation_failed", lane=lane)
