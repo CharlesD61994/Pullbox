@@ -15,7 +15,7 @@ from pullbox.models.download import DownloadHistory, DownloadState
 from pullbox.models.import_job import ImportJob, ImportJobStatus
 from pullbox.utilities.models import JobState, UtilityJob
 
-from . import transfer
+from . import series_transfer, transfer
 from .maintenance import runtime_lease
 from .maps import preferences, state
 
@@ -54,6 +54,10 @@ async def require_idle(db) -> None:
 
 async def execute(db, settings, args):
     await require_idle(db)
+    if args.command == "preview-series":
+        return await series_transfer.preview(db, settings, args.series, args.mode)
+    if args.command == "sync-series":
+        return await series_transfer.apply(db, settings, args.series, args.mode, args.token)
     if args.command == "preview":
         return await transfer.preview(db, settings, args.series, args.volume)
     if args.command == "convert":
@@ -92,6 +96,12 @@ def main() -> None:
         sub.add_argument("series", type=int)
         sub.add_argument("volume", type=int)
         if name == "convert":
+            sub.add_argument("token")
+    for name in ("preview-series", "sync-series"):
+        sub = commands.add_parser(name)
+        sub.add_argument("series", type=int)
+        sub.add_argument("mode", choices=("legacy", "issues", "tpbs", "latest"))
+        if name == "sync-series":
             sub.add_argument("token")
     restore = commands.add_parser("restore")
     restore.add_argument("token")

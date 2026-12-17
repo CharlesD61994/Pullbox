@@ -30,6 +30,29 @@
     <button @click="execute('assemble')">Assemble eligible</button>
     <button @click="execute('find')">Find missing covers</button>
   </div>
+  <details x-show="menu">
+    <summary>Preview in-place series publication</summary>
+    <div class="tp-stack">
+      <label>Target mode<select x-model="seriesTransferMode" @change="seriesTransferReview=null">{% include "partials/tpb_modes.html" %}</select></label>
+      <button :disabled="seriesTransferBusy" @click="previewSeriesTransfer()" x-text="seriesTransferBusy ? 'Verifying…' : 'Preview series conversion'"></button>
+      <template x-if="seriesTransferReview">
+        <div class="tp-stack">
+          <strong x-text="seriesTransferReview.actions.length+' planned transfers'"></strong>
+          <template x-for="item in seriesTransferReview.actions" :key="item.action+'-'+item.volume">
+            <small x-text="item.action+' TPB '+item.volume+(item.issue_count ? ' · '+item.issue_count+' issues' : '')"></small>
+          </template>
+          <template x-for="(item,i) in seriesTransferReview.blocked" :key="'blocked-'+i">
+            <small class="warn" x-text="(item.volume ? 'TPB '+item.volume+': ' : '')+item.reason"></small>
+          </template>
+          <template x-for="(item,i) in seriesTransferReview.waiting" :key="'waiting-'+i">
+            <small x-text="'Waiting · TPB '+item.volume+': '+item.reason"></small>
+          </template>
+          <label x-show="!seriesTransferReview.blocked.length && seriesTransferReview.actions.length">Batch confirmation token<input readonly :value="seriesTransferReview.token" @focus="$el.select()"></label>
+          <small>Read-only preview. Apply this batch in offline maintenance; the current library has not changed.</small>
+        </div>
+      </template>
+    </div>
+  </details>
   <small :class="{warn:shelf.publication?.status?.includes('failed')}" x-text="shelf.publication?.status"></small>
   <div class="tp-bar" x-show="selected.length"><span x-text="selected.length+' selected'"></span><button @click="selected=[]">Clear selection</button></div>
   <p role="status" x-show="notice" x-text="notice"></p>

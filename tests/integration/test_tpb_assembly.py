@@ -274,6 +274,46 @@ def test_exclusive_tpb_maintenance_lease(tmp_path):
         pass
 
 
+async def test_reviewed_series_batch_latest_restore_and_resume(library, monkeypatch):
+    from pullbox.services.tpb import series_transfer, transfer
+
+    factory, settings = library
+    async with factory() as db:
+        await save(db, settings, book(101, 102))
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        review = await series_transfer.preview(db, settings, 1, "latest")
+        assert len(review["actions"]) == 1 and not review["blocked"]
+        assert (await series_transfer.preview(db, settings, 1, "tpbs"))["actions"]
+        with pytest.raises(ValueError, match="preview changed"):
+            await series_transfer.apply(db, settings, 1, "latest", "wrong")
+        original = transfer.retire_sources
+
+        async def interrupted(*args, **kwargs):
+            await original(*args, **kwargs)
+            raise OSError("interrupted after retirement")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(transfer, "retire_sources", interrupted)
+            with pytest.raises(OSError, match="interrupted"):
+                await series_transfer.apply(db, settings, 1, "latest", review["token"])
+        result = await series_transfer.apply(db, settings, 1, "latest", review["token"])
+        assert result["phase"] == "completed" and result["done"] == [0]
+        assert not (settings.library_root / "1.cbz").exists()
+        assert (settings.library_root / "3.cbz").exists()
+        assert not (await series_transfer.preview(db, settings, 1, "latest"))["actions"]
+        restore = await series_transfer.preview(db, settings, 1, "issues")
+        assert restore["actions"][0]["action"] == "restore"
+        await series_transfer.apply(db, settings, 1, "issues", restore["token"])
+        assert (settings.library_root / "1.cbz").exists()
+        # Reapply a previously restored individual transfer explicitly.
+        next_review = await transfer.preview(db, settings, 1, 1)
+        await transfer.stage(db, settings, 1, 1, next_review["token"])
+        await transfer.retire_sources(db, settings, next_review["token"])
+        assert not (settings.library_root / "1.cbz").exists()
+
+
 async def test_transfer_shelf_and_reader_modes_after_retirement(library):
     from pullbox.services.tpb import transfer
 

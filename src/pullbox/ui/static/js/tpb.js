@@ -47,6 +47,7 @@ function tpbShelf(sid) {
     raw:"", review:null, importOpen:false, importNotice:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
     transferReview:null, transferBusy:false,
+    seriesTransferReview:null, seriesTransferMode:"latest", seriesTransferBusy:false,
     init() { this.reload(); },
     destroy() { active = false; clearTimeout(timer); },
     async reload() {
@@ -100,6 +101,13 @@ function tpbShelf(sid) {
     actions(g) {
       this.current = g.volume; this.error = ""; this.link = ""; this.transferReview=null;
       this.$refs.actions.showModal();
+    },
+    async previewSeriesTransfer() {
+      this.seriesTransferBusy=true; this.seriesTransferReview=null; this.notice="";
+      try {
+        this.seriesTransferReview=await tpbRequest(sid+"/transfer-series/preview?mode="+this.seriesTransferMode);
+      } catch(e) { this.notice=e.message; }
+      finally { this.seriesTransferBusy=false; }
     },
     async previewTransfer(g) {
       this.transferBusy=true; this.transferReview=null; this.error="";

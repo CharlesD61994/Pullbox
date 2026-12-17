@@ -222,6 +222,20 @@ async def preview_transfer(
         raise HTTPException(409, str(exc)) from exc
 
 
+@router.get("/{sid}/transfer-series/preview")
+async def preview_series_transfer(
+    sid: int, mode: Literal["legacy", "issues", "tpbs", "latest"],
+    _user: InteractiveOperatorUser, db: DbSession, settings: Settings,
+) -> dict[str, Any]:
+    from pullbox.services.tpb.series_transfer import preview
+
+    await enabled(db)
+    try:
+        return await preview(db, settings, sid, mode)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 class Action(Strict):
     action: Literal["assemble", "find", "approve", "restore"]
     revision: int

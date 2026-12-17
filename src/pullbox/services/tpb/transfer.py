@@ -166,8 +166,8 @@ async def stage(
         raise ValueError("Conflicting transfer journal")
     if previous.get("phase") == "staged":
         return previous
-    if previous and previous.get("phase") != "prepared":
-        raise ValueError("Transfer already retired or restored")
+    if previous and previous.get("phase") not in {"prepared", "restored"}:
+        raise ValueError("Transfer already retiring or retired")
     preexisting = previous.get("preexisting", Path(review["destination"]).exists())
     await put(db, key, {"review": review, "phase": "prepared", "preexisting": preexisting})
     await db.commit()
