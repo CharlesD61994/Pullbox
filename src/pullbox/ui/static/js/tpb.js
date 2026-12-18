@@ -1,9 +1,9 @@
 /* TPB shelf. Keep draft state independent from issue polling and job updates. */
-async function tpbRequest(path, method = "GET", data) {
+async function tpbApi(path, method = "GET", data) {
   const headers = JSON.parse(document.body.getAttribute("hx-headers") || "{}");
   const form = data instanceof FormData;
   if (data && !form) headers["Content-Type"] = "application/json";
-  const response = await fetch("/api/v1/tpb/" + path, {
+  const response = await fetch("/api/v1/" + path, {
     method, headers, body: form ? data : JSON.stringify(data)
   });
   const result = await response.json();
@@ -13,6 +13,10 @@ async function tpbRequest(path, method = "GET", data) {
       (detail || "Request failed. Please reload and try again."));
   }
   return result;
+}
+
+function tpbRequest(path, method = "GET", data) {
+  return tpbApi("tpb/" + path, method, data);
 }
 
 function tpbPreferences() {
@@ -47,7 +51,8 @@ function tpbShelf(sid) {
   let generation = 0, timer, active = true;
   return {
     sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false, menu:false,
-    selected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
+    selected:[], pendingSelected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
+    searchBusy:false, actionBusy:false, manualTarget:null,
     raw:"", review:null, importOpen:false, importNotice:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
     transferReview:null, transferBusy:false,
@@ -65,14 +70,18 @@ function tpbShelf(sid) {
         this.groups = data.books.map(b => {
           const info = data.details[b.volume];
           const rows = b.issues.map((r,i) => {
-            if (r.issue_id == null) return {...r,pending_key:"pending-"+i,number:r.number || "CV "+r.comicvine_id,
+            if (r.issue_id == null) return {...r,pending_key:b.volume+"-"+i,number:r.number || "CV "+r.comicvine_id,
               series_id:r.series_id || sid,title:"Not yet catalogued",status:"Pending catalogue",kind:"issue",owned:false};
             assigned.add(r.issue_id);
             return info.invalid.includes(r.issue_id) ? {...r,title:"Mapping needs review",status:"missing"} : data.items[r.issue_id];
           });
           const owned = rows.filter(r => r.owned).length;
-          const status = info.progress != null ? "Assembling " + info.progress + "/" + rows.length :
-            info.build.status || (info.eligible ? "Ready to assemble" : "Waiting");
+          const managed = data.in_place && ["tpbs","latest"].includes(data.mode || data.default_mode);
+          const status = info.published ? "Published · CBZ" :
+            info.progress != null ? "Assembling " + info.progress + "/" + rows.length :
+            managed && info.build.file && !info.build.error && !info.build.queued ?
+              "Awaiting publication" : info.build.status || (info.eligible ? "Ready to assemble" : "Waiting");
+          if (info.published) this.expanded[b.volume] = false;
           return {...b,...info,rows,owned,status,range:rows.map(r =>
             (r.series_id !== sid ? r.series + " " : "") + "#" + r.number).join(", ")};
         });
@@ -121,17 +130,70 @@ function tpbShelf(sid) {
       } catch(e) { this.error=e.message; }
       finally { this.transferBusy=false; }
     },
+    async assembleVolume() {
+      // Resolve by the explicit modal volume, not the Alpine template scope.
+      const g = this.groups.find(item => item.volume === this.current);
+      if (!g || !g.eligible || g.build.queued) {
+        this.error = "This TPB is not eligible. Review assembly status.";
+        return;
+      }
+      await this.execute("assemble", g);
+    },
+    async searchIssues(g, positions=null) {
+      if (this.searchBusy || g.published) return;
+      this.searchBusy=true; this.notice="Preparing missing issues…"; this.manualTarget=null;
+      try {
+        const data = await tpbRequest(sid+"/prepare-issues","POST",
+          {volume:g.volume,positions,revision:this.shelf.revision});
+        const reports=[...data.notices];
+        for (const target of data.targets) {
+          const label=target.series+" #"+target.number+(target.title ? " · "+target.title : "");
+          if (target.review && !confirm("Catalogue match: "+label+". Search this individual issue?")) {
+            reports.push(label+": catalogue match not confirmed"); continue;
+          }
+          this.notice="Searching "+label+"…";
+          try {
+            const result=await tpbApi("issues/"+target.issue_id+"/download","POST");
+            reports.push(label+": "+(result.message || result.status));
+            if (["no_results","source_unavailable","no_clients"].includes(result.status))
+              this.manualTarget=target;
+          } catch(e) { reports.push(label+": "+e.message); }
+        }
+        this.notice=reports.join(" · ") || "No eligible missing issues.";
+        this.selected=[]; this.pendingSelected=[];
+        await this.reload();
+      } catch(e) { this.notice=e.message; }
+      finally { this.searchBusy=false; }
+    },
+    async searchSelected() {
+      if (this.searchBusy) return;
+      // Snapshot selected positions first: catalogue hydration can revise the map.
+      const selections=this.groups.filter(g=>!g.published).map(g=>({
+        volume:g.volume, positions:g.rows.flatMap((r,i)=>
+          !r.owned && (this.selected.map(String).includes(String(r.issue_id)) ||
+            this.pendingSelected.includes(r.pending_key)) ? [i] : [])
+      })).filter(g=>g.positions.length);
+      const reports=[];
+      for (const selection of selections) {
+        const g=this.groups.find(item=>item.volume===selection.volume);
+        if (g) { await this.searchIssues(g,selection.positions); reports.push(this.notice); }
+      }
+      this.notice=reports.join(" · ") || "Select missing issues in a TPB.";
+    },
     async execute(action,g=null,url="") {
       if (action === "approve" && !confirm("Approve this artwork for this edition? The existing local TPB may be rebuilt.")) return;
       if (action === "assemble" && (!g || g.build.file) && !confirm("Rebuild eligible local TPBs and refresh managed reader copies?")) return;
+      if (this.actionBusy) return;
+      this.actionBusy=true;
       this.error = ""; this.notice = "";
       try {
         const resp = await tpbRequest(sid + "/actions","POST",{action,revision:this.shelf.revision,
           volume:g?.volume || null,url,file:g?.cover.file || ""});
         this.notice = action === "approve" ? "Cover approved." : resp.queued + " queued";
         await this.reload();
-        if (action !== "find") this.$refs.actions.close();
+        if (!["find","find_isbn","assemble"].includes(action)) this.$refs.actions.close();
       } catch(e) { this.error = this.notice = e.message; }
+      finally { this.actionBusy=false; }
     },
     async upload(input) {
       if (!input.files.length) return;

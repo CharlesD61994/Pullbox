@@ -1761,3 +1761,51 @@ async def test_single_copy_restart_after_publication(library, point, monkeypatch
         assert not dest.exists()
         for i in (1, 2):
             assert_rebuilt(folder / f"{i}.cbz", originals[i])
+
+
+
+async def test_prepare_missing_tpb_issue_only(library):
+    from pullbox.api.v1.tpb import SearchSelection, prepare_issues
+
+    factory, settings = library
+    async with factory() as db:
+        b = await save(db, settings, book(101, 102))
+        second = await db.get(Issue, b["issues"][1]["issue_id"])
+        second.status = IssueStatus.SKIPPED
+        file = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == second.id))
+        await db.delete(file)
+        await db.commit()
+        result = await prepare_issues(1, SearchSelection(revision=1, volume=1), None, db, REQUEST)
+        assert [target["issue_id"] for target in result["targets"]] == [second.id]
+        assert not result["targets"][0]["review"]
+        assert (await db.get(Issue, b["issues"][0]["issue_id"])).status == IssueStatus.OWNED
+        result = await prepare_issues(1, SearchSelection(revision=1, volume=1, positions=[0]), None, db, REQUEST)
+        assert not result["targets"]
+        second.manual_skip = True
+        await db.commit()
+        result = await prepare_issues(1, SearchSelection(revision=1, volume=1, positions=[1]), None, db, REQUEST)
+        assert not result["targets"] and "Explicitly skipped" in result["notices"][0]
+
+
+async def test_prepare_pending_tpb_reference_hydrates_exact_identity(library, monkeypatch):
+    from pullbox.api.v1.tpb import SearchSelection, prepare_issues
+    from pullbox.services.tpb import acquisition
+
+    factory, settings = library
+    async with factory() as db:
+        await save(db, settings, book(999))
+
+        async def resolve(db, sid, ref):
+            assert sid == 1 and ref["comicvine_id"] == 999
+            issue = Issue(series_id=1, comicvine_id=999, issue_number=9,
+                          issue_type=IssueType.ISSUE, status=IssueStatus.SKIPPED)
+            db.add(issue)
+            await db.flush()
+            return issue
+
+        monkeypatch.setattr(acquisition, "resolve_pending", resolve)
+        result = await prepare_issues(1, SearchSelection(revision=1, volume=1, positions=[0]), None, db, REQUEST)
+        assert len(result["targets"]) == 1 and result["targets"][0]["review"]
+        plan = await db.get(TPBPlan, 1)
+        assert plan.books[0]["issues"][0]["comicvine_id"] == 999
+        assert plan.books[0]["issues"][0]["issue_id"] == result["targets"][0]["issue_id"]

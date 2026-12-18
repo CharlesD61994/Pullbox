@@ -31,6 +31,7 @@ from pullbox.services.tpb.maps import (
     edition_key,
     eligible,
     isbn_key,
+    hydrate_pending,
     matches,
     preferences,
     put,
@@ -172,6 +173,8 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
             build=build,
             isbn_info={"isbn": b["isbn"], "status": "ISBN supplied"} if b["isbn"] else records.get(isbn_key(sid, b), {}),
             transfers=transfers.get(b["volume"], []),
+            published=any(tr["phase"] == "retired" for tr in transfers.get(b["volume"], []))
+            and all(items.get(r["issue_id"], {}).get("tpb_owned") for r in b["issues"]),
             progress=progress.get(key),
             eligible=eligible(b, items),
             blockers=assembly_blockers(b, items),
@@ -187,6 +190,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         revision=plan.revision,
         mode=plan.mode,
         default_mode=prefs.mode,
+        in_place=prefs.in_place,
         batch=prefs.batch,
         publication=await publication_status(db, "automatic-transfer" if prefs.in_place else "publication"),
     )
@@ -266,6 +270,77 @@ async def preview_series_transfer(
         return await preview(db, settings, sid, mode)
     except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+class SearchSelection(Strict):
+    revision: int
+    volume: int
+    positions: list[int] | None = None
+
+
+@router.post("/{sid}/prepare-issues")
+async def prepare_issues(
+    sid: int, body: SearchSelection, _user: InteractiveOperatorUser,
+    db: DbSession, request: Request,
+) -> dict[str, Any]:
+    """Resolve reviewed boundary references and return missing native targets only."""
+    from pullbox.models.issue import Issue
+    from pullbox.services.search_targets import arc_issue_acquisition_filter
+    from pullbox.services.tpb.acquisition import INDIVIDUAL_TYPES, acquisition_blocker, resolve_pending
+
+    await enabled(db)
+    plan = await series_plan(db, sid)
+    if plan.revision != body.revision:
+        raise HTTPException(409, "Map changed. Reload first.")
+    book = next((b for b in plan.books if b["volume"] == body.volume), None)
+    if not book:
+        raise HTTPException(404, "TPB not found.")
+    refs = book["issues"]
+    positions = list(range(len(refs))) if body.positions is None else list(dict.fromkeys(body.positions))
+    if not positions or any(n < 0 or n >= len(refs) for n in positions):
+        raise HTTPException(422, "Select valid issues from this TPB.")
+    items = await items_for(db, plan)
+    targets, notices = [], []
+    for n in positions:
+        ref = refs[n]
+        label = ref.get("number") or f"CV {ref.get('comicvine_id')}"
+        item = items.get(ref["issue_id"])
+        pending = ref["issue_id"] is None
+        if item and item["owned"]:
+            continue
+        try:
+            if pending:
+                async with db.begin_nested():
+                    issue = await resolve_pending(db, sid, ref)
+                issue_id = issue.id
+            else:
+                if not matches(ref, item):
+                    raise ValueError("Mapping needs review")
+                issue_id = ref["issue_id"]
+                issue = await db.get(Issue, issue_id)
+            if not issue or issue.issue_type not in INDIVIDUAL_TYPES:
+                raise ValueError("Not an individual issue")
+            if issue.manual_skip:
+                raise ValueError("Explicitly skipped; remove the manual skip first")
+            if await acquisition_blocker(db, issue_id):
+                raise ValueError("Already collected or acquisition blocked")
+            allowed = await db.scalar(select(Issue.id).where(
+                Issue.id == issue_id, arc_issue_acquisition_filter()
+            ))
+            if not allowed:
+                raise ValueError("Already owned, queued, not released, or not eligible")
+            series = await db.get(Series, issue.series_id)
+            targets.append(dict(issue_id=issue_id, number=issue.effective_issue_number_text,
+                                title=issue.title, series=series.title, review=pending))
+        except Exception as exc:
+            notices.append(f"{label}: {str(exc)[:180]}")
+    # Hydrate only exact identities now present, with the normal version check.
+    refreshed = await items_for(db, plan)
+    updated = hydrate_pending(plan.books, sid, refreshed)
+    if updated != plan.books:
+        plan.books = updated
+    await commit(db, request)
+    return {"targets": targets, "notices": notices, "revision": plan.revision}
 
 
 class Action(Strict):

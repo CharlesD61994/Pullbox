@@ -39,26 +39,34 @@ async def queue(db, settings, wakeup=None) -> bool:
         return False
     try:
         await require_idle(db)
-    except ValueError:
+    except ValueError as exc:
+        if not old.get("reviews") or old.get("phase") not in {"queued", "running", "deferred"}:
+            report = {"phase": "waiting", "status": str(exc)}
+            if old != report:
+                await put(db, KEY, report)
+                await db.commit()
         if wakeup:
             asyncio.get_running_loop().call_later(30, wakeup.set)
         return False
     if old.get("phase") in {"queued", "running", "deferred"} and old.get("reviews"):
         return True
-    reviews, problems = [], []
+    reviews, problems, waiting = [], [], []
     plans = (await db.scalars(select(TPBPlan).order_by(TPBPlan.series_id))).all()
     for plan in plans:
         mode = plan.mode or prefs.mode
         review = await series_transfer.preview(db, settings, plan.series_id, mode)
         problems.extend(f"Series {plan.series_id}: {item['reason']}" for item in review["blocked"])
+        waiting.extend(f"Series {plan.series_id} TPB {item['volume']}: {item['reason']}"
+                       for item in review["waiting"])
         if review["actions"] and not review["blocked"]:
             reviews.append(review)
     if not reviews:
-        if problems or old.get("phase") == "attention":
+        if problems or waiting or old.get("phase") in {"attention", "waiting"}:
             result = (
                 {"phase": "attention", "status": problems[0], "problems": problems}
-                if problems
-                else {"phase": "completed", "status": "In-place library synchronized"}
+                if problems else
+                {"phase": "waiting", "status": waiting[0], "waiting": waiting}
+                if waiting else {"phase": "completed", "status": "In-place library synchronized"}
             )
             if old != result:
                 await put(db, KEY, result)
