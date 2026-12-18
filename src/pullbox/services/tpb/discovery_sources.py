@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import date, datetime
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 import httpx
 
@@ -66,8 +66,8 @@ class Page(HTMLParser):
             self._heading = []
         if tag == "a":
             self._link = (dict(attrs).get("href") or "", [])
-        if tag in {"p", "div", "li", "br", "h1", "h2", "td", "tr"}:
-            self.parts.append(" ")
+        if tag in {"p", "div", "li", "br", "h1", "h2", "td", "tr", "section"}:
+            self.parts.append("\n")
 
     def handle_endtag(self, tag):
         if tag in {"script", "style", "noscript"} and self._hidden:
@@ -84,13 +84,13 @@ class Page(HTMLParser):
             href, text = self._link
             self.links.append((href, " ".join(" ".join(text).split())))
             self._link = None
-        if tag in {"p", "div", "li", "h1", "h2", "td", "tr"}:
-            self.parts.append(" ")
+        if tag in {"p", "div", "li", "h1", "h2", "td", "tr", "section"}:
+            self.parts.append("\n")
 
     def handle_data(self, data):
         if self._hidden:
             return
-        self.parts.append(data)
+        self.parts.append(" ".join(data.split()))
         if self._heading is not None:
             self._heading.append(data)
         if self._link is not None:
@@ -132,11 +132,12 @@ class SearchResult:
 
 
 def trade_title(series: str, title: str) -> tuple[int, str] | None:
-    m = re.fullmatch(r"(.+?)\s+vol(?:ume)?\.?\s*0*(\d+)\s*[:\-–—]\s*(.+)",
+    m = re.fullmatch(r"(.+?)\s+vol(?:ume)?\.?\s*0*(\d+)(?:\s*[:\-–—]\s*(.+))?",
                      title.strip(), re.I)
     if not m or norm(m[1]) != norm(series):
         return None
-    number, subtitle = int(m[2]), m[3].strip()
+    number = int(m[2])
+    subtitle = m[3].strip() if m[3] else title.strip()
     if not 1 <= number <= 999999 or len(subtitle) > 230 or re.search(
         r"\b(?:deluxe|omnibus|compendium|hardcover|variant|box set|reprint|new edition|"
         r"direct market edition)\b", subtitle, re.I
@@ -209,7 +210,16 @@ def parse_product(page: Page, series: str, publisher: str, isbn: str,
         except ValueError:
             return None
     # Product text is repeated by responsive layouts; require one distinct statement.
-    matches = re.findall(r"\bCollects\s+([^.!?]{1,700})[.!?]", text[start:], re.I)
+    # Preserve structural boundaries (including <br>) when a solicitation
+    # omits its final period. A flattened description would consume the
+    # following author bio and make the explicit issue list unparseable.
+    lines_text = "\n".join(" ".join(line.split()) for line in
+                           " ".join(page.parts).split("\n"))
+    lines_start = lines_text.find(title)
+    if lines_start >= 0:
+        lines_text = lines_text[lines_start:]
+    matches = re.findall(r"\bCollects[ \t]+([^.!?\n]{1,700})(?=[.!?\n]|$)",
+                         lines_text, re.I)
     lines = list(dict.fromkeys(" ".join(m.split()) for m in matches))
     # Related recommendations generally have no descriptive text. If they do, do
     # not silently select a possibly unrelated contents statement.
@@ -235,7 +245,7 @@ def related_isbns(page: Page, series: str) -> list[str]:
     return codes
 
 
-async def read(client: httpx.AsyncClient, url: str) -> str:
+async def _read(client: httpx.AsyncClient, url: str) -> str:
     """Fixed destinations, HTTPS only, limited redirects, throttling and response size."""
     for _ in range(4):
         u = httpx.URL(url)
@@ -265,6 +275,14 @@ async def read(client: httpx.AsyncClient, url: str) -> str:
                     raise ValueError("Catalog response too large")
             return data.decode(response.encoding or "utf-8", errors="replace")
     raise ValueError("Too many catalog redirects")
+
+
+async def read(client: httpx.AsyncClient, url: str) -> str:
+    # HTTPX's timeout is per socket operation, not a whole document deadline.
+    try:
+        return await asyncio.wait_for(_read(client, url), timeout=9)
+    except TimeoutError as exc:
+        raise ValueError("Catalog request timed out") from exc
 
 
 def wiki_hints(obj: dict, series: str, year: int | None) -> tuple[list[str], bool]:
@@ -325,6 +343,20 @@ async def search(series: str, publisher: str, year: int | None,
             except (ValueError, httpx.HTTPError, KeyError, TypeError):
                 notices.append("Wikipedia unavailable")
                 break
+        # The MediaWiki API can be blocked while the ordinary article is
+        # accessible. Use the actual article heading to preserve exact run matching.
+        if not hints or not identified:
+            try:
+                article = await read(client, "https://en.wikipedia.org/wiki/" +
+                                     quote(series.replace(" ", "_"), safe=""))
+                page = Page(article)
+                codes, tied = wiki_hints({"parse": {
+                    "title": next(iter(page.headings), ""), "text": article}}, series, year)
+                hints.extend(codes)
+                identified |= tied
+                succeeded |= bool(codes or tied)
+            except (ValueError, httpx.HTTPError, KeyError, TypeError):
+                notices.append("Wikipedia article fallback unavailable")
         try:
             obj = json.loads(await read(client, "https://openlibrary.org/search.json?" + urlencode(
                 {"title": series, "fields": "title,isbn", "limit": 35, "lang": "en"})))
@@ -343,6 +375,9 @@ async def search(series: str, publisher: str, year: int | None,
                 continue
             visited.add(code)
             for host in ("prhcomics.com", "www.penguinrandomhouseretail.com"):
+                if time.monotonic() >= deadline:
+                    notices.append("Catalog search time limit reached")
+                    break
                 url = f"https://{host}/book/?isbn={code}"
                 try:
                     page = Page(await read(client, url))
@@ -350,13 +385,20 @@ async def search(series: str, publisher: str, year: int | None,
                     if product:
                         products.append(product)
                         succeeded = True
+                    # A related-edition link often points to the hardcover
+                    # only; inspect that product for its paperback sibling.
+                    # Such pages are hints, never accepted as paperback evidence.
+                    if any(trade_title(series, h) for h in page.headings):
                         more = [c for c in related_isbns(page, series) if c not in visited]
-                        pending = list(dict.fromkeys(more + pending))[:MAX_HINTS]
-                        # Check the second distributor view too: materially conflicting
-                        # statements are left for review rather than silently choosing.
+                        pending = list(dict.fromkeys(pending + more))[:MAX_HINTS]
+                    # Check both distributor views for conflicting contents.
                 except (ValueError, httpx.HTTPError, KeyError, TypeError):
                     if "Publisher catalog unavailable or rate limited" not in notices:
                         notices.append("Publisher catalog unavailable or rate limited")
         if pending:
             notices.append("Catalog search limit reached; additional editions may require review")
+        if not hints:
+            notices.append("No matching ISBNs found in public bibliographic sources")
+        elif not products:
+            notices.append(f"No matching publisher paperback found among {len(visited)} ISBN(s) checked")
     return SearchResult(products, identified, list(dict.fromkeys(notices)), succeeded)

@@ -2094,3 +2094,50 @@ async def test_auto_discovery_pending_issues_and_preserves_existing(library):
         removed = await discovery.apply(db, 1, series, "DC Comics",
             src.SearchResult([product], True, [], True), {1}, report, settings.data_dir)
         assert removed["added"] == 0
+
+
+async def test_discovery_green_lantern_without_imported_map(monkeypatch):
+    """Publisher listings with missing punctuation and an untitled future TPB.
+    Related titles may expose only the hardcover, which links to the paperback.
+    """
+    import json
+    from pullbox.services.tpb import discovery_sources as src
+
+    series = "Absolute Green Lantern"
+    editions = [
+        ("9781799505556", 1, ": Without Fear", "Absolute Green Lantern #1-6.", 2025),
+        ("9781799508410", 2, ": Sojourner", "issues #7–12", 2026),
+        ("9781799509967", 3, ": Anomalies", "Absolute Green Lantern #13–17.", 2026),
+        ("9781799515982", 4, "", "Absolute Green Lantern #18-24.", 2027),
+    ]
+    hardcover = "9781799515999"
+    pages = {}
+    for code, volume, subtitle, contents, year in editions:
+        pages[code] = f"""<h1>{series} Vol. {volume}{subtitle}</h1><div>Paperback</div>
+            <div>DC Comics</div><div>On sale Jun 01, {year} | 176 Pages | {code}</div>
+            <p>Synopsis.<br>Collects <i>{contents}</i><br>Author biography.</p>
+            <a href='/book/?isbn={hardcover}'>{series} Vol. 4</a>"""
+    pages[hardcover] = pages[editions[-1][0]].replace("Paperback", "Hardcover").replace(
+        editions[-1][0], hardcover) + f"<a href='/book/?isbn={editions[-1][0]}'>{series} Vol. 4</a>"
+
+    async def read(_client, url):
+        if "/w/api.php" in url:
+            return json.dumps({"parse": {"title": series, "text":
+                "<p>Comic book. Publication date April 2025</p><h2>Collected editions</h2>" +
+                " ".join(e[0] for e in editions[:3])}})
+        if "openlibrary.org" in url:
+            return '{"docs":[]}'
+        if "isbn=" in url:
+            return pages[url.split("isbn=")[-1]]
+        raise AssertionError(url)
+
+    monkeypatch.setattr(src, "read", read)
+    result = await src.search(series, "DC Comics", 2025, [])
+    unique = {p.volume: p for p in result.products}
+    assert result.run_identified
+    assert sorted(unique) == [1, 2, 3, 4]
+    assert [p.segments[0].numbers for p in sorted(unique.values(), key=lambda p: p.volume)] == [
+        tuple(range(1, 7)), tuple(range(7, 13)), tuple(range(13, 18)), tuple(range(18, 25))]
+    assert unique[4].title == "Absolute Green Lantern Vol. 4"
+    assert unique[4].isbn == editions[-1][0]
+    assert hardcover not in {p.isbn for p in result.products}

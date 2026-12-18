@@ -49,9 +49,11 @@ def select_target(rows, records, automatic: bool, now: float) -> int | None:
     """Explicit requests first. Daily checks oldest first; new series are due immediately."""
     for sid, monitored in rows:
         record = records.get(sid, {})
-        if record.get("phase") in {"queued", "running"} and (
-            record.get("manual") or (automatic and monitored)
-        ):
+        if record.get("phase") in {"queued", "running"} and record.get("manual"):
+            return sid
+    for sid, monitored in rows:
+        record = records.get(sid, {})
+        if record.get("phase") in {"queued", "running"} and automatic and monitored:
             return sid
     if not automatic:
         return None
