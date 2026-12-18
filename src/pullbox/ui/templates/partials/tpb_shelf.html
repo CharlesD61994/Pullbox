@@ -94,6 +94,9 @@
             </template>
             <small class="warn" x-show="g.missing_extras" x-text="'Missing extras: '+g.missing_extras"></small>
             <small class="warn" x-show="!g.eligible" x-text="g.blockers.length+' assembly blocker(s) · see actions'"></small>
+            <div class="tp-bar" x-show="g.confidence === 'estimated'">
+              <button type="button" @click="edit(g.volume)">Review boundaries</button>
+            </div>
             <div class="tp-bar" x-show="!g.published && g.eligible">
               <button type="button" class="tp-main" :aria-label="(g.build.file ? 'Rebuild' : 'Assemble')+' TPB '+g.volume" :disabled="!!(actionBusy || !g.eligible || g.build.queued || g.progress != null)" @click="assembleVolume(g.volume)"
                 x-text="g.build.queued || g.progress != null ? 'Assembling…' : g.build.file ? 'Rebuild' : 'Assemble'"></button>

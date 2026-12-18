@@ -1,6 +1,7 @@
 """Bounded public catalog discovery; ISBN search results are hints, never proof.
 
-Only a matching publisher/distributor paperback product page establishes contents.
+Publisher/distributor paperback pages verify contents. An exact-run structured
+Wikipedia table can supply review-only candidates when verification fails.
 No AI service, scraping of search engines, credentials, or arbitrary URL fetching.
 """
 
@@ -19,7 +20,7 @@ import httpx
 
 
 HOSTS = {"en.wikipedia.org", "openlibrary.org", "prhcomics.com",
-         "www.penguinrandomhouseretail.com"}
+         "www.penguinrandomhouseretail.com", "prhinternationalsales.com"}
 MAX_PAGE = 5 * 1024 * 1024
 MAX_PRODUCTS = 24
 MAX_HINTS = 80
@@ -50,6 +51,8 @@ class Page(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
         self.headings: list[str] = []
+        self.heading_offsets: list[tuple[str, int]] = []
+        self._heading_start = 0
         self.links: list[tuple[str, str]] = []
         self._hidden = 0
         self._heading: list[str] | None = None
@@ -58,19 +61,20 @@ class Page(HTMLParser):
         self.close()
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"script", "style", "noscript"}:
+        if tag in {"head", "title", "script", "style", "noscript"}:
             self._hidden += 1
         if self._hidden:
             return
         if tag == "h1":
             self._heading = []
+            self._heading_start = len(self.parts)
         if tag == "a":
             self._link = (dict(attrs).get("href") or "", [])
         if tag in {"p", "div", "li", "br", "h1", "h2", "td", "tr", "section"}:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in {"script", "style", "noscript"} and self._hidden:
+        if tag in {"head", "title", "script", "style", "noscript"} and self._hidden:
             self._hidden -= 1
             return
         if self._hidden:
@@ -79,6 +83,7 @@ class Page(HTMLParser):
             title = " ".join(" ".join(self._heading).split())
             if title:
                 self.headings.append(title)
+                self.heading_offsets.append((title, self._heading_start))
             self._heading = None
         if tag == "a" and self._link is not None:
             href, text = self._link
@@ -117,10 +122,11 @@ class Product:
     content: str
     segments: tuple[Segment, ...]
     source: str
+    official: bool = True
 
     @property
     def cover(self) -> str:
-        return f"https://images.penguinrandomhouse.com/cover/{self.isbn}"
+        return f"https://images.penguinrandomhouse.com/cover/{self.isbn}" if self.official else ""
 
 
 @dataclass
@@ -181,14 +187,15 @@ def publisher_match(a: str, b: str) -> bool:
 
 def parse_product(page: Page, series: str, publisher: str, isbn: str,
                   source: str) -> Product | None:
-    title = next((h for h in page.headings if trade_title(series, h)), "")
-    parsed = trade_title(series, title)
-    if not parsed:
+    heading = next(((h, i) for h, i in page.heading_offsets if trade_title(series, h)), None)
+    if heading is None:
         return None
-    # Restrict edition evidence to the first product header, not recommendations.
-    text = page.text
-    start = text.find(title)
-    header = text[start:start + 1400]
+    title, start = heading
+    parsed = trade_title(series, title)
+    # The HTML <title>, breadcrumbs and menus can repeat the product title well
+    # before the actual H1. Anchor on its *structural* position, not text.find().
+    body = page.parts[start:]
+    header = " ".join(" ".join(body).split())[:1400]
     m = re.search(r"\b(Paperback|Hardcover|Hardback|Trade Paperback|Softcover|Ebook)\b"
                   r"(.{0,500}?)\b(?:On sale|Published on|Available on)\s+"
                   r"([A-Za-z]{3,9}\s+\d{1,2},\s+\d{4})\s*\|[^|]{0,80}\|\s*(97[89]\d{10})\b",
@@ -214,10 +221,7 @@ def parse_product(page: Page, series: str, publisher: str, isbn: str,
     # omits its final period. A flattened description would consume the
     # following author bio and make the explicit issue list unparseable.
     lines_text = "\n".join(" ".join(line.split()) for line in
-                           " ".join(page.parts).split("\n"))
-    lines_start = lines_text.find(title)
-    if lines_start >= 0:
-        lines_text = lines_text[lines_start:]
+                           " ".join(body).split("\n"))
     matches = re.findall(r"\bCollects[ \t]+([^.!?\n]{1,700})(?=[.!?\n]|$)",
                          lines_text, re.I)
     lines = list(dict.fromkeys(" ".join(m.split()) for m in matches))
@@ -267,6 +271,8 @@ async def _read(client: httpx.AsyncClient, url: str) -> str:
             if response.is_redirect:
                 url = str(u.join(response.headers["location"]))
                 continue
+            if response.status_code == 403:
+                _cooldown[host] = time.monotonic() + 900
             response.raise_for_status()
             data = bytearray()
             async for chunk in response.aiter_bytes(65536):
@@ -312,6 +318,144 @@ def wiki_hints(obj: dict, series: str, year: int | None) -> tuple[list[str], boo
     return list(reversed(isbn_codes(text)))[:MAX_HINTS], identified
 
 
+class WikiTables(HTMLParser):
+    """Small bounded HTML table reader, preserving rowspan/colspan and footnotes."""
+    def __init__(self, html: str):
+        super().__init__(convert_charrefs=True)
+        self.tables = []
+        self.depth = 0
+        self.rows = None
+        self.row = None
+        self.cell = None
+        self.skip = 0
+        self.feed(html)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.depth += 1
+            if self.depth == 1:
+                self.rows = []
+            return
+        if self.depth != 1:
+            return
+        if tag == "tr":
+            self.row = []
+        elif tag in {"td", "th"} and self.row is not None:
+            attrs = dict(attrs)
+            def span(name, limit):
+                value = attrs.get(name) or "1"
+                return max(1, min(int(value), limit)) if value.isdecimal() else 1
+            self.cell = (span("rowspan", 50), span("colspan", 20), [])
+        elif tag in {"sup", "script", "style"}:
+            self.skip += 1
+        elif tag == "br" and self.cell is not None:
+            self.cell[2].append(" ")
+
+    def handle_endtag(self, tag):
+        if tag == "table":
+            if self.depth == 1 and self.rows and len(self.tables) < 100:
+                self.tables.append(self.rows)
+            self.depth = max(0, self.depth - 1)
+            return
+        if self.depth != 1:
+            return
+        if tag in {"sup", "script", "style"}:
+            self.skip = max(0, self.skip - 1)
+        elif tag in {"td", "th"} and self.cell is not None and self.row is not None:
+            rs, cs, parts = self.cell
+            self.row.append((rs, cs, " ".join("".join(parts).split())))
+            self.cell = None
+        elif tag == "tr" and self.rows is not None and self.row is not None:
+            if len(self.rows) < 500:
+                self.rows.append(self.row)
+            self.row = None
+
+    def handle_data(self, data):
+        if self.depth == 1 and self.cell is not None and not self.skip:
+            self.cell[2].append(data)
+
+
+def expand_rows(rows):
+    """Expand merged cells; do not shift a paperback ISBN into a hardcover row."""
+    carried = {}
+    for row in rows:
+        values = {i: value for i, (n, value) in carried.items()}
+        carried = {i: (n - 1, value) for i, (n, value) in carried.items() if n > 1}
+        col = 0
+        for rs, cs, value in row:
+            while col in values:
+                col += 1
+            if col + cs > 32:
+                break
+            for i in range(col, col + cs):
+                values[i] = value
+                if rs > 1:
+                    carried[i] = (rs - 1, value)
+            col += cs
+        yield [values.get(i, "") for i in range(max(values, default=-1) + 1)]
+
+
+def wiki_products(obj: dict, series: str, publisher: str, year: int | None) -> list[Product]:
+    """Strict structured fallback. No estimated ranges, hardcover or unknown edition."""
+    _, identified = wiki_hints(obj, series, year)
+    if not identified:
+        return []
+    parsed = obj.get("parse", {})
+    html = parsed.get("text", "")
+    # Verify publisher belongs to the exact run, rather than an unrelated table.
+    lead = norm(Page(html).text[:3500])
+    pub = norm(publisher).removesuffix(" comics")
+    if not pub or not re.search(r"\b" + re.escape(pub) + r"\b", lead):
+        return []
+    source = "https://en.wikipedia.org/wiki/" + quote(str(parsed["title"]).replace(" ", "_"), safe="")
+    results = []
+    for table in WikiTables(html).tables:
+        cols = None
+        for row in expand_rows(table):
+            labels = ["#" if c.strip() == "#" else norm(c) for c in row]
+            if cols is None:
+                keys = [
+                    {"#", "no", "number", "vol", "volume"},
+                    {"title", "collection", "volume title"},
+                    {"material collected", "collected material", "contents", "issues collected"},
+                    {"format", "edition", "binding"},
+                    {"released", "release date", "publication date", "published"},
+                    {"isbn", "isbn 13"},
+                ]
+                # A recognized collected-edition header must identify every column.
+                if all(any(c in names for c in labels) for names in keys):
+                    indexes = [next(i for i, c in enumerate(labels) if c in names) for names in keys]
+                    if len(set(indexes)) == len(keys):
+                        cols = indexes
+                continue
+            if max(cols) >= len(row):
+                continue
+            volume, title, content, fmt, released, isbn = (row[i] for i in cols)
+            if not volume.isdecimal() or not 1 <= int(volume) <= 999999 or not title or len(title) > 230:
+                continue
+            if norm(fmt) not in {"tpb", "trade paperback", "paperback", "softcover"}:
+                continue
+            if re.search(r"\b(?:deluxe|omnibus|compendium|variant|box set|new edition)\b", title, re.I):
+                continue
+            codes = isbn_codes(isbn)
+            segments = parse_contents(series, content)
+            if len(codes) != 1 or not segments or not any(norm(seg.series) == norm(series) for seg in segments):
+                continue
+            pubdate = None
+            for pattern in ("%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y", "%Y-%m-%d"):
+                try:
+                    pubdate = datetime.strptime(released.strip(), pattern).date()
+                    break
+                except ValueError:
+                    pass
+            if pubdate is None or (year is not None and pubdate.year < year):
+                continue
+            results.append(Product(int(volume), title, codes[0], publisher, pubdate,
+                                   content, segments, source, official=False))
+    return list(dict.fromkeys(results))
+
+
 async def search(series: str, publisher: str, year: int | None,
                  known: list[str]) -> SearchResult:
     """Wikipedia/Open Library seed ISBNs; PRH confirms cataloged products.
@@ -323,6 +467,7 @@ async def search(series: str, publisher: str, year: int | None,
     hints = known[:2]
     notices: list[str] = []
     products: list[Product] = []
+    fallback: list[Product] = []
     identified = False
     succeeded = False
     deadline = time.monotonic() + 110
@@ -336,6 +481,7 @@ async def search(series: str, publisher: str, year: int | None,
                      "format": "json", "formatversion": 2})))
                 codes, tied = wiki_hints(obj, series, year)
                 hints.extend(codes)
+                fallback.extend(wiki_products(obj, series, publisher, year))
                 identified |= tied
                 succeeded |= "parse" in obj
                 if codes or tied:
@@ -350,8 +496,9 @@ async def search(series: str, publisher: str, year: int | None,
                 article = await read(client, "https://en.wikipedia.org/wiki/" +
                                      quote(series.replace(" ", "_"), safe=""))
                 page = Page(article)
-                codes, tied = wiki_hints({"parse": {
-                    "title": next(iter(page.headings), ""), "text": article}}, series, year)
+                obj = {"parse": {"title": next(iter(page.headings), ""), "text": article}}
+                codes, tied = wiki_hints(obj, series, year)
+                fallback.extend(wiki_products(obj, series, publisher, year))
                 hints.extend(codes)
                 identified |= tied
                 succeeded |= bool(codes or tied)
@@ -367,14 +514,16 @@ async def search(series: str, publisher: str, year: int | None,
         except (ValueError, httpx.HTTPError, KeyError, TypeError):
             notices.append("Open Library unavailable")
         # Prioritize established editions and new related links over stale ISBNs.
-        pending = list(dict.fromkeys(hints + known[2:]))[:MAX_HINTS]
+        pending = list(dict.fromkeys([p.isbn for p in reversed(fallback)] + hints + known[2:]))[:MAX_HINTS]
         visited: set[str] = set()
         while pending and len(visited) < MAX_PRODUCTS and time.monotonic() < deadline:
             code = pending.pop(0)
             if code in visited:
                 continue
             visited.add(code)
-            for host in ("prhcomics.com", "www.penguinrandomhouseretail.com"):
+            for host in ("prhcomics.com", "www.penguinrandomhouseretail.com", "prhinternationalsales.com"):
+                if host == "prhinternationalsales.com" and any(p.isbn == code and p.segments for p in products):
+                    continue
                 if time.monotonic() >= deadline:
                     notices.append("Catalog search time limit reached")
                     break
@@ -392,13 +541,21 @@ async def search(series: str, publisher: str, year: int | None,
                         more = [c for c in related_isbns(page, series) if c not in visited]
                         pending = list(dict.fromkeys(pending + more))[:MAX_HINTS]
                     # Check both distributor views for conflicting contents.
-                except (ValueError, httpx.HTTPError, KeyError, TypeError):
-                    if "Publisher catalog unavailable or rate limited" not in notices:
-                        notices.append("Publisher catalog unavailable or rate limited")
+                except (ValueError, httpx.HTTPError, KeyError, TypeError) as exc:
+                    reason = (f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError)
+                              else str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+                    notices.append(f"{host}: {reason[:100]}")
         if pending:
             notices.append("Catalog search limit reached; additional editions may require review")
         if not hints:
             notices.append("No matching ISBNs found in public bibliographic sources")
         elif not products:
             notices.append(f"No matching publisher paperback found among {len(visited)} ISBN(s) checked")
+        # Prefer the official data. A table row only fills a missing volume; it
+        # cannot override an official disagreement or a partially parsed listing.
+        verified_volumes = {p.volume for p in products}
+        proposed = [p for p in fallback if p.volume not in verified_volumes]
+        if proposed:
+            products.extend(proposed)
+            notices.append("Collected-edition table used as review-only fallback; confirm before assembly")
     return SearchResult(products, identified, list(dict.fromkeys(notices)), succeeded)

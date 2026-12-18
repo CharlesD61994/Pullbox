@@ -166,12 +166,14 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
             continue
         try:
             refs = await references(db, sid, series.title, p)
+            verified = p.official and anchored
+            source_type = "Publisher/distributor paperback catalog" if p.official else "Community collected-edition table"
             b = Book(volume=volume, title=p.title, isbn=p.isbn, publisher=publisher,
                      published=p.published, publisher_cover=p.cover,
-                     confidence="verified" if anchored else "estimated",
-                     evidence=(f"Publisher/distributor paperback catalog: {p.source}; "
-                               f"contents: {p.content}. " + ("Series run matched." if anchored else
-                               "Series run not independently confirmed; review before assembly.")),
+                     confidence="verified" if verified else "estimated",
+                     evidence=(f"{source_type}: {p.source}; "
+                               f"contents: {p.content}. " + ("Series run matched." if verified else
+                               "Review before assembly; official edition or series run not confirmed.")),
                      issues=refs)
             items = await catalog(db, sid, refs, data_dir=data_dir)
             book = resolve(Draft(books=[b]), sid, items)[0]
@@ -196,7 +198,7 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
         seen.add(volume)
         total += len(book["issues"])
         if book["confidence"] == "estimated":
-            notices.append(f"TPB {volume}: confirm the series run before assembly")
+            notices.append(f"TPB {volume}: confirm the collected issues before assembly")
     if additions:
         if plan is None:
             plan = TPBPlan(series_id=sid, revision=0, mode=None, books=[])

@@ -2141,3 +2141,102 @@ async def test_discovery_green_lantern_without_imported_map(monkeypatch):
     assert unique[4].title == "Absolute Green Lantern Vol. 4"
     assert unique[4].isbn == editions[-1][0]
     assert hardcover not in {p.isbn for p in result.products}
+
+
+async def test_discovery_falls_back_to_exact_wiki_table_when_catalogs_blocked(monkeypatch):
+    import json
+    import httpx
+    from pullbox.services.tpb import discovery_sources as src
+
+    # Real-world shape: common columns span the HC and paperback rows.
+    series = "Absolute Green Lantern"
+    html = """<p>DC Comics comic book. Publication date April 2, 2025</p>
+        <h2>Collected editions</h2><table><tr><th>#</th><th>Title</th>
+        <th>Material collected</th><th>Format</th><th>Pages</th><th>Released</th>
+        <th>ISBN</th></tr>
+        <tr><td rowspan="2">1</td><td rowspan="2">Without Fear</td>
+        <td rowspan="2"><i>Absolute Green Lantern</i> #1–6</td>
+        <td>HC</td><td rowspan="2">176</td><td rowspan="2">December 9, 2025</td>
+        <td>978-1799505549</td></tr><tr><td>TPB</td><td>978-1799505556<sup>[1]</sup></td></tr>
+        <tr><td rowspan="2">2</td><td rowspan="2">Sojourner</td>
+        <td rowspan="2">Absolute Green Lantern #7–12</td><td>HC</td>
+        <td rowspan="2">176</td><td rowspan="2">June 9, 2026</td><td>978-1799508403</td></tr>
+        <tr><td>TPB</td><td>978-1799508410</td></tr>
+        <tr><td>4</td><td>Future collection</td><td>Absolute Green Lantern #18–24</td>
+        <td>TPB</td><td>176</td><td>June 1, 2027</td><td>978-1799515982</td></tr>
+        <tr><td>5</td><td>Uncertain collection</td><td>Material from Absolute Green Lantern #25</td>
+        <td>TPB</td><td>176</td><td>June 1, 2028</td><td>978-1799509967</td></tr>
+        </table>"""
+    obj = {"parse": {"title": series, "text": html}}
+    products = src.wiki_products(obj, series, "DC Comics", 2025)
+    assert [(p.volume, p.isbn) for p in products] == [
+        (1, "9781799505556"), (2, "9781799508410"), (4, "9781799515982")]
+    assert not src.wiki_products(obj, series, "Marvel", 2025)
+    assert not src.wiki_products(obj, series, "DC Comics", 2024)
+    assert all(not p.official and not p.cover for p in products)
+
+    async def read(_client, url):
+        if "/w/api.php" in url:
+            return json.dumps(obj)
+        if "openlibrary.org" in url:
+            return '{"docs":[]}'
+        request = httpx.Request("GET", url)
+        response = httpx.Response(403, request=request)
+        response.raise_for_status()
+
+    monkeypatch.setattr(src, "read", read)
+    result = await src.search(series, "DC Comics", 2025, [])
+    assert result.run_identified and result.succeeded
+    assert {p.volume for p in result.products} == {1, 2, 4}
+    assert all(not p.official for p in result.products)
+    assert any("HTTP 403" in n for n in result.notices)
+    assert any("review-only" in n for n in result.notices)
+
+
+
+def test_discovery_anchors_to_actual_product_heading():
+    from pullbox.services.tpb import discovery_sources as src
+
+    title = "Absolute Green Lantern Vol. 1: Without Fear"
+    code = "9781799505556"
+    # Reproduces the observed flattened header from the live user container,
+    # including dual-currency price and a long navigation before the true H1.
+    html = f"""<html><head><title>{title} | PRH Comics</title></head>
+        <body><nav>{title} {'Menu ' * 500}</nav><h1>{title}</h1>
+        <div>Part of Absolute Universe</div><div>Author Al Ewing</div>
+        <div>Illustrated by Jahnoy Lindsay Add to Pull List Added to Pull List</div>
+        <div>Paperback $ 17.99 US | $ 23.99 CAN DC Comics
+        6.58"W x 10.2"H x 0.3"D (16.7 x 25.9 x 0.8 cm) |
+        10 oz (272 g) | 44 per carton On sale Dec 09, 2025 | 176 Pages | {code}</div>
+        <div>Rated T+ FOC Sep 8, 2025 | Catalog August 2025 Sales rights: World</div>
+        <div>About Creators Rights</div><p>Collects <i>Absolute Green Lantern</i> #1-6.</p>
+        </body></html>"""
+    page = src.Page(html)
+    result = src.parse_product(page, "Absolute Green Lantern", "DC Comics", code,
+                               "https://prhcomics.com/book/?isbn=" + code)
+    assert result and result.title == "Without Fear" and result.official
+    assert result.segments[0].numbers == tuple(range(1, 7))
+    assert not src.parse_product(src.Page(html.replace("Paperback", "Hardcover")), 
+                                 "Absolute Green Lantern", "DC Comics", code, "")
+
+
+
+async def test_discovery_community_fallback_cannot_assemble_without_review(library):
+    from datetime import date
+    from pullbox.services.tpb import discovery, discovery_sources as src
+
+    factory, settings = library
+    p = src.Product(1, "Candidate", "9781799505556", "DC Comics", date(2027, 1, 1),
+                    "Series 1 #1", (src.Segment("Series 1", (1,)),),
+                    "https://en.wikipedia.org/wiki/Series_1", official=False)
+    async with factory() as db:
+        series = await db.get(Series, 1)
+        report = await discovery.apply(db, 1, series, "DC Comics",
+            src.SearchResult([p], True, [], True), set(), {}, settings.data_dir)
+        await db.commit()
+        assert report["added"] == 1
+        data = await shelf(1, None, db)
+        assert data["books"][0]["confidence"] == "estimated"
+        assert not data["details"][1]["eligible"]
+        assert any("Boundaries require confirmation" in reason
+                   for reason in data["details"][1]["blockers"])
