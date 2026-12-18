@@ -7,6 +7,8 @@
     <p>Build local collections from owned issues. In-place publication is optional and runs in the background when the library is idle.</p>
     <div class="tp-stack" x-show="ready" x-cloak>
       {{ check("enabled","Enable TPB assembly") }}
+      {{ check("discover_boundaries","Automatically discover TPB boundaries") }}
+      <small>Checks monitored comic series in the background when added and daily. New cataloged TPBs appear even before all issues arrive. Existing boundaries and library files are not changed by discovery. Assembly and publication follow the separate options below.</small>
       {{ check("automatic","Automatically assemble eligible TPBs") }}
       {{ check("discover","Automatically find official TPB covers") }}
       {{ check("apply","Apply verified covers during assembly") }}
