@@ -14,9 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
 from pullbox.api.deps import DbSession, InteractiveOperatorUser, Settings
-from pullbox.models.series import Series
+from pullbox.models.series import Series, SeriesType
 from pullbox.models.tpb import TPBPlan, TPBState
-from pullbox.services.tpb import covers
+from pullbox.services.tpb import covers, discovery
 from pullbox.services.tpb.archive import safe
 from pullbox.services.tpb.covers import VERIFIED
 from pullbox.services.tpb.maps import (
@@ -195,8 +195,25 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         default_mode=prefs.mode,
         in_place=prefs.in_place,
         batch=prefs.batch,
+        discovery=await state(db, discovery.key(sid)),
         publication=await publication_status(db, "automatic-transfer" if prefs.in_place else "publication", sid),
     )
+
+
+@router.post("/{sid}/discover")
+async def discover_boundaries(
+    sid: int, _user: InteractiveOperatorUser, db: DbSession, request: Request
+) -> dict[str, Any]:
+    """Queue a manual catalog check independently of automatic discovery."""
+    await enabled(db)
+    series = await db.get(Series, sid)
+    if not series:
+        raise HTTPException(404, "Series not found.")
+    if series.series_type != SeriesType.STANDARD:
+        raise HTTPException(422, "TPB discovery is available for standard comic series.")
+    result = await discovery.enqueue(db, sid)
+    await commit(db, request)
+    return result
 
 
 @router.post("/{sid}/boundaries")

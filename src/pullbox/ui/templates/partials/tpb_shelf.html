@@ -26,7 +26,13 @@
   </div>
   <div class="tp-bar">
     <button @click="edit(undefined,true)">Import series JSON</button>
+    <button :disabled="discoveryBusy || ['queued','running'].includes(shelf.discovery?.phase)" @click="discoverTPBs()" x-text="['queued','running'].includes(shelf.discovery?.phase) ? 'Discovering TPBs…' : 'Discover TPBs now'"></button>
   </div>
+  <p role="status" x-show="shelf.discovery?.status" :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
+  <details x-show="shelf.discovery?.notices?.length">
+    <summary>TPB discovery review</summary>
+    <template x-for="(message,i) in (shelf.discovery?.notices || [])" :key="i"><p class="warn" x-text="message"></p></template>
+  </details>
   <div class="tp-bar" x-show="menu">
     <button @click="classic=!classic" x-text="classic ? 'Grouped issues' : 'All issues'"></button>
     <button @click="reload()" class="tp-icon" aria-label="Refresh TPBs">{{ icon('M20 11a8 8 0 1 0-2 6M20 4v7h-7') }}</button>
