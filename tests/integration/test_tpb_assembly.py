@@ -1990,3 +1990,107 @@ async def test_referenced_tpb_refuses_legacy_unindexed_build(library):
             await transfer.preview(db, settings, 1, 1)
         assert (settings.library_root / "1.cbz").exists()
         assert (settings.library_root / "2.cbz").exists()
+
+
+def test_boundary_discovery_catalog_parsing():
+    from pullbox.services.tpb import discovery_sources as src
+
+    isbn = "9781799516101"
+    html = f"""<h1>Absolute Superman Vol. 4: Get Brainiac</h1>
+    <div>Author Jason Aaron</div><div>Paperback</div><div>DC Comics</div>
+    <div>On sale May 04, 2027 | 152 Pages | {isbn}</div>
+    <p>Collects Absolute Superman #22–26.</p>
+    <script>Collects fake #1–900.</script>
+    <a href='/book/?isbn=9781799508939'>Absolute Superman Vol. 3: The Neverending Begins</a>"""
+    page = src.Page(html)
+    p = src.parse_product(page, "Absolute Superman", "DC Comics", isbn, "https://prhcomics.com")
+    assert p and p.volume == 4 and p.segments[0].numbers == (22, 23, 24, 25, 26)
+    assert p.title == "Get Brainiac" and p.published.isoformat() == "2027-05-04"
+    assert src.related_isbns(page, "Absolute Superman") == ["9781799508939"]
+    assert src.parse_product(page, "Superman", "DC Comics", isbn, "") is None
+    assert src.parse_product(src.Page(html.replace("Paperback", "Hardcover")),
+                             "Absolute Superman", "DC Comics", isbn, "") is None
+    assert src.parse_product(page, "Absolute Superman", "Marvel", isbn, "") is None
+    assert src.parse_contents("Absolute Superman", "issues #7–14")[0].numbers == tuple(range(7, 15))
+    assert src.parse_contents("Absolute Superman", "Absolute Superman #1–4 and Special #1")[1].series == "Special"
+    assert not src.parse_contents("Absolute Superman", "material from Absolute Superman #1")
+    assert not src.parse_contents("Absolute Superman", "Absolute Superman #1–4 and bonus material")
+    assert not src.parse_contents("Absolute Superman", "Absolute Superman #1–4, #4")
+    codes, matched = src.wiki_hints({"parse": {"title": "Absolute Superman", "text":
+        f"<p>Ongoing comic book series. Publication date November 6, 2024.</p><p>ISBN {isbn}</p>"}},
+        "Absolute Superman", 2024)
+    assert matched and codes == [isbn]
+    assert not src.wiki_hints({"parse": {"title": "Superman", "text": "comic book 2024"}},
+                              "Absolute Superman", 2024)[1]
+
+
+def test_boundary_discovery_scheduler():
+    from pullbox.services.tpb.discovery import select_target
+
+    rows = [(1, True), (2, True), (3, False)]
+    status = {1: {"next": 100}, 3: {"phase": "queued", "manual": True}}
+    assert select_target(rows, status, False, 0) == 3
+    del status[3]
+    assert select_target(rows, status, False, 0) is None
+    assert select_target(rows, status, True, 99) == 2
+    status[2] = {"next": 100}
+    assert select_target(rows, status, True, 99) is None
+    assert select_target(rows, status, True, 100) == 1
+    status[1] = {"phase": "running", "manual": False}
+    assert select_target(rows, status, False, 100) is None
+
+
+async def test_auto_discovery_pending_issues_and_preserves_existing(library):
+    from datetime import date
+    from pullbox.services.tpb import discovery, discovery_sources as src
+
+    factory, settings = library
+    product = src.Product(2, "Future", "9781799507529", "DC Comics", date(2027, 5, 4),
+                          "Series 1 #2–4", (src.Segment("Series 1", (2, 3, 4)),),
+                          "https://prhcomics.com/book/?isbn=9781799507529")
+    async with factory() as db:
+        original = await save(db, settings, book(101))
+        series = await db.get(Series, 1)
+        report = await discovery.apply(db, 1, series, "DC Comics",
+            src.SearchResult([product], True, [], True), {1}, {}, settings.data_dir)
+        await put(db, discovery.key(1), report)
+        await db.commit()
+        assert report["added"] == 1
+        data = await shelf(1, None, db)
+        assert data["books"][0] == original
+        assert data["books"][1]["confidence"] == "verified"
+        assert [r["issue_id"] for r in data["books"][1]["issues"]] == [2, None, None]
+        assert not data["details"][2]["eligible"]
+        assert data["discovery"]["added"] == 1
+        # A later solicitation that changes boundaries must never replace the book.
+        changed = src.Product(2, "Future", product.isbn, product.publisher, product.published,
+                              "Series 1 #2–5", (src.Segment("Series 1", (2, 3, 4, 5)),), product.source)
+        report2 = await discovery.apply(db, 1, series, "DC Comics",
+            src.SearchResult([changed], True, [], True), {1, 2}, report, settings.data_dir)
+        assert report2["added"] == 0 and "differs" in " ".join(report2["notices"])
+        await db.commit()
+        for number, issue_id in [(3, 6), (4, 7)]:
+            db.add(Issue(id=issue_id, series_id=1, issue_type=IssueType.ISSUE,
+                         issue_number=float(number), comicvine_id=100+issue_id,
+                         status=IssueStatus.OWNED))
+            path = settings.library_root / f"{issue_id}.cbz"
+            path.write_bytes((settings.library_root / "2.cbz").read_bytes())
+            await db.flush()
+            db.add(LibraryFile(issue_id=issue_id, file_name=path.name, file_path=str(path),
+                file_size=path.stat().st_size, file_modified_at=datetime.now(UTC),
+                file_format=FileFormat.CBZ, library_root_id=1))
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        data = await shelf(1, None, db)
+        assert data["books"][0] == original
+        assert data["details"][2]["eligible"]
+        assert not data["details"][2]["build"].get("file")  # Manual assembly remains optional.
+        # Deliberately removed discovered books must not reappear in background.
+        plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == 1))
+        plan.books = [original]
+        await db.commit()
+        series = await db.get(Series, 1)
+        removed = await discovery.apply(db, 1, series, "DC Comics",
+            src.SearchResult([product], True, [], True), {1}, report, settings.data_dir)
+        assert removed["added"] == 0
