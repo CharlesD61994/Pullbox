@@ -273,3 +273,38 @@ Les jetons de volume et de lot sont distincts. Le dernier exemple restaure égal
 ### ISBN et recherche de couverture
 
 Les ISBN du JSON sont validés et conservés. `Find official cover` cherche d’abord un ISBN absent, puis utilise l’édition vérifiée pour chercher la meilleure couverture disponible ; `Find ISBN only` est une action secondaire. La découverte vérifie les fiches d’édition physique Open Library, avec Google Books comme source de candidats à corroborer. Les ISBN ambigus ou non confirmés ne sont pas enregistrés. Les ISBN découverts sont stockés à part des boundaries pour conserver les clés d’assemblage et les publications existantes, affichés dans la fiche, inclus à l’export JSON et lors des assemblages suivants. Une recherche sans ISBN confirmé continue via les identifiants Comic Vine ou les liens éditeur disponibles. Aucun ISBN déjà fourni n’est remplacé automatiquement.
+
+## Découverte automatique des limites de TPB
+
+Dans **Settings → TPB Assembly**, activer **Automatically discover TPB boundaries**.
+La recherche prend en charge les séries de comics standard surveillées : une nouvelle
+série devient admissible au prochain passage (environ une minute en l'absence d'autres
+recherches), puis une nouvelle vérification est effectuée chaque jour. Le bouton
+**Discover TPBs now** dans la fiche de série force une recherche, même si l'option
+automatique est désactivée. La recherche s'exécute dans sa propre file d'arrière-plan :
+elle n'attend pas les téléchargements et ne bloque pas la consultation de la fiche.
+
+Aucune clé d'IA ni nouvel abonnement n'est requis. Les ISBN issus de Wikipédia et
+Open Library, les ISBN déjà enregistrés, et les liens vers les éditions du catalogue
+Penguin Random House servent de pistes. Une fiche anglaise de l'édition brochée,
+avec l'éditeur et le contenu exact, est requise avant de créer un regroupement. Si le
+run de la série n'est pas identifié de manière indépendante, les limites restent
+estimées et demandent confirmation avant assemblage. Les crossovers nommés peuvent
+être rattachés à des issues exactes déjà cataloguées ; les références ambiguës ou des
+séries externes non cataloguées sont signalées pour révision. Les catalogues peuvent
+être incomplets, indisponibles ou changer avant la parution : la recherche n'invente
+ni ISBN ni issues et ne couvre pas tous les éditeurs.
+
+Les issues futures d'un nouveau TPB restent en attente dans sa fiche jusqu'à ce que
+le catalogue local les identifie. La disponibilité réelle des fichiers est contrôlée
+par l'assembleur existant ; la découverte ne lance pas de téléchargements. Une fois
+les issues acquises, **Assemble** est disponible selon les règles habituelles. L'option
+séparée **Automatically assemble eligible TPBs** garde son fonctionnement. La
+publication en bibliothèque conserve également ses propres conditions et réglages.
+
+La découverte ne réécrit aucun regroupement existant, n'écrase pas les couvertures
+approuvées et ne retire aucun fichier. Si une nouvelle annonce contredit une carte
+existante, la fiche signale la divergence pour vérification manuelle. Un volume déjà
+vu puis volontairement supprimé n'est pas recréé silencieusement. Les erreurs et
+limites des fournisseurs sont visibles dans **TPB discovery review** ; les requêtes
+sont limitées et les échecs peuvent être relancés manuellement.
