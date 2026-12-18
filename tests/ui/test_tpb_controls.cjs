@@ -101,3 +101,23 @@ test("status distinguishes queued, copied issues, verification, local and publis
   assert.equal(status({...built, published: true, progress: 2}, 6, managed), "Assembling 2/6 issues");
   assert.equal(status({build: {error: true, status: "Failed"}}, 6, managed), "Failed");
 });
+
+test("Komga repair previews and submits the exact reviewed series token", async () => {
+  const calls = [];
+  const context = vm.createContext({confirm: () => true});
+  vm.runInContext(source, context);
+  context.tpbRequest = async (path, method, data) => {
+    calls.push({ path, method, ...data });
+    return {count: 2, token: "review-token"};
+  };
+  const component = context.tpbMetadataRepair(42);
+  component.refreshMetadataStatus = async () => {};
+  await component.previewMetadata();
+  assert.equal(component.metadataReview.count, 2);
+  await component.applyMetadata();
+  assert.equal(calls[0].path, "metadata/preview?sid=42");
+  assert.deepEqual(calls[1], {
+    path: "metadata/repair", method: "POST", sid: 42, token: "review-token"
+  });
+  assert.equal(component.metadataReview, null);
+});

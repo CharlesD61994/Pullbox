@@ -308,3 +308,22 @@ existante, la fiche signale la divergence pour vérification manuelle. Un volume
 vu puis volontairement supprimé n'est pas recréé silencieusement. Les erreurs et
 limites des fournisseurs sont visibles dans **TPB discovery review** ; les requêtes
 sont limitées et les échecs peuvent être relancés manuellement.
+
+### Repair standalone issue metadata in Komga
+
+For an in-place library with Komga integration configured, use **Repair issue
+metadata in Komga** in the series TPB options menu, or in TPB Assembly settings
+for all series. Review the scope and changes before applying. The repair uses
+the original issue numbers and titles from Pullbox and locks those fields and
+the numeric sort value in Komga. It only matches individual owned files by
+exact relative path and size, and never writes to the comic archives, changes
+reading progress, or purges Komga's trash. An Administrator Komga API key is
+required for metadata writes.
+
+Enable **Automatically repair standalone issue titles and numbers in Komga**
+in Advanced options to repeat the check after in-place publication and
+periodically. Automatic repair respects conflicting existing metadata locks;
+manual repair can replace those after confirmation. Komga's Empty trash after
+scan library setting remains independently controlled by its administrator.
+If a CBZ is imported into a different reader, its embedded ComicInfo metadata
+is unchanged by this Komga-only repair.

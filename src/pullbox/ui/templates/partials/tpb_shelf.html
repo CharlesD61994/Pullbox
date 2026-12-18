@@ -41,6 +41,9 @@
     <button @click="execute('assemble')">Assemble eligible</button>
     <button @click="execute('find')">Find missing covers</button>
   </div>
+  <div x-show="menu">
+    {% set metadata_sid = series.id %}{% include "partials/tpb_metadata.html" %}
+  </div>
   <details x-show="menu">
     <summary>Preview in-place series publication</summary>
     <div class="tp-stack">

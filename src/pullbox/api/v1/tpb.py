@@ -16,7 +16,7 @@ from sqlalchemy.orm.exc import StaleDataError
 from pullbox.api.deps import DbSession, InteractiveOperatorUser, Settings
 from pullbox.models.series import Series, SeriesType
 from pullbox.models.tpb import TPBPlan, TPBState
-from pullbox.services.tpb import covers, discovery
+from pullbox.services.tpb import covers, discovery, komga_metadata
 from pullbox.services.tpb.archive import safe
 from pullbox.services.tpb.covers import VERIFIED
 from pullbox.services.tpb.maps import (
@@ -110,6 +110,8 @@ async def save_preferences(
         (settings.tpb_komga_url, settings.tpb_komga_library, settings.tpb_komga_key)
     ):
         raise HTTPException(422, "Configure Komga URL, API key and library ID first.")
+    if body.repair_komga_metadata and (not body.komga or not komga_metadata.configured(settings)):
+        raise HTTPException(422, "Enable Komga scans and configure in-place Komga integration first.")
     old = await state(db, "settings")
     if (
         old
@@ -137,6 +139,61 @@ async def series_plan(db: AsyncSession, sid: int) -> TPBPlan:
 
 async def items_for(db: AsyncSession, p: TPBPlan) -> dict[int, dict[str, Any]]:
     return await catalog(db, p.series_id, [Ref(**r) for b in p.books for r in b["issues"]])
+
+
+class MetadataRepairRequest(Strict):
+    sid: int | None = None
+    token: str
+
+
+async def metadata_review(db: AsyncSession, settings: Settings, sid: int | None) -> dict[str, Any]:
+    await enabled(db)
+    if sid is not None:
+        await series_plan(db, sid)
+    try:
+        return await komga_metadata.review(db, settings, sid)
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"Komga returned HTTP {exc.response.status_code} during metadata review.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Cannot reach Komga for metadata review.") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (KeyError, TypeError) as exc:
+        raise HTTPException(502, "Unexpected Komga catalogue response.") from exc
+
+
+@router.get("/metadata/status")
+async def metadata_status(_user: InteractiveOperatorUser, db: DbSession, settings: Settings) -> dict[str, Any]:
+    return {
+        "configured": komga_metadata.configured(settings),
+        "manual": komga_metadata.public_status(await state(db, komga_metadata.KEY)),
+        "automatic": komga_metadata.public_status(await state(db, komga_metadata.AUTO_KEY)),
+    }
+
+
+@router.get("/metadata/preview")
+async def preview_metadata(
+    _user: InteractiveOperatorUser, db: DbSession, settings: Settings, sid: int | None = None,
+) -> dict[str, Any]:
+    return komga_metadata.public_review(await metadata_review(db, settings, sid))
+
+
+@router.post("/metadata/repair")
+async def repair_metadata(
+    body: MetadataRepairRequest, _user: InteractiveOperatorUser,
+    db: DbSession, settings: Settings, request: Request,
+) -> dict[str, Any]:
+    plan = await metadata_review(db, settings, body.sid)
+    if plan["token"] != body.token:
+        raise HTTPException(409, "Metadata or files changed. Open a fresh preview.")
+    if not plan["actions"]:
+        raise HTTPException(409, "No matching metadata changes to apply.")
+    try:
+        await komga_metadata.queue(db, plan)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    await commit(db, request)
+    return komga_metadata.public_status(await state(db, komga_metadata.KEY))
 
 
 @router.get("/{sid}")

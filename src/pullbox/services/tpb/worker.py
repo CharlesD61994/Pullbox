@@ -451,7 +451,12 @@ async def cycle(
 
         await reconcile_automatic(factory, settings, build_signal)
         async with factory() as db:
-            await scan_in_place(db, await preferences(db), settings)
+            prefs = await preferences(db)
+            scan_requested = await scan_in_place(db, prefs, settings)
+        from .komga_metadata import run as repair_komga_metadata
+
+        if await repair_komga_metadata(factory, settings, prefs, scan_requested=scan_requested) and build_signal:
+            build_signal.set()
     if lane == "build" and settings.tpb_reader_root:
         try:
             async with factory() as db:

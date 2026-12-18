@@ -1,0 +1,23 @@
+<div class="tp-stack" x-data="tpbMetadataRepair({{ metadata_sid }})">
+  <button type="button" :disabled="metadataBusy || metadataRunning || !metadataConfigured"
+          @click="previewMetadata()" x-text="metadataBusy ? 'Checking Komga…' : 'Repair issue metadata in Komga'"></button>
+  <small x-show="!metadataConfigured">Configure the in-place Komga integration first.</small>
+  <small>Repairs catalogue titles, original issue numbers and sort order. Does not rewrite CBZ files or delete books.</small>
+  <p role="status" x-show="metadataNotice" class="warn" x-text="metadataNotice"></p>
+  <p role="status" x-show="metadataState.manual?.status" x-text="(metadataRunning ? 'Repair in progress · ' : '') + (metadataState.manual?.status || '')"></p>
+  <p x-show="metadataState.automatic?.status" x-text="'Automatic repair · '+metadataState.automatic?.status"></p>
+  <template x-if="metadataReview">
+    <div class="tp-stack">
+      <strong x-text="metadataReview.count+' changes · '+metadataReview.checked+' standalone issues checked'"></strong>
+      <p class="warn" x-show="metadataReview.unmatched" x-text="metadataReview.unmatched+' issues could not be matched by path and size; no changes will be made to them.'"></p>
+      <p class="warn" x-show="!metadataReview.trash">Komga's Empty trash after scan option is disabled. Deleted issue entries may remain visible. Check the Komga library settings; this repair does not purge trash.</p>
+      <template x-for="(item,i) in metadataReview.sample" :key="i">
+        <small x-text="item.series+' · #'+item.expected.number+' '+(item.expected.title || '')+
+          (item.before.number !== undefined ? ' (was #'+item.before.number+')' : '')"></small>
+      </template>
+      <small x-show="metadataReview.count > 20">Showing the first 20 changes.</small>
+      <button type="button" class="tp-main" :disabled="metadataBusy || metadataRunning || !metadataReview.count"
+              @click="applyMetadata()" x-text="'Apply '+metadataReview.count+' metadata changes'"></button>
+    </div>
+  </template>
+</div>

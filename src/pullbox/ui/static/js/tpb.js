@@ -19,6 +19,53 @@ function tpbRequest(path, method = "GET", data) {
   return tpbApi("tpb/" + path, method, data);
 }
 
+function tpbMetadataRepair(sid = null) {
+  let timer, active = true;
+  return {
+    metadataReview: null, metadataBusy: false, metadataNotice: "",
+    metadataState: {}, metadataConfigured: false,
+    init() { this.refreshMetadataStatus(); },
+    destroy() { active = false; clearTimeout(timer); },
+    async refreshMetadataStatus() {
+      clearTimeout(timer);
+      try {
+        const result = await tpbRequest("metadata/status");
+        if (!active) return;
+        this.metadataConfigured = result.configured;
+        this.metadataState = result;
+      } catch(e) { if (active) this.metadataNotice = e.message; }
+      if (active) timer = setTimeout(() => this.refreshMetadataStatus(),
+        this.metadataRunning ? 2500 : 15000);
+    },
+    get metadataRunning() {
+      return ["queued", "running"].includes(this.metadataState.manual?.phase);
+    },
+    async previewMetadata() {
+      this.metadataBusy = true;
+      this.metadataNotice = "";
+      this.metadataReview = null;
+      try {
+        this.metadataReview = await tpbRequest("metadata/preview" + (sid == null ? "" : "?sid=" + sid));
+      } catch(e) { this.metadataNotice = e.message; }
+      finally { this.metadataBusy = false; }
+    },
+    async applyMetadata() {
+      if (!this.metadataReview?.count || !confirm(
+        "Apply these title and number changes in Komga, including any conflicting locked values? " +
+        "Comic archives, reading progress and published TPBs will not be changed."
+      )) return;
+      this.metadataBusy = true;
+      try {
+        await tpbRequest("metadata/repair", "POST", {sid, token:this.metadataReview.token});
+        this.metadataReview = null;
+        this.metadataNotice = "";
+        await this.refreshMetadataStatus();
+      } catch(e) { this.metadataNotice = e.message; }
+      finally { this.metadataBusy = false; }
+    }
+  };
+}
+
 function tpbPreferences() {
   return {
     options: {}, reader: "", message: "", ready: false, online:false,

@@ -40,6 +40,7 @@ class Preferences(Strict):
     preserve: bool = True
     verify_pages: bool = True
     komga: bool = False
+    repair_komga_metadata: bool = False
 
 
 class Ref(Strict):

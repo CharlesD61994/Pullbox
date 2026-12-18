@@ -2308,3 +2308,85 @@ async def test_discovery_generic_batman_title_prioritizes_publisher_search(monke
     assert not result.run_identified  # Generic Wikipedia page is not evidence.
     assert not src.author_matches("Chip Zdarsky", result.writers)
     assert not src.trade_title("Batman", "Batman Vol. 1: Daylight Direct Market Exclusive Edition")
+
+
+def test_komga_issue_metadata_matching_and_locks(tmp_path):
+    from pullbox.services.tpb import komga_metadata as repair
+
+    source = tmp_path / "Batman - 007.cbz"
+    source.write_bytes(b"archive")
+    identity = repair.local_identity(source, tmp_path)
+    assert identity and identity["size"] == 7
+    assert repair.remote_path("file:/data/Batman%20-%20007.cbz") == Path("/data/Batman - 007.cbz")
+    with pytest.raises(ValueError):
+        repair.remote_path("file:/data/%2e%2e/other.cbz")
+    target = {"path": source.name, "identity": identity, "expected": {
+        "number": "7", "numberSort": 7.0, "title": "Kill Switch",
+    }}
+    book = {"id": "book", "sizeBytes": 7, "metadata": {
+        "number": "1", "numberSort": 1.0, "title": "Original manual title", "titleLock": True,
+    }}
+    actions, missing, conflicts = repair.actions_for([target], {source.name: book}, manual=False)
+    assert not missing and conflicts == 1
+    assert actions[0]["patch"] == {
+        "number": "7", "numberLock": True, "numberSort": 7.0, "numberSortLock": True,
+    }
+    actions, _, _ = repair.actions_for([target], {source.name: book}, manual=True)
+    assert actions[0]["patch"]["title"] == "Kill Switch"
+    assert actions[0]["patch"]["titleLock"] is True
+    actions, missing, _ = repair.actions_for([target], {source.name: {**book, "sizeBytes": 8}}, manual=True)
+    assert not actions and missing == 1
+    assert source.read_bytes() == b"archive"
+
+
+async def test_komga_repair_uses_owned_individuals_only(library):
+    from pullbox.services.tpb import komga_metadata as repair
+
+    factory, settings = library
+    async with factory() as db:
+        items = await repair.candidates(db, settings, 1)
+        assert [i["issue_id"] for i in items] == [1, 2]
+        items = await repair.candidates(db, settings, None)
+        assert {i["issue_id"] for i in items} == {1, 2, 3, 4}
+        issue = await db.get(Issue, 1)
+        issue.title = "Correct title"
+        issue.issue_type = IssueType.TPB
+        await db.flush()
+        assert [i["issue_id"] for i in await repair.candidates(db, settings, 1)] == [2]
+
+
+async def test_komga_repair_rechecks_file_and_updates_only_metadata(tmp_path):
+    import httpx
+
+    from pullbox.services.tpb import komga_metadata as repair
+
+    path = tmp_path / "issue 7.cbz"
+    path.write_bytes(b"unchanged")
+    identity = repair.local_identity(path, tmp_path)
+    item = {"path": path.name, "identity": identity, "expected": {
+        "number": "7", "numberSort": 7.0, "title": "Kill Switch",
+    }}
+    metadata = {"number": "1", "numberSort": 1.0, "title": "issue 7.cbz"}
+    book = {"id": "b", "url": "file:/data/issue%207.cbz",
+            "libraryId": "abc", "deleted": False, "sizeBytes": 9, "metadata": metadata}
+    actions, _, _ = repair.actions_for([item], {path.name: book}, manual=True)
+    assert len(actions) == 1
+    calls = []
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "GET":
+            return httpx.Response(200, json=book)
+        assert request.method == "PATCH"
+        assert json.loads(request.content) == actions[0]["patch"]
+        metadata.update(actions[0]["patch"])
+        return httpx.Response(204)
+
+    settings = SimpleNamespace(library_root=tmp_path, tpb_komga_library="abc")
+    async with httpx.AsyncClient(base_url="https://komga.test/", transport=httpx.MockTransport(handler)) as client:
+        assert await repair.apply_action(client, settings, Path("/data"), actions[0], item) == "done"
+        assert await repair.apply_action(client, settings, Path("/data"), actions[0], item) == "done"
+        book["deleted"] = True
+        assert await repair.apply_action(client, settings, Path("/data"), actions[0], item) == "skipped"
+    assert [method for method, _ in calls].count("PATCH") == 1
+    assert path.read_bytes() == b"unchanged"

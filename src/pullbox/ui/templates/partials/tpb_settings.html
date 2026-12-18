@@ -29,9 +29,12 @@
         {{ check("preserve","Preserve individual issue covers (uncheck to skip first pages)") }}
         {{ check("verify_pages","Fully decode pages during archive validation") }}
         {{ check("komga","Request Komga scan after publication") }}
+        {{ check("repair_komga_metadata","Automatically repair standalone issue titles and numbers in Komga") }}
+        <small>Uses Pullbox catalogue metadata after publication and periodically. Existing conflicting Komga locks are respected automatically. Comic archives are not rewritten.</small>
       </details>
       <button class="tp-main" @click="saveTPB()">Save TPB settings</button>
     </div>
     <p role="status" x-text="message"></p>
+    {% set metadata_sid = "null" %}{% include "partials/tpb_metadata.html" %}
   </div>
 </section>
