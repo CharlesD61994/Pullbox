@@ -859,15 +859,19 @@ async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         startup_tasks_pending=len([task for task in _startup_background_tasks if not task.done()]),
     )
 
+    from pullbox.services.tpb.discovery import run as run_tpb_discovery
     from pullbox.services.tpb.worker import run as run_tpb
 
-    _app.state.tpb_signals = [asyncio.Event(), asyncio.Event()]
+    _app.state.tpb_signals = [asyncio.Event(), asyncio.Event(), asyncio.Event()]
     tpb_tasks = [
         asyncio.create_task(
             run_tpb(get_session_factory(), settings, lane, signal, _app.state.tpb_signals[0])
         )
-        for lane, signal in zip(("build", "cover"), _app.state.tpb_signals, strict=True)
+        for lane, signal in zip(("build", "cover"), _app.state.tpb_signals[:2], strict=True)
     ]
+    tpb_tasks.append(asyncio.create_task(run_tpb_discovery(
+        get_session_factory(), settings, _app.state.tpb_signals[2], _app.state.tpb_signals[:2]
+    )))
     try:
         yield
     finally:
