@@ -59,3 +59,53 @@ def test_tpb_shelf(authed_page, seeded_server):
         assert not errors, errors
     finally:
         page.evaluate("async () => { await tpbRequest('settings','PUT',{enabled:false}) }")
+
+
+@pytest.mark.e2e
+def test_individual_assemble_button_without_existing_build(authed_page, seeded_server):
+    """Exercise the real Alpine binding and click on an unassembled, eligible TPB."""
+    page = authed_page
+    page.set_viewport_size({"width": 390, "height": 844})
+    requests = []
+    shelf_data = {
+        "enabled": True,
+        "batch": True,
+        "revision": 7,
+        "default_mode": "latest",
+        "in_place": True,
+        "publication": {},
+        "books": [
+            {"volume": volume, "title": f"TPB {volume}", "confidence": "manual",
+             "issues": [{"issue_id": volume}]}
+            for volume in (1, 2)
+        ],
+        "items": {
+            str(volume): {"issue_id": volume, "series_id": 1, "series": "Fixture",
+                          "number": str(volume), "owned": True, "status": "owned"}
+            for volume in (1, 2)
+        },
+        "details": {
+            str(volume): {"eligible": True, "blockers": [], "invalid": [],
+                          "cover": {}, "build": {}, "published": False, "transfers": []}
+            for volume in (1, 2)
+        },
+    }
+
+    def queue_action(route):
+        requests.append(route.request.post_data_json)
+        shelf_data["details"]["2"]["build"] = {"queued": True, "status": "Queued"}
+        route.fulfill(json={"queued": 1})
+
+    page.route("**/api/v1/tpb/1", lambda route: route.fulfill(json=shelf_data))
+    page.route("**/api/v1/tpb/1/actions", queue_action)
+    page.goto(seeded_server + "/series/1")
+    page.get_by_label("Actions for TPB 2").click()
+    dialog = page.get_by_role("dialog", name="TPB actions")
+    assemble = dialog.get_by_role("button", name="Assemble", exact=True)
+    expect(assemble).to_be_enabled()
+    assemble.click()
+    expect(dialog.get_by_text("TPB 2 queued for assembly.")).to_be_visible()
+    expect(assemble).to_be_disabled()
+    assert requests == [
+        {"action": "assemble", "revision": 7, "volume": 2, "url": "", "file": ""}
+    ]

@@ -112,7 +112,7 @@ function tpbShelf(sid) {
       return file ? "/api/v1/tpb/" + sid + "/file/" + g.volume + "/" + kind + "?v=" + file : null;
     },
     actions(g) {
-      this.current = g.volume; this.error = ""; this.link = ""; this.transferReview=null;
+      this.current = g.volume; this.error = ""; this.notice = ""; this.link = ""; this.transferReview=null;
       this.$refs.actions.showModal();
     },
     async previewSeriesTransfer() {
@@ -182,14 +182,18 @@ function tpbShelf(sid) {
     },
     async execute(action,g=null,url="") {
       if (action === "approve" && !confirm("Approve this artwork for this edition? The existing local TPB may be rebuilt.")) return;
-      if (action === "assemble" && (!g || g.build.file) && !confirm("Rebuild eligible local TPBs and refresh managed reader copies?")) return;
+      if (action === "assemble" && (!g || g.build.file) && !confirm(g ?
+        "Rebuild TPB " + g.volume + " and refresh its managed reader copy?" :
+        "Assemble eligible TPBs and refresh managed reader copies?")) return;
       if (this.actionBusy) return;
       this.actionBusy=true;
-      this.error = ""; this.notice = "";
+      this.error = ""; this.notice = action === "assemble" ?
+        (g ? "Queuing TPB " + g.volume + "…" : "Queuing eligible TPBs…") : "";
       try {
         const resp = await tpbRequest(sid + "/actions","POST",{action,revision:this.shelf.revision,
           volume:g?.volume || null,url,file:g?.cover.file || ""});
-        this.notice = action === "approve" ? "Cover approved." : resp.queued + " queued";
+        this.notice = action === "approve" ? "Cover approved." :
+          action === "assemble" && g ? "TPB " + g.volume + " queued for assembly." : resp.queued + " queued";
         await this.reload();
         if (!["find","find_isbn","assemble"].includes(action)) this.$refs.actions.close();
       } catch(e) { this.error = this.notice = e.message; }

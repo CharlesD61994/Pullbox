@@ -107,7 +107,7 @@
         <div class="tp-bar"><h2 x-text="'TPB '+group.volume+' · '+group.title"></h2><button @click="$refs.actions.close()">Close</button></div>
         <small x-text="group.range"></small>
         <div class="tp-bar">
-          <button type="button" class="tp-main" :disabled="actionBusy || !group.eligible || group.build.queued" @click="assembleVolume()" x-text="group.build.file ? 'Rebuild' : 'Assemble'"></button>
+          <button type="button" class="tp-main" :disabled="!!(actionBusy || !group.eligible || group.build.queued)" @click="assembleVolume()" x-text="group.build.file ? 'Rebuild' : 'Assemble'"></button>
           <button type="button" x-show="!group.published && group.owned < group.rows.length" :disabled="searchBusy" @click="searchIssues(group)">Download missing issues</button>
           <a x-show="group.build.file" :href="media(group,'cbz')" hx-boost="false">Download CBZ</a>
           <button @click="edit(group.volume)">Edit boundaries</button>
@@ -118,7 +118,8 @@
           <p x-show="group.build.queued">Assembly already queued.</p>
           <p class="warn" x-show="group.build.error" x-text="group.build.status"></p>
         </div>
-        <p role="status" x-show="notice" x-text="notice"></p>
+        <p class="warn" role="alert" x-show="error" x-text="error"></p>
+        <p role="status" x-show="notice && !error" x-text="notice"></p>
         <small x-show="group.published">Published in the library. Switch to Issues Only to reconstruct the individual archives.</small>
         <small x-show="!group.published && group.build.file && shelf.in_place && ['tpbs','latest'].includes(shelf.mode || shelf.default_mode)">Assembly verified locally; background publication will proceed when safe.</small>
         <small x-show="!group.published && group.build.file && (!shelf.in_place || !['tpbs','latest'].includes(shelf.mode || shelf.default_mode))">Local CBZ only. Enable in-place publication and select a TPB mode to replace individual archives.</small>
@@ -157,18 +158,17 @@
         <div class="tp-stack">
           <label>ISBN-13<input readonly :value="group.isbn || group.isbn_info?.isbn || ''" placeholder="Not found yet"></label>
           <small x-text="group.isbn_info?.status || 'ISBN not supplied'"></small>
-          <button x-show="!group.isbn && !group.isbn_info?.isbn" :disabled="group.cover.queued" @click="execute('find_isbn',group)">Find ISBN only</button>
+          <button x-show="!group.isbn && !group.isbn_info?.isbn" :disabled="!!group.cover.queued" @click="execute('find_isbn',group)">Find ISBN only</button>
         </div>
         <p x-text="[group.cover.queued?'Searching…':group.cover.status || 'Cover missing',group.cover.provider,group.cover.dimensions,group.cover.quality,group.cover.last_search].filter(Boolean).join(' · ')"></p>
         <button x-show="group.cover.file && !group.approved" @click="execute('approve',group)">Keep and approve existing cover</button>
         <button x-show="group.can_restore" @click="execute('restore',group)">Discard preview and restore approved cover</button>
         <div class="tp-bar">
-          <button :disabled="group.cover.queued" @click="execute('find',group)">Find official cover</button>
+          <button :disabled="!!group.cover.queued" @click="execute('find',group)">Find official cover</button>
           <label class="tp-upload">Upload cover<input class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" @change="upload($el)"></label>
         </div>
         <label>Cover URL<input type="url" x-model="link" placeholder="https://…"></label>
         <button :disabled="!link" @click="execute('find',group,link)">Preview URL</button>
-        <p class="warn" role="alert" x-text="error"></p>
       </div>
     </template>
   </dialog>
