@@ -32,6 +32,7 @@ class Preferences(Strict):
     mode: Mode = "legacy"
     staging: str = Field("tpb", pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     discover: bool = False
+    discover_boundaries: bool = False
     apply: bool = True
     embed: bool = True
     batch: bool = True
