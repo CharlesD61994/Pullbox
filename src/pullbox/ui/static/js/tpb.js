@@ -72,7 +72,7 @@ function tpbShelf(sid) {
   return {
     sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false, menu:false,
     selected:[], pendingSelected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
-    searchBusy:false, actionBusy:false, manualTarget:null,
+    searchBusy:false, actionBusy:false, discoveryBusy:false, manualTarget:null,
     raw:"", review:null, importOpen:false, importNotice:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
     transferReview:null, transferBusy:false,
@@ -109,7 +109,8 @@ function tpbShelf(sid) {
         const publishing = ["queued","running","review","deferred","waiting"].includes(data.publication?.phase)
           || this.groups.some(g => g.status === "Awaiting publication");
         const covers = this.groups.some(g => g.cover.queued);
-        timer = setTimeout(() => this.reload(), assembling ? 1000 : (publishing || covers) ? 5000 : 45000);
+        const discovering = ["queued","running"].includes(data.discovery?.phase);
+        timer = setTimeout(() => this.reload(), assembling ? 1000 : (publishing || covers || discovering) ? 5000 : 45000);
       } catch(e) {
         if (ticket !== generation || !active) return;
         this.notice = e.message;
@@ -142,6 +143,16 @@ function tpbShelf(sid) {
     actions(g) {
       this.current = g.volume; this.error = ""; this.notice = ""; this.link = ""; this.transferReview=null;
       this.$refs.actions.showModal();
+    },
+    async discoverTPBs() {
+      if (this.discoveryBusy || ["queued","running"].includes(this.shelf.discovery?.phase)) return;
+      this.discoveryBusy=true; this.notice="";
+      try {
+        const report=await tpbRequest(sid+"/discover","POST");
+        this.shelf.discovery=report;
+        await this.reload();
+      } catch(e) { this.notice=e.message; }
+      finally { this.discoveryBusy=false; }
     },
     async previewSeriesTransfer() {
       this.seriesTransferBusy=true; this.seriesTransferReview=null; this.notice="";
