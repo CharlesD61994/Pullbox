@@ -51,6 +51,7 @@ async def queue(db, settings, wakeup=None) -> bool:
     if old.get("phase") in {"queued", "running", "deferred"} and old.get("reviews"):
         return True
     reviews, problems, waiting = [], [], []
+    volume_reasons = {}
     plans = (await db.scalars(select(TPBPlan).order_by(TPBPlan.series_id))).all()
     for plan in plans:
         mode = plan.mode or prefs.mode
@@ -58,16 +59,25 @@ async def queue(db, settings, wakeup=None) -> bool:
         problems.extend(f"Series {plan.series_id}: {item['reason']}" for item in review["blocked"])
         waiting.extend(f"Series {plan.series_id} TPB {item['volume']}: {item['reason']}"
                        for item in review["waiting"])
+        reasons = {
+            str(item["volume"]): item["reason"]
+            for item in [*review["waiting"], *review["blocked"]]
+            if item.get("volume") is not None
+        }
+        if reasons:
+            volume_reasons[str(plan.series_id)] = reasons
         if review["actions"] and not review["blocked"]:
             reviews.append(review)
     if not reviews:
-        if problems or waiting or old.get("phase") in {"attention", "waiting"}:
+        if problems or waiting or old.get("phase") in {"attention", "waiting"} or old.get("volume_reasons"):
             result = (
                 {"phase": "attention", "status": problems[0], "problems": problems}
                 if problems else
                 {"phase": "waiting", "status": waiting[0], "waiting": waiting}
                 if waiting else {"phase": "completed", "status": "In-place library synchronized"}
             )
+            if volume_reasons:
+                result["volume_reasons"] = volume_reasons
             if old != result:
                 await put(db, KEY, result)
                 await db.commit()
@@ -80,6 +90,7 @@ async def queue(db, settings, wakeup=None) -> bool:
             "reviews": reviews,
             "done": [],
             "problems": problems,
+            "volume_reasons": volume_reasons,
             "status": "Verified transfers queued for background publication",
         },
     )

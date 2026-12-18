@@ -1877,3 +1877,26 @@ async def test_cross_series_transfer_rejects_second_retirement(library):
         with pytest.raises(ValueError, match="another published or pending TPB"):
             await transfer.preview(db, settings, 2, 1)
         assert (settings.library_root / "3.cbz").exists()
+
+
+async def test_publication_wait_reason_is_scoped_to_series_and_volume(library):
+    from pullbox.services.tpb import automatic
+
+    factory, settings = library
+    async with factory() as db:
+        await save(db, settings, book(101, 102))
+        await put(db, "settings", Preferences(enabled=True, in_place=True, mode="latest").model_dump())
+        await db.commit()
+    settings = settings.model_copy(update={"tpb_reader_root": None})
+    async with factory() as db:
+        assert not await automatic.queue(db, settings)
+        data = await shelf(1, None, db)
+        assert data["publication"]["volumes"] == {"1": "Assemble or rebuild this TPB first"}
+        unrelated = await shelf(2, None, db)
+        assert unrelated["publication"]["volumes"] == {}
+        await actions(1, Action(action="assemble", revision=1, volume=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        assert await automatic.queue(db, settings)
+        data = await shelf(1, None, db)
+        assert data["publication"]["volumes"] == {}

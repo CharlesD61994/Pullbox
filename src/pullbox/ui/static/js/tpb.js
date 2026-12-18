@@ -45,6 +45,24 @@ function tpbPreferences() {
   };
 }
 
+function tpbPublicationMode(data) {
+  return data.mode || data.default_mode || "legacy";
+}
+
+function tpbInPlace(data) {
+  return !!(data.in_place && ["tpbs","latest"].includes(tpbPublicationMode(data)));
+}
+
+function tpbAssemblyStatus(info, total, data) {
+  if (info.progress != null)
+    return info.progress >= total ? "Verifying archive…" : "Assembling " + info.progress + "/" + total + " issues";
+  if (info.build.queued) return "Queued · preparing files";
+  if (info.build.error) return info.build.status || "Assembly failed";
+  if (info.published) return "Published · CBZ";
+  if (info.build.file && tpbInPlace(data)) return "Awaiting publication";
+  return info.build.status || (info.eligible ? "Ready to assemble" : "Waiting");
+}
+
 function tpbShelf(sid) {
   const copy = obj => JSON.parse(JSON.stringify(obj));
   const empty = () => ({volume:1,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
@@ -76,24 +94,32 @@ function tpbShelf(sid) {
             return info.invalid.includes(r.issue_id) ? {...r,title:"Mapping needs review",status:"missing"} : data.items[r.issue_id];
           });
           const owned = rows.filter(r => r.owned).length;
-          const managed = data.in_place && ["tpbs","latest"].includes(data.mode || data.default_mode);
-          const status = info.published ? "Published · CBZ" :
-            info.progress != null ? "Assembling " + info.progress + "/" + rows.length :
-            managed && info.build.file && !info.build.error && !info.build.queued ?
-              "Awaiting publication" : info.build.status || (info.eligible ? "Ready to assemble" : "Waiting");
+          const status = tpbAssemblyStatus(info, rows.length, data);
           if (info.published) this.expanded[b.volume] = false;
-          return {...b,...info,rows,owned,status,range:rows.map(r =>
+          return {...b,...info,rows,owned,status,publicationReason:data.publication?.volumes?.[b.volume] || "",range:rows.map(r =>
             (r.series_id !== sid ? r.series + " " : "") + "#" + r.number).join(", ")};
         });
         this.loose = Object.values(data.items).filter(r => r.series_id === sid && !assigned.has(r.issue_id))
           .sort((a,b) => Number(a.number)-Number(b.number));
         this.shelf = data;
         if (this.current && !this.group) this.$refs.actions.close();
-        const pending = ["queued","running"].includes(data.publication?.phase) || this.groups.some(g => g.cover.queued || g.build.queued || g.progress != null);
-        timer = setTimeout(() => this.reload(),pending ? 3000 : 45000);
-      } catch(e) { this.notice = e.message; }
+        const assembling = this.groups.some(g => g.build.queued || g.progress != null);
+        const publishing = ["queued","running","review","deferred","waiting"].includes(data.publication?.phase)
+          || this.groups.some(g => g.status === "Awaiting publication");
+        const covers = this.groups.some(g => g.cover.queued);
+        timer = setTimeout(() => this.reload(), assembling ? 1000 : (publishing || covers) ? 5000 : 45000);
+      } catch(e) {
+        if (ticket !== generation || !active) return;
+        this.notice = e.message;
+        // A temporary admission pause during publication must not stop live progress.
+        timer = setTimeout(() => this.reload(), 5000);
+      }
     },
     get group() { return this.groups.find(g => g.volume === this.current); },
+    get publicationMode() {
+      return ({legacy:"Legacy",issues:"Issues Only",tpbs:"TPBs Only",latest:"TPBs + Latest Issues"})[tpbPublicationMode(this.shelf)];
+    },
+    get managedPublication() { return tpbInPlace(this.shelf); },
     get book() { return this.draft[this.index]; },
     get choices() {
       return Object.values(this.shelf.items).filter(r =>
@@ -130,11 +156,12 @@ function tpbShelf(sid) {
       } catch(e) { this.error=e.message; }
       finally { this.transferBusy=false; }
     },
-    async assembleVolume() {
-      // Resolve by the explicit modal volume, not the Alpine template scope.
-      const g = this.groups.find(item => item.volume === this.current);
-      if (!g || !g.eligible || g.build.queued) {
-        this.error = "This TPB is not eligible. Review assembly status.";
+    async assembleVolume(volume=this.current) {
+      // Resolve the card/modal volume explicitly; never assemble unrelated TPBs.
+      const g = this.groups.find(item => item.volume === volume);
+      if (this.actionBusy) return;
+      if (!g || !g.eligible || g.build.queued || g.progress != null) {
+        this.error = this.notice = "This TPB is not eligible. Review assembly status.";
         return;
       }
       await this.execute("assemble", g);

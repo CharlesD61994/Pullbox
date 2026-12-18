@@ -58,6 +58,7 @@
       </template>
     </div>
   </details>
+  <small x-show="groups.length" x-text="'Publication: '+publicationMode+(shelf.in_place ? ' · In-place enabled' : ' · In-place disabled')"></small>
   <small :class="{warn:['blocked','attention'].includes(shelf.publication?.phase)}" x-text="shelf.publication?.status"></small>
   <div class="tp-bar" x-show="selected.length || pendingSelected.length"><span x-text="(selected.length+pendingSelected.length)+' selected'"></span><button type="button" :disabled="searchBusy" @click="searchSelected()">Download selected missing issues</button><button @click="selected=[]; pendingSelected=[]">Clear selection</button></div>
   <button x-show="manualTarget" @click="openIssueManualSearch({issueId:manualTarget.issue_id,issueNum:manualTarget.number,seriesTitle:manualTarget.series,seriesYear:''})">Review manual search results</button>
@@ -76,7 +77,10 @@
             <small><span :class="{ok:g.eligible}" x-text="g.owned+' owned · '+(g.rows.length-g.owned)+' missing'"></span> · <span x-text="g.confidence"></span></small>
           </button>
           <div class="tp-info">
-            <span class="tp-badge" :class="{ok:g.build.file && !g.build.error, warn:g.build.error}" x-text="g.status"></span>
+            <span class="tp-badge" :class="{ok:g.published && !g.build.error, warn:g.build.error}" x-text="g.status" role="status"></span>
+            <progress class="w-full" aria-label="Issue assembly progress" x-show="g.progress != null" :max="g.rows.length || 1" :value="g.progress ?? 0"></progress>
+            <small class="warn" x-show="g.build.file && !g.published && !managedPublication && !g.build.error && !g.build.queued && g.progress == null">Local CBZ only · original issues retained</small>
+            <small class="warn" x-show="g.status === 'Awaiting publication' && g.publicationReason" x-text="g.publicationReason"></small>
             <small x-text="g.cover.queued ? 'Finding cover…' : g.cover.status || 'Cover missing'"></small>
             <template x-for="tr in g.transfers || []" :key="tr.token">
               <small :class="{ok:tr.phase==='retired',warn:tr.phase!=='retired' || tr.manifest!==g.build.manifest}"
@@ -84,6 +88,10 @@
             </template>
             <small class="warn" x-show="g.missing_extras" x-text="'Missing extras: '+g.missing_extras"></small>
             <small class="warn" x-show="!g.eligible" x-text="g.blockers.length+' assembly blocker(s) · see actions'"></small>
+            <div class="tp-bar" x-show="!g.published && g.eligible">
+              <button type="button" class="tp-main" :aria-label="(g.build.file ? 'Rebuild' : 'Assemble')+' TPB '+g.volume" :disabled="!!(actionBusy || !g.eligible || g.build.queued || g.progress != null)" @click="assembleVolume(g.volume)"
+                x-text="g.build.queued || g.progress != null ? 'Assembling…' : g.build.file ? 'Rebuild' : 'Assemble'"></button>
+            </div>
           </div>
           <div class="tp-actions">
             <button type="button" class="tp-icon" x-show="!g.published && g.owned < g.rows.length" :disabled="searchBusy" :aria-label="'Download missing issues for TPB '+g.volume" @click="searchIssues(g)">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
@@ -107,22 +115,28 @@
         <div class="tp-bar"><h2 x-text="'TPB '+group.volume+' · '+group.title"></h2><button @click="$refs.actions.close()">Close</button></div>
         <small x-text="group.range"></small>
         <div class="tp-bar">
-          <button type="button" class="tp-main" :disabled="!!(actionBusy || !group.eligible || group.build.queued)" @click="assembleVolume()" x-text="group.build.file ? 'Rebuild' : 'Assemble'"></button>
+          <button type="button" class="tp-main" :disabled="!!(actionBusy || !group.eligible || group.build.queued || group.progress != null)" @click="assembleVolume()" x-text="group.build.queued || group.progress != null ? 'Assembling…' : group.build.file ? 'Rebuild' : 'Assemble'"></button>
           <button type="button" x-show="!group.published && group.owned < group.rows.length" :disabled="searchBusy" @click="searchIssues(group)">Download missing issues</button>
           <a x-show="group.build.file" :href="media(group,'cbz')" hx-boost="false">Download CBZ</a>
           <button @click="edit(group.volume)">Edit boundaries</button>
         </div>
-        <div class="tp-stack" x-show="!group.eligible || group.build.queued || group.build.error">
-          <strong>Assembly status</strong>
+        <div class="tp-stack">
+          <strong role="status" :class="{ok:group.published && !group.build.error,warn:group.build.error}" x-text="group.status"></strong>
+          <progress class="w-full" aria-label="Issue assembly progress" x-show="group.progress != null" :max="group.rows.length || 1" :value="group.progress ?? 0"></progress>
+          <small x-show="group.progress != null" x-text="group.progress+' / '+group.rows.length+' issues processed'"></small>
           <template x-for="(reason,i) in group.blockers" :key="i"><p class="warn" x-text="reason"></p></template>
-          <p x-show="group.build.queued">Assembly already queued.</p>
-          <p class="warn" x-show="group.build.error" x-text="group.build.status"></p>
+          <small class="warn" x-show="group.status === 'Awaiting publication' && group.publicationReason" x-text="group.publicationReason"></small>
+          <small x-show="group.status === 'Awaiting publication' && !group.publicationReason && shelf.publication?.status" x-text="shelf.publication?.status"></small>
         </div>
         <p class="warn" role="alert" x-show="error" x-text="error"></p>
         <p role="status" x-show="notice && !error" x-text="notice"></p>
         <small x-show="group.published">Published in the library. Switch to Issues Only to reconstruct the individual archives.</small>
-        <small x-show="!group.published && group.build.file && shelf.in_place && ['tpbs','latest'].includes(shelf.mode || shelf.default_mode)">Assembly verified locally; background publication will proceed when safe.</small>
-        <small x-show="!group.published && group.build.file && (!shelf.in_place || !['tpbs','latest'].includes(shelf.mode || shelf.default_mode))">Local CBZ only. Enable in-place publication and select a TPB mode to replace individual archives.</small>
+        <small x-show="!group.published && group.status === 'Awaiting publication'">Assembly verified locally; the original issues remain until publication has been verified.</small>
+        <div class="tp-stack" x-show="!group.published && group.build.file && !managedPublication">
+          <small class="warn" x-text="'Local CBZ only. Original issues are retained. Current publication mode: '+publicationMode+'.'"></small>
+          <a x-show="!shelf.in_place" href="/settings?tab=media#tpb">Enable in-place publication in Settings</a>
+          <button x-show="shelf.in_place" @click="edit(group.volume)">Change publication mode for this series</button>
+        </div>
         <small x-show="!group.published">Assembled from individual issues. Collection extras may be absent.</small>
         <details>
           <summary>Library publication and recovery</summary>

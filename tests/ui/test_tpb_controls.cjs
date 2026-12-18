@@ -18,7 +18,7 @@ function disabledBinding(handler) {
   const expression = tag.match(/:disabled="([^"]+)"/)?.[1];
   assert.ok(expression, "Missing disabled binding: " + handler);
   return (group, actionBusy = false) =>
-    vm.runInNewContext(expression, { group, actionBusy });
+    vm.runInNewContext(expression, { group, g: group, actionBusy });
 }
 
 test("individual Assemble is explicitly enabled when the build has no queue record", () => {
@@ -29,6 +29,11 @@ test("individual Assemble is explicitly enabled when the build has no queue reco
   assert.equal(disabled({ eligible: true, build: { queued: true } }), true);
   assert.equal(disabled({ eligible: false, build: {} }), true);
   assert.equal(disabled({ eligible: true, build: {} }, true), true);
+  assert.equal(disabled({ eligible: true, build: {}, progress: 0 }), true);
+  const direct = disabledBinding("assembleVolume(g.volume)");
+  assert.equal(direct({ eligible: true, build: {} }), false);
+  assert.equal(direct({ eligible: true, build: { queued: true } }), true);
+  assert.equal(direct({ eligible: true, build: {}, progress: 3 }), true);
 });
 
 test("cover and ISBN actions remain enabled until actually queued", () => {
@@ -56,9 +61,10 @@ test("individual Assemble sends only the selected TPB and reports confirmation",
     { volume: 2, eligible: true, build: {}, cover: {} },
   ];
   component.shelf.revision = 7;
-  component.current = 2;
+  component.current = 1;
   component.reload = async () => {};
-  await component.assembleVolume();
+  // Direct button must queue its own volume rather than the last opened modal.
+  await component.assembleVolume(2);
   assert.deepEqual(calls, [{
     path: "42/actions", method: "POST", action: "assemble", revision: 7,
     volume: 2, url: "", file: "",
@@ -66,8 +72,32 @@ test("individual Assemble sends only the selected TPB and reports confirmation",
   assert.equal(component.notice, "TPB 2 queued for assembly.");
   assert.equal(component.actionBusy, false);
 
-  component.groups[1].build.queued = true;
+  component.current = 1;
   await component.assembleVolume();
-  assert.equal(calls.length, 1);
+  assert.equal(calls[1].volume, 1);
+  component.groups[1].build.queued = true;
+  await component.assembleVolume(2);
+  assert.equal(calls.length, 2);
   assert.match(component.error, /not eligible/);
+});
+
+
+test("status distinguishes queued, copied issues, verification, local and published", () => {
+  const context = vm.createContext({});
+  vm.runInContext(source, context);
+  const status = context.tpbAssemblyStatus;
+  const local = { in_place: false, default_mode: "legacy" };
+  const managed = { in_place: true, default_mode: "latest" };
+  assert.equal(status({build: {}, eligible: true}, 6, local), "Ready to assemble");
+  assert.equal(status({build: {queued: true}}, 6, managed), "Queued · preparing files");
+  assert.equal(status({build: {}, progress: 0}, 6, managed), "Assembling 0/6 issues");
+  assert.equal(status({build: {}, progress: 3}, 6, managed), "Assembling 3/6 issues");
+  assert.equal(status({build: {}, progress: 6}, 6, managed), "Verifying archive…");
+  const built = {build: {file: "example.cbz", status: "Locally assembled"}};
+  assert.equal(status(built, 6, local), "Locally assembled");
+  assert.equal(status(built, 6, managed), "Awaiting publication");
+  assert.equal(status(built, 6, {...managed, mode: "legacy"}), "Locally assembled");
+  assert.equal(status({...built, published: true}, 6, managed), "Published · CBZ");
+  assert.equal(status({...built, published: true, progress: 2}, 6, managed), "Assembling 2/6 issues");
+  assert.equal(status({build: {error: true, status: "Failed"}}, 6, managed), "Failed");
 });

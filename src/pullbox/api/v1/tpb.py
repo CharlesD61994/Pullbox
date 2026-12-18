@@ -60,12 +60,15 @@ async def enabled(db: AsyncSession) -> Preferences:
     return prefs
 
 
-async def publication_status(db: AsyncSession, key: str) -> dict[str, Any]:
+async def publication_status(db: AsyncSession, key: str, series_id: int | None = None) -> dict[str, Any]:
     row = await state(db, key)
     if key == "publication":
         return row
     # A large batch can contain thousands of paths. Keep polling responses small.
-    return {k: row[k] for k in ("phase", "status", "retry_after") if k in row}
+    result = {k: row[k] for k in ("phase", "status", "retry_after") if k in row}
+    if series_id is not None:
+        result["volumes"] = row.get("volume_reasons", {}).get(str(series_id), {})
+    return result
 
 
 @router.get("/settings")
@@ -192,7 +195,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         default_mode=prefs.mode,
         in_place=prefs.in_place,
         batch=prefs.batch,
-        publication=await publication_status(db, "automatic-transfer" if prefs.in_place else "publication"),
+        publication=await publication_status(db, "automatic-transfer" if prefs.in_place else "publication", sid),
     )
 
 

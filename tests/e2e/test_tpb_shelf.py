@@ -93,7 +93,7 @@ def test_individual_assemble_button_without_existing_build(authed_page, seeded_s
 
     def queue_action(route):
         requests.append(route.request.post_data_json)
-        shelf_data["details"]["2"]["build"] = {"queued": True, "status": "Queued"}
+        shelf_data["details"][str(requests[-1]["volume"])]["build"] = {"queued": True, "status": "Queued"}
         route.fulfill(json={"queued": 1})
 
     page.route("**/api/v1/tpb/1", lambda route: route.fulfill(json=shelf_data))
@@ -101,11 +101,23 @@ def test_individual_assemble_button_without_existing_build(authed_page, seeded_s
     page.goto(seeded_server + "/series/1")
     page.get_by_label("Actions for TPB 2").click()
     dialog = page.get_by_role("dialog", name="TPB actions")
-    assemble = dialog.get_by_role("button", name="Assemble", exact=True)
+    assemble = dialog.locator("button.tp-main").first
+    expect(assemble).to_have_text("Assemble")
     expect(assemble).to_be_enabled()
     assemble.click()
     expect(dialog.get_by_text("TPB 2 queued for assembly.")).to_be_visible()
     expect(assemble).to_be_disabled()
+    expect(dialog.get_by_text("Queued · preparing files", exact=True)).to_be_visible()
+    shelf_data["details"]["2"]["progress"] = 0
+    expect(dialog.get_by_text("Assembling 0/1 issues", exact=True)).to_be_visible()
+    shelf_data["details"]["2"]["progress"] = 1
+    expect(dialog.get_by_text("Verifying archive…", exact=True)).to_be_visible()
+    dialog.get_by_role("button", name="Close").click()
+    direct = page.get_by_role("button", name="Assemble TPB 1")
+    expect(direct).to_be_enabled()
+    direct.click()
+    expect(page.locator(".tp > p[role=status]")).to_have_text("TPB 1 queued for assembly.")
     assert requests == [
-        {"action": "assemble", "revision": 7, "volume": 2, "url": "", "file": ""}
+        {"action": "assemble", "revision": 7, "volume": 2, "url": "", "file": ""},
+        {"action": "assemble", "revision": 7, "volume": 1, "url": "", "file": ""},
     ]
