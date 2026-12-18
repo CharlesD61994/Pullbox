@@ -23,7 +23,7 @@ from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import checksum, recover_issue, safe, stamp, temporary, verify_disassembly
-from .maps import Record, build_key, digest, put, state
+from .maps import Record, build_key, digest, preferences, put, state
 from .ownership import PREFIX, identity, manifest_root, membership, register, valid_manifest
 from .publication import source_path, title
 from .scan_guard import active_transfers
@@ -113,6 +113,7 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
             item["ref"]["issue_id"] for item in other["sources"]
         ):
             raise ValueError("Issue already belongs to another published or pending TPB")
+    prefs = await preferences(db)
     sources = []
     main_locations = set()
     for ref, entry in zip(book["issues"], manifest["issues"], strict=True):
@@ -149,13 +150,19 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
             f, root = rows[0]
         else:
             raise ValueError(f"Issue {issue.id} requires one individual source")
-        if (
-            not root
-            or f.storage_mode != LibraryFileStorageMode.MANAGED
-            or not root.enabled
-            or not root.allow_managed_writes
-        ):
-            raise ValueError("Referenced or read-only files cannot be replaced")
+        if not root or not root.enabled or not root.allow_managed_writes:
+            raise ValueError("Library root is disabled or read-only")
+        referenced = f.storage_mode == LibraryFileStorageMode.REFERENCED
+        if referenced:
+            if not (prefs.in_place and prefs.replace_referenced):
+                raise ValueError(
+                    "Referenced files are protected; enable referenced TPB publication in settings"
+                )
+            # Only a complete reversible index authorizes replacing a reference.
+            if not manifest.get("indexed"):
+                raise ValueError("Rebuild this TPB before replacing referenced files")
+        elif f.storage_mode != LibraryFileStorageMode.MANAGED:
+            raise ValueError("Unsupported source storage mode")
         path = source_path(f.file_path, root.path)
         if not path.is_relative_to(Path(root.path)) or path.resolve() != path:
             raise ValueError("Unsafe library source")
@@ -178,6 +185,7 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
                 ref=identity(issue),
                 file_id=-issue.id if park else f.id,
                 root_id=root.id,
+                **({"storage_mode": f.storage_mode.value} if referenced else {}),
                 **({"parked": park["token"], "backup": str(source)} if park else {}),
                 path=str(path),
                 sha256=sha,
@@ -523,7 +531,8 @@ async def retire_sources(db: AsyncSession, settings: PullboxSettings, token: str
             f.issue_id != issue.id
             or f.file_path != str(path)
             or f.library_root_id != item["root_id"]
-            or f.storage_mode != LibraryFileStorageMode.MANAGED
+            or f.storage_mode.value
+            != item.get("storage_mode", LibraryFileStorageMode.MANAGED.value)
         ):
             raise ValueError("Source association changed")
         other = await db.scalar(
@@ -604,6 +613,9 @@ async def restore_file(db, issue, item, original, backup, path, *, manifest=None
             "file_size": stat.st_size,
             "file_hash": await asyncio.to_thread(checksum, path),
             "source_signature": {},
+            # Reconstructed CBZs are new Pullbox-managed files, not references
+            # to the imported archive that was explicitly retired.
+            "storage_mode": LibraryFileStorageMode.MANAGED,
             "has_comicinfo": next(
                 e["comicinfo"] is not None
                 for e in manifest["issues"]

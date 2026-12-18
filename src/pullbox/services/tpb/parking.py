@@ -12,7 +12,7 @@ from pullbox.models.tpb import TPBState
 
 from . import transfer
 from .archive import checksum
-from .maps import Record, digest, put, state
+from .maps import Record, digest, preferences, put, state
 from .ownership import PREFIX, identity, verified_sources
 
 
@@ -31,6 +31,7 @@ async def describe(db, settings, issue: Issue) -> Record:
 
 async def actions(db, settings, sid: int, mode: str, collected: set[int], blocked: list) -> list:
     result = []
+    prefs = await preferences(db)
     query = (
         select(Issue, TPBState.value)
         .outerjoin(TPBState, TPBState.key == PREFIX + cast(Issue.id, String))
@@ -51,6 +52,16 @@ async def actions(db, settings, sid: int, mode: str, collected: set[int], blocke
                     continue
         if not parked and mode != "tpbs":
             continue
+        if mode == "tpbs" and not parked and prefs.in_place and prefs.replace_referenced:
+            # The opt-in is confined to verified TPB membership. Leave standalone
+            # references visible instead of parking them or blocking other books.
+            modes = (
+                await db.scalars(
+                    select(LibraryFile.storage_mode).where(LibraryFile.issue_id == issue.id)
+                )
+            ).all()
+            if modes == [LibraryFileStorageMode.REFERENCED]:
+                continue
         try:
             if issue.manual_skip:
                 raise ValueError("Skipped issue requires review")

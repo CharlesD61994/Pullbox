@@ -1900,3 +1900,93 @@ async def test_publication_wait_reason_is_scoped_to_series_and_volume(library):
         assert await automatic.queue(db, settings)
         data = await shelf(1, None, db)
         assert data["publication"]["volumes"] == {}
+
+
+async def test_referenced_tpb_requires_explicit_opt_in_and_restores_managed_cbzs(library):
+    from pullbox.models.library import LibraryFileStorageMode
+    from pullbox.services.tpb import series_transfer, transfer
+
+    factory, settings, _ = await online_setup(library, ids=(101, 103))
+    folder = settings.library_root
+    originals = {i: (folder / f"{i}.cbz").read_bytes() for i in (1, 2, 3)}
+    async with factory() as db:
+        for i in (1, 2, 3):
+            f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+            f.storage_mode = LibraryFileStorageMode.REFERENCED
+        await db.commit()
+
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        with pytest.raises(ValueError, match="Referenced"):
+            await transfer.preview(db, settings, 1, 1)
+        prefs = Preferences(enabled=True, in_place=True, mode="tpbs", replace_referenced=True)
+        await put(db, "settings", prefs.model_dump())
+        await db.commit()
+        root = await db.get(LibraryRoot, 1)
+        root.allow_managed_writes = False
+        await db.commit()
+        with pytest.raises(ValueError, match="read-only"):
+            await transfer.preview(db, settings, 1, 1)
+        root.allow_managed_writes = True
+        await db.commit()
+        (folder / "3.cbz").chmod(0o444)
+        with pytest.raises(ValueError, match="Read-only"):
+            await transfer.preview(db, settings, 1, 1)
+        (folder / "3.cbz").chmod(0o644)
+        review = await transfer.preview(db, settings, 1, 1)
+        assert review["single_copy"]
+        assert all(item["storage_mode"] == "referenced" for item in review["sources"])
+        batch = await series_transfer.preview(db, settings, 1, "tpbs")
+        assert not batch["blocked"] and not batch["waiting"]
+        assert [a["action"] for a in batch["actions"]] == ["convert"]
+        token = review["token"]
+        await transfer.stage(db, settings, 1, 1, token)
+        # Revoking permission before retirement must prevent any unlink.
+        await put(db, "settings", prefs.model_copy(update={"replace_referenced": False}).model_dump())
+        await db.commit()
+        with pytest.raises(ValueError, match="Referenced"):
+            await transfer.retire_sources(db, settings, token)
+        for i, content in originals.items():
+            assert (folder / f"{i}.cbz").read_bytes() == content
+        await put(db, "settings", prefs.model_dump())
+        await db.commit()
+        assert (await transfer.retire_sources(db, settings, token))["phase"] == "retired"
+        assert Path(review["destination"]).is_file()
+        assert not (folder / "1.cbz").exists()
+        assert not (folder / "3.cbz").exists()
+        assert (folder / "2.cbz").read_bytes() == originals[2]
+        assert set(await ownership.verified_sources(db, settings.data_dir)) == {1, 3}
+        assert (await transfer.restore_sources(db, settings, token))["phase"] == "restored"
+        assert not Path(review["destination"]).exists()
+        for i in (1, 3):
+            assert_rebuilt(folder / f"{i}.cbz", originals[i])
+            f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+            assert f.storage_mode == LibraryFileStorageMode.MANAGED
+        untouched = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == 2))
+        assert untouched.storage_mode == LibraryFileStorageMode.REFERENCED
+        assert (folder / "2.cbz").read_bytes() == originals[2]
+
+
+async def test_referenced_tpb_refuses_legacy_unindexed_build(library):
+    from pullbox.models.library import LibraryFileStorageMode
+    from pullbox.services.tpb import transfer
+
+    factory, settings = library
+    async with factory() as db:
+        await save(db, settings, book(101, 102))
+        f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == 1))
+        f.storage_mode = LibraryFileStorageMode.REFERENCED
+        await db.commit()
+        await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    settings = settings.model_copy(update={"tpb_reader_root": None})
+    async with factory() as db:
+        await put(
+            db, "settings",
+            Preferences(enabled=True, in_place=True, mode="latest", replace_referenced=True).model_dump(),
+        )
+        await db.commit()
+        with pytest.raises(ValueError, match="Rebuild"):
+            await transfer.preview(db, settings, 1, 1)
+        assert (settings.library_root / "1.cbz").exists()
+        assert (settings.library_root / "2.cbz").exists()

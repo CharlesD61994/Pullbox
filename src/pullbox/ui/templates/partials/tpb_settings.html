@@ -12,6 +12,10 @@
       {{ check("apply","Apply verified covers during assembly") }}
       <label class="tp-check"><input type="checkbox" x-model="options.in_place" :disabled="!online || !!reader">Automatically publish in the comics library</label>
       <small x-show="options.in_place">New indexed TPBs keep one copy of each issue’s pages. After verification, Pullbox deletes the source archives. Issues Only and Legacy rebuild individual CBZs. Keep an external backup and disable other library writers. Disabling publication only pauses transfers.</small>
+      <div class="tp-stack" x-show="options.in_place">
+        {{ check("replace_referenced","Allow publishing verified TPBs from referenced issues") }}
+        <small>Optional: lets Pullbox replace previously referenced archives only after verifying a complete, reversible TPB in a writable library root. Disassembly reconstructs managed CBZ files. Standalone referenced issues remain visible even in TPBs Only. Keep an external backup.</small>
+      </div>
       <label>Default publication mode<select x-model="options.mode">{% include "partials/tpb_modes.html" %}</select></label>
       <small x-text="options.in_place ? 'Uses your existing comics library. Latest keeps uncollected issues visible. TPBs Only keeps them in private recovery storage.' : reader ? 'Point Komga only at '+reader+'/live for managed publication.' : 'Legacy keeps your current layout. Other modes require a reader mount or background in-place publication.'"></small>
       <details>
