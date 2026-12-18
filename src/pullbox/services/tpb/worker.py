@@ -33,6 +33,7 @@ from .maps import (
     digest,
     edition_key,
     effective_book,
+    eligible,
     hydrate_pending,
     isbn_key,
     matches,
@@ -403,6 +404,7 @@ async def cycle(
                     )
                 ).all()
             )
+            automatic_items = None
             for book in plan.books:
                 art = records.get(edition_key(sid, book), {})
                 build = records.get(build_key(sid, book), {})
@@ -424,6 +426,16 @@ async def cycle(
                     or (build.get("file") and build.get("cover") != selected_cover(prefs, art))
                 ):
                     continue
+                if (lane == "build" and prefs.automatic and not build.get("file")
+                        and not build.get("queued") and not build.get("disassembled")):
+                    # Announced trades can have catalogue entries before the issues
+                    # are acquired. Do not report an assembly error for waiting books.
+                    if automatic_items is None:
+                        automatic_items = await catalog(db, sid, [
+                            Ref(**r) for b in plan.books for r in b["issues"]
+                        ], data_dir=settings.data_dir)
+                    if not eligible(book, automatic_items):
+                        continue
                 jobs.append((sid, series, book))
     for sid, series, book in jobs:
         try:
