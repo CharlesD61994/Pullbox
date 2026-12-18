@@ -1809,3 +1809,71 @@ async def test_prepare_pending_tpb_reference_hydrates_exact_identity(library, mo
         plan = await db.get(TPBPlan, 1)
         assert plan.books[0]["issues"][0]["comicvine_id"] == 999
         assert plan.books[0]["issues"][0]["issue_id"] == result["targets"][0]["issue_id"]
+
+
+async def test_cross_series_tpb_single_copy_and_restoration(library, monkeypatch):
+    from pullbox.services.tpb import maintenance, transfer
+
+    factory, settings, b = await online_setup(library, ids=(101, 103, 102, 104))
+    monkeypatch.setattr("pullbox.config.get_settings", lambda: settings)
+    folder = settings.library_root
+    main = folder / "main"
+    annual = folder / "annual"
+    special = folder / "special"
+    for directory in (main, annual, special):
+        directory.mkdir()
+    originals = {}
+    async with factory() as db:
+        for i, directory in ((1, main), (2, main), (3, annual), (4, special)):
+            f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+            path = Path(f.file_path)
+            dest = directory / path.name
+            originals[i] = (dest, path.read_bytes())
+            path.rename(dest)
+            f.file_path = str(dest)
+        await db.commit()
+    with maintenance.serving(settings):
+        await worker.cycle(factory, settings, "build")
+        (dest,) = main.glob("TPB*.cbz")
+        assert not list(annual.glob("TPB*.cbz")) and not list(special.glob("TPB*.cbz"))
+        assert all(not path.exists() for path, _ in originals.values())
+        async with factory() as db:
+            data = await shelf(1, None, db)
+            assert data["details"][1]["published"]
+            tr = data["details"][1]["transfers"][0]
+            row = await transfer.journal(db, tr["token"])
+            assert row["review"]["destination_root_id"] == 1
+            assert set(await ownership.verified_sources(db, settings.data_dir)) == {1, 2, 3, 4}
+            for i in originals:
+                assert (await db.get(Issue, i)).status == IssueStatus.OWNED
+            with zipfile.ZipFile(dest) as z:
+                assert [r["ref"]["issue_id"] for r in json.loads(z.read("Pullbox.json"))["issues"]] == [1, 3, 2, 4]
+        await set_mode(factory, "issues")
+        await worker.cycle(factory, settings, "build")
+        assert not dest.exists()
+        async with factory() as db:
+            for i, (path, before) in originals.items():
+                assert_rebuilt(path, before)
+                f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+                assert f.file_path == str(path)
+                assert (await db.get(Issue, i)).status == IssueStatus.OWNED
+            assert not (await shelf(1, None, db))["details"][1]["published"]
+
+
+async def test_cross_series_transfer_rejects_second_retirement(library):
+    from pullbox.services.tpb import transfer
+
+    factory, settings, b = await online_setup(library, ids=(101, 103))
+    async with factory() as db:
+        draft = Draft(books=[book(103, 104)], revision=0)
+        # Distinct plan for the related series uses an overlapping issue.
+        preview = await boundaries(2, draft, None, db, settings, REQUEST)
+        draft.token = preview["token"]
+        await boundaries(2, draft, None, db, settings, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        first = await transfer.preview(db, settings, 1, 1)
+        await transfer.stage(db, settings, 1, 1, first["token"])
+        with pytest.raises(ValueError, match="another published or pending TPB"):
+            await transfer.preview(db, settings, 2, 1)
+        assert (settings.library_root / "3.cbz").exists()

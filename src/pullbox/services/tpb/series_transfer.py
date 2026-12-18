@@ -26,6 +26,13 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
     volumes = {b["volume"]: b for b in plan.books}
     active_volumes = {r["review"]["volume"] for r in active}
     collected = set()
+    # Reserve mapped issues of other plans from private parking while their
+    # parent collection may still need the original individual archive.
+    other_plans = (await db.scalars(select(TPBPlan).where(TPBPlan.series_id != sid))).all()
+    externally_mapped = {
+        r["issue_id"] for p in other_plans for b in p.books for r in b["issues"]
+        if r["issue_id"] is not None
+    }
     if mode in {"issues", "legacy"}:
         for row in active:
             r = row["review"]
@@ -74,7 +81,10 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
                     **({"single_copy": True} if review.get("single_copy") else {}),
                 }
             )
-    actions.extend(await parking.actions(db, settings, sid, mode, collected, blocked))
+    actions.extend(await parking.actions(
+        db, settings, sid, mode,
+        collected | externally_mapped if mode == "tpbs" else collected, blocked
+    ))
     result = {
         "series_id": sid,
         "mode": mode,

@@ -26,6 +26,7 @@ from .archive import checksum, recover_issue, safe, stamp, temporary, verify_dis
 from .maps import Record, build_key, digest, put, state
 from .ownership import PREFIX, identity, manifest_root, membership, register, valid_manifest
 from .publication import source_path, title
+from .scan_guard import active_transfers
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -103,20 +104,27 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
         or manifest.get("archive") != build.get("file")
     ):
         raise ValueError("No valid assembly manifest")
+    # Cross-series issues are allowed only by their exact reviewed identity.
+    # A source already committed to a different live TPB must not be retired twice.
+    ids = {r["issue_id"] for r in book["issues"]}
+    for active in await active_transfers(db):
+        other = active["review"]
+        if (other["series_id"], other["volume"]) != (sid, volume) and ids.intersection(
+            item["ref"]["issue_id"] for item in other["sources"]
+        ):
+            raise ValueError("Issue already belongs to another published or pending TPB")
     sources = []
-    parent = None
-    root_id = None
+    main_locations = set()
     for ref, entry in zip(book["issues"], manifest["issues"], strict=True):
         issue = await db.get(Issue, ref["issue_id"])
         if (
             not issue
-            or issue.series_id != sid
             or issue.status != IssueStatus.OWNED
             or issue.manual_skip
             or entry.get("ref") != ref
             or not membership(manifest, issue)
         ):
-            raise ValueError("Incomplete or cross-series issue requires manual review")
+            raise ValueError("Incomplete or mismatched issue requires manual review")
         rows = (
             await db.execute(
                 select(LibraryFile, LibraryRoot)
@@ -151,10 +159,8 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
         path = source_path(f.file_path, root.path)
         if not path.is_relative_to(Path(root.path)) or path.resolve() != path:
             raise ValueError("Unsafe library source")
-        if parent is None:
-            parent, root_id = path.parent, root.id
-        if parent != path.parent or root_id != root.id:
-            raise ValueError("Issues must share one managed series directory")
+        if issue.series_id == sid:
+            main_locations.add((path.parent, root.id))
         sha = entry.get("source_sha256")
         if not sha or entry.get("source_name") != path.name:
             raise ValueError("Reassemble to establish the exact original source")
@@ -178,8 +184,19 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
                 size=entry["source_size"],
             )
         )
-    if not sources or parent is None:
-        raise ValueError("No individual sources")
+    if not sources or not main_locations:
+        raise ValueError("TPB requires a managed source in the primary series")
+    # A main-series file establishes the destination. If its issues span
+    # folders, use the explicitly configured series folder only if it is one
+    # of those verified locations. Never choose an Annual's folder by order.
+    if len(main_locations) != 1:
+        main_locations = {
+            (folder, root) for folder, root in main_locations
+            if series.path and folder == Path(series.path)
+        }
+    if len(main_locations) != 1:
+        raise ValueError("Ambiguous primary series destination")
+    parent, root_id = next(iter(main_locations))
     if len({s["path"] for s in sources}) != len(sources):
         raise ValueError("Duplicate source paths")
     # The journal reserves the exact path before it becomes visible.
@@ -202,6 +219,10 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
         sha256=manifest["sha256"],
         sources=sources,
     )
+    if any(Path(item["path"]).parent != parent or item["root_id"] != root_id
+           or item["ref"]["series_id"] != sid for item in sources):
+        # Preserve old journal/token format for existing same-folder transfers.
+        result["destination_root_id"] = root_id
     if manifest.get("indexed"):
         # A CBR, CBT or CB7 will become a CBZ on disassembly. Do not retire
         # sources with known collisions at the future recovery locations.
@@ -365,9 +386,23 @@ async def published_location(db, review: Record) -> Path:
         raise ValueError("Unsafe TPB destination")
     if await db.scalar(select(LibraryFile.id).where(LibraryFile.file_path == str(dest))):
         raise ValueError("TPB destination is now registered to a library file")
-    for item in review["sources"]:
-        if (await checked_location(db, item)).parent != dest.parent:
-            raise ValueError("Published TPB directory changed")
+    anchor = review.get("destination_root_id")
+    if anchor is None:
+        # Compatibility with journals created before multi-series support.
+        for item in review["sources"]:
+            if (await checked_location(db, item)).parent != dest.parent:
+                raise ValueError("Published TPB directory changed")
+    else:
+        # Validate every source independently, including its original root.
+        # Only a primary-series source may establish the TPB destination.
+        found = False
+        for item in review["sources"]:
+            path = await checked_location(db, item)
+            if (item["ref"]["series_id"] == review["series_id"]
+                and item["root_id"] == anchor and path.parent == dest.parent):
+                found = True
+        if not found:
+            raise ValueError("Primary series publication directory changed")
     return dest
 
 

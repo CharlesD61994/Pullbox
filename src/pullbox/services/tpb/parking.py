@@ -13,7 +13,7 @@ from pullbox.models.tpb import TPBState
 from . import transfer
 from .archive import checksum
 from .maps import Record, digest, put, state
-from .ownership import PREFIX, identity
+from .ownership import PREFIX, identity, verified_sources
 
 
 async def describe(db, settings, issue: Issue) -> Record:
@@ -43,6 +43,12 @@ async def actions(db, settings, sid: int, mode: str, collected: set[int], blocke
         if issue.id in collected or issue.issue_type == IssueType.TPB:
             continue
         parked = (own or {}).get("park")
+        # Another series' TPB may already own this issue. Do not require a
+        # phantom individual file or move an enrolled archive a second time.
+        if not parked and (own or {}).get("manifests"):
+            if await verified_sources(db, settings.data_dir, {issue.id}):
+                if not await db.scalar(select(LibraryFile.id).where(LibraryFile.issue_id == issue.id)):
+                    continue
         if not parked and mode != "tpbs":
             continue
         try:
