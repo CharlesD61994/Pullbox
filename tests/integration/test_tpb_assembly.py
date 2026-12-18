@@ -2240,3 +2240,71 @@ async def test_discovery_community_fallback_cannot_assemble_without_review(libra
         assert not data["details"][1]["eligible"]
         assert any("Boundaries require confirmation" in reason
                    for reason in data["details"][1]["blockers"])
+
+
+async def test_discovery_generic_batman_title_prioritizes_publisher_search(monkeypatch):
+    """A short title yields unrelated ISBNs; the first issue's writer disambiguates."""
+    import json
+    import httpx
+    from urllib.parse import parse_qs, urlsplit
+    from pullbox.services.tpb import discovery_sources as src
+
+    editions = [
+        ("9781799516019", "9781799516002", 3, "The Assassination of Bruce Wayne",
+         "Batman #15-19 and Batman 2026 Annual #1", 2027),
+        ("9781799509882", "9781799509899", 2, "Blood and Money", "Batman #7-12", 2026),
+        ("9781799506225", "9781799506232", 1, "Daylight", "Batman #1-6", 2026),
+    ]
+    pages = {}
+    direct = []
+    old_code = "9781799500674"
+    for hc, pb, number, title, contents, year in editions:
+        name = f"Batman Vol. {number}: {title}"
+        direct.append(f"<a href='/book/?isbn={hc}'>{name}</a>")
+        for code, other, fmt in [(hc, pb, "Hardcover"), (pb, hc, "Paperback")]:
+            pages[code] = f"""<h1>{name}</h1><div>Author Matt Fraction</div>
+                <div>Illustrated by Jorge Jiménez</div><div>{fmt} $19.99 DC Comics</div>
+                <div>On sale Jun 02, {year} | 192 Pages | {code}</div>
+                <p>This volume collects {contents}.</p>
+                <a href='/book/?isbn={other}'>{name}</a>
+                <a href='/book/?isbn={old_code}'>Batman Vol. 4: Dark Prisons</a>"""
+    pages[old_code] = f"""<h1>Batman Vol. 4: Dark Prisons</h1>
+        <div>Author Chip Zdarsky</div><div>Paperback DC Comics</div>
+        <div>On sale Mar 04, 2025 | 192 Pages | {old_code}</div>
+        <p>Collects Batman #139-144.</p>"""
+    missing = "9781799505556"
+    checked = []
+    async def read(_client, url):
+        u = urlsplit(url)
+        if u.netloc == "en.wikipedia.org":
+            if "/w/api.php" in url:
+                return json.dumps({"parse": {"title": "Batman", "text":
+                    f"<p>Fictional character in comic books. ISBN {missing}</p>"}})
+            return "<h1>Batman</h1><p>Fictional character</p>"
+        if u.netloc == "openlibrary.org":
+            return json.dumps({"docs": [{"title": "Batman Vol. 1", "isbn": [missing]}]})
+        q = parse_qs(u.query)
+        if u.path == "/" and not q:
+            return "<input type='hidden' name='_wpnonce-search' value='public-form-nonce'>"
+        if "s" in q:
+            assert q["s"] == ["Batman Matt Fraction"]
+            assert q["_wpnonce-search"] == ["public-form-nonce"]
+            return "".join(direct)
+        code = q["isbn"][0]
+        checked.append(code)
+        if code == missing:
+            httpx.Response(404, request=httpx.Request("GET", url)).raise_for_status()
+        return pages[code]
+
+    monkeypatch.setattr(src, "read", read)
+    result = await src.search("Batman", "DC Comics", 2025, [], ("Matt Fraction",))
+    matches = {p.volume: p for p in result.products if src.author_matches(p.author, result.writers)}
+    assert sorted(matches) == [1, 2, 3]
+    assert matches[1].isbn == "9781799506232"
+    assert matches[2].segments[0].numbers == tuple(range(7, 13))
+    assert matches[3].segments[1] == src.Segment("Batman 2026 Annual", (1,))
+    assert checked.index("9781799506232") < checked.index(missing)
+    assert not any("HTTP 404" in n for n in result.notices)
+    assert not result.run_identified  # Generic Wikipedia page is not evidence.
+    assert not src.author_matches("Chip Zdarsky", result.writers)
+    assert not src.trade_title("Batman", "Batman Vol. 1: Daylight Direct Market Exclusive Edition")

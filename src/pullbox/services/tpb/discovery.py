@@ -11,10 +11,11 @@ import time
 from contextlib import suppress
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 
+from pullbox.models.creator import Creator, IssueCreator
 from pullbox.models.issue import Issue, IssueType
 from pullbox.models.publisher import Publisher
 from pullbox.models.series import Series, SeriesType
@@ -40,7 +41,7 @@ async def enqueue(db, sid: int) -> dict:
             old = {**old, "manual": True}
             await put(db, key(sid), old)
         return old
-    row = {**old, "phase": "queued", "manual": True, "status": "TPB discovery queued"}
+    row = {**old, "phase": "queued", "manual": True, "status": "TPB discovery queued", "notices": []}
     await put(db, key(sid), row)
     return row
 
@@ -150,7 +151,29 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
         and b["volume"] == p.volume and sources.norm(b["title"]) == sources.norm(p.title)
         for b in existing for p in result.products
     )
-    for volume, options in sorted(candidate_groups(result.products).items()):
+    eligible = [p for p in result.products if
+                (not series.year_start or p.published.year >= series.year_start) and
+                (not series.year_end or p.published.year <= series.year_end + 3)]
+    # The author and an early first volume explicitly collecting issue #1
+    # establish a run; a recent reprint alone is not enough.
+    author_anchor = bool(series.year_start and any(
+        p.official and p.volume == 1 and p.published.year <= series.year_start + 2
+        and sources.author_matches(p.author, result.writers)
+        and any(sources.norm(seg.series) == sources.norm(series.title) and 1 in seg.numbers
+                for seg in p.segments)
+        for p in eligible
+    ))
+    for volume, options in sorted(candidate_groups(eligible).items()):
+        # The first-issue writer discriminates same-title runs. An author match
+        # is stronger than a generic ISBN hit; mismatched authors are never
+        # automatically verified just because another TPB matched.
+        if result.writers:
+            matched = [p for p in options if p.official and sources.author_matches(p.author, result.writers)]
+            if matched:
+                options = matched
+            elif any(p.official and p.author for p in options):
+                notices.append(f"TPB {volume}: publisher author differs from this series; review required")
+                continue
         # Multiple distinct editions/contents of the same volume are ambiguous.
         distinct = {(p.isbn, sources.norm(p.title),
                      tuple((sources.norm(seg.series), seg.numbers) for seg in p.segments),
@@ -166,7 +189,8 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
             continue
         try:
             refs = await references(db, sid, series.title, p)
-            verified = p.official and anchored
+            author_tied = author_anchor and sources.author_matches(p.author, result.writers)
+            verified = p.official and (author_tied or anchored)
             source_type = "Publisher/distributor paperback catalog" if p.official else "Community collected-edition table"
             b = Book(volume=volume, title=p.title, isbn=p.isbn, publisher=publisher,
                      published=p.published, publisher_cover=p.cover,
@@ -232,13 +256,24 @@ async def one(factory, settings, sid: int, signals) -> None:
         initial = {b["volume"] for b in books}
         identity_before = (series.title, series.year_start, series.publisher_id, series.series_type)
         known = [b["isbn"] for b in reversed(books) if b.get("isbn")]
+        # Match the writer of the first issue (or earliest catalogued issue)
+        # using already stored metadata, with no external credentials.
+        writer_rows = (await db.execute(select(Creator.name, Issue.issue_number)
+            .join(IssueCreator, IssueCreator.creator_id == Creator.id)
+            .join(Issue, Issue.id == IssueCreator.issue_id)
+            .where(Issue.series_id == sid, Issue.issue_type == IssueType.ISSUE,
+                   Issue.issue_number >= 1, Issue.issue_number <= 3,
+                   func.lower(IssueCreator.role).in_(["writer", "script", "story"]))
+            .order_by(Issue.issue_number, Creator.name))).all()
+        writers = tuple(dict.fromkeys(name for name, number in writer_rows
+                                      if number == writer_rows[0][1])) if writer_rows else ()
         await put(db, key(sid), {**old, "phase": "running", "manual": requested,
-                                  "status": "Searching official TPB catalogs"})
+                                  "status": "Searching official TPB catalogs", "notices": []})
         await db.commit()
     if publisher:
         try:
             result = await asyncio.wait_for(sources.search(identity_before[0], publisher,
-                                                          identity_before[1], known), timeout=180)
+                                                          identity_before[1], known, writers), timeout=180)
         except (TimeoutError, ValueError, OSError):
             result = sources.SearchResult([], False, ["Catalog search timed out or failed"], False)
     else:

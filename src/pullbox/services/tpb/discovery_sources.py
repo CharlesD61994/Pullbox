@@ -54,6 +54,7 @@ class Page(HTMLParser):
         self.heading_offsets: list[tuple[str, int]] = []
         self._heading_start = 0
         self.links: list[tuple[str, str]] = []
+        self.search_nonce = ""
         self._hidden = 0
         self._heading: list[str] | None = None
         self._link: tuple[str, list[str]] | None = None
@@ -65,6 +66,10 @@ class Page(HTMLParser):
             self._hidden += 1
         if self._hidden:
             return
+        if tag == "input":
+            values = dict(attrs)
+            if values.get("name") == "_wpnonce-search":
+                self.search_nonce = values.get("value") or ""
         if tag == "h1":
             self._heading = []
             self._heading_start = len(self.parts)
@@ -123,6 +128,7 @@ class Product:
     segments: tuple[Segment, ...]
     source: str
     official: bool = True
+    author: str = ""
 
     @property
     def cover(self) -> str:
@@ -135,6 +141,7 @@ class SearchResult:
     run_identified: bool
     notices: list[str]
     succeeded: bool
+    writers: tuple[str, ...] = ()
 
 
 def trade_title(series: str, title: str) -> tuple[int, str] | None:
@@ -146,7 +153,7 @@ def trade_title(series: str, title: str) -> tuple[int, str] | None:
     subtitle = m[3].strip() if m[3] else title.strip()
     if not 1 <= number <= 999999 or len(subtitle) > 230 or re.search(
         r"\b(?:deluxe|omnibus|compendium|hardcover|variant|box set|reprint|new edition|"
-        r"direct market edition)\b", subtitle, re.I
+        r"direct market(?: exclusive)? edition)\b", subtitle, re.I
     ):
         return None
     return number, subtitle
@@ -216,6 +223,11 @@ def parse_product(page: Page, series: str, publisher: str, isbn: str,
             published = datetime.strptime(m[3], "%B %d, %Y").date()
         except ValueError:
             return None
+    author_match = re.search(
+        r"\bAuthors?\s+(.+?)(?=\s+(?:Illustrated by|Add to Pull List|Added to Pull List|"
+        r"Add to Wish List|Paperback|Trade Paperback|Softcover|Hardcover)\b)",
+        header[:m.start()] + " " + m[1], re.I)
+    author = author_match[1].strip() if author_match else ""
     # Product text is repeated by responsive layouts; require one distinct statement.
     # Preserve structural boundaries (including <br>) when a solicitation
     # omits its final period. A flattened description would consume the
@@ -229,16 +241,16 @@ def parse_product(page: Page, series: str, publisher: str, isbn: str,
     # not silently select a possibly unrelated contents statement.
     if len(lines) != 1:
         # Still expose this matching edition for manual review.
-        return Product(*parsed, isbn, publisher, published, " / ".join(lines)[:800], (), source)
+        return Product(*parsed, isbn, publisher, published, " / ".join(lines)[:800], (), source, author=author)
     line = lines[0]
     return Product(*parsed, isbn, publisher, published, line,
-                   parse_contents(series, line), source)
+                   parse_contents(series, line), source, author=author)
 
 
-def related_isbns(page: Page, series: str) -> list[str]:
+def related_isbns(page: Page, series: str, exact_title: str | None = None) -> list[str]:
     codes = []
     for href, label in page.links:
-        if not trade_title(series, label):
+        if not trade_title(series, label) or (exact_title and norm(label) != norm(exact_title)):
             continue
         parts = urlsplit(href)
         if parts.path.rstrip("/") not in {"", "/book"}:
@@ -315,6 +327,7 @@ def wiki_hints(obj: dict, series: str, year: int | None) -> tuple[list[str], boo
         end = re.search(r"\b(?:references|external links)\b", text, re.I)
         if end:
             text = text[:end.start()]
+    # ISBNs without a year anchor are low-priority hints, not run evidence.
     return list(reversed(isbn_codes(text)))[:MAX_HINTS], identified
 
 
@@ -456,8 +469,15 @@ def wiki_products(obj: dict, series: str, publisher: str, year: int | None) -> l
     return list(dict.fromkeys(results))
 
 
+def author_matches(author: str, writers: tuple[str, ...]) -> bool:
+    # Exact normalized name within the publisher's author field, not a mention
+    # in the description, recommendations or a character name.
+    return any(norm(w) and re.search(r"\b" + re.escape(norm(w)) + r"\b", norm(author))
+               for w in writers)
+
+
 async def search(series: str, publisher: str, year: int | None,
-                 known: list[str]) -> SearchResult:
+                 known: list[str], writers: tuple[str, ...] = ()) -> SearchResult:
     """Wikipedia/Open Library seed ISBNs; PRH confirms cataloged products.
 
     Related publisher product links and known ISBNs also surface future trades
@@ -465,6 +485,8 @@ async def search(series: str, publisher: str, year: int | None,
     """
     known = list(dict.fromkeys(code for code in known if code in isbn_codes(code)))
     hints = known[:2]
+    direct: list[str] = []
+    loose_hints: list[str] = []
     notices: list[str] = []
     products: list[Product] = []
     fallback: list[Product] = []
@@ -474,17 +496,17 @@ async def search(series: str, publisher: str, year: int | None,
     async with httpx.AsyncClient(timeout=7, trust_env=False, follow_redirects=False,
                                  headers={"User-Agent": "Pullbox/1.3 TPB catalog discovery "
                                           "(self-hosted comic library)"}) as client:
-        for title in [series, f"{series} ({year} comic book)"] if year else [series]:
+        for title in [f"{series} ({year} comic book)", series] if year else [series]:
             try:
                 obj = json.loads(await read(client, "https://en.wikipedia.org/w/api.php?" + urlencode(
                     {"action": "parse", "page": title, "prop": "text", "redirects": 1,
                      "format": "json", "formatversion": 2})))
                 codes, tied = wiki_hints(obj, series, year)
-                hints.extend(codes)
+                (hints if tied else loose_hints).extend(codes)
                 fallback.extend(wiki_products(obj, series, publisher, year))
                 identified |= tied
                 succeeded |= "parse" in obj
-                if codes or tied:
+                if tied:
                     break
             except (ValueError, httpx.HTTPError, KeyError, TypeError):
                 notices.append("Wikipedia unavailable")
@@ -492,29 +514,52 @@ async def search(series: str, publisher: str, year: int | None,
         # The MediaWiki API can be blocked while the ordinary article is
         # accessible. Use the actual article heading to preserve exact run matching.
         if not hints or not identified:
+            for title in [f"{series} ({year} comic book)", series] if year else [series]:
+                try:
+                    article = await read(client, "https://en.wikipedia.org/wiki/" +
+                                         quote(title.replace(" ", "_"), safe=""))
+                    page = Page(article)
+                    obj = {"parse": {"title": next(iter(page.headings), ""), "text": article}}
+                    codes, tied = wiki_hints(obj, series, year)
+                    fallback.extend(wiki_products(obj, series, publisher, year))
+                    (hints if tied else loose_hints).extend(codes)
+                    identified |= tied
+                    succeeded |= bool(codes or tied)
+                    if tied:
+                        break
+                except (ValueError, httpx.HTTPError, KeyError, TypeError):
+                    notices.append("Wikipedia article fallback unavailable")
+                    break
+        # Search the distributor itself when the first issue's writer is known
+        # or the bibliographic sources cannot tie the title to a specific run.
+        # PRH's public search form includes a page-specific WordPress nonce.
+        if writers or not identified:
             try:
-                article = await read(client, "https://en.wikipedia.org/wiki/" +
-                                     quote(series.replace(" ", "_"), safe=""))
-                page = Page(article)
-                obj = {"parse": {"title": next(iter(page.headings), ""), "text": article}}
-                codes, tied = wiki_hints(obj, series, year)
-                fallback.extend(wiki_products(obj, series, publisher, year))
-                hints.extend(codes)
-                identified |= tied
-                succeeded |= bool(codes or tied)
+                home = Page(await read(client, "https://prhcomics.com/"))
+                query = f"{series} {writers[0]}" if writers else f"{series} Vol."
+                params = {"s": query}
+                if home.search_nonce:
+                    params["_wpnonce-search"] = home.search_nonce
+                listing = Page(await read(client, "https://prhcomics.com/?" + urlencode(params)))
+                direct.extend(related_isbns(listing, series))
+                succeeded |= bool(direct)
             except (ValueError, httpx.HTTPError, KeyError, TypeError):
-                notices.append("Wikipedia article fallback unavailable")
+                notices.append("Publisher title search unavailable")
         try:
             obj = json.loads(await read(client, "https://openlibrary.org/search.json?" + urlencode(
-                {"title": series, "fields": "title,isbn", "limit": 35, "lang": "en"})))
+                {"title": series, "fields": "title,isbn,first_publish_year", "limit": 35, "lang": "en",
+                 **({"author": writers[0]} if writers else {})})))
             for item in obj.get("docs", []):
+                first_year = item.get("first_publish_year")
+                if isinstance(first_year, int) and year and first_year < year:
+                    continue
                 if trade_title(series, str(item.get("title", ""))):
                     hints.extend(isbn_codes(" ".join(str(x) for x in item.get("isbn", [])[:15])))
             succeeded = True
         except (ValueError, httpx.HTTPError, KeyError, TypeError):
             notices.append("Open Library unavailable")
         # Prioritize established editions and new related links over stale ISBNs.
-        pending = list(dict.fromkeys([p.isbn for p in reversed(fallback)] + hints + known[2:]))[:MAX_HINTS]
+        pending = list(dict.fromkeys(direct + [p.isbn for p in reversed(fallback)] + hints + known[2:] + loose_hints))[:MAX_HINTS]
         visited: set[str] = set()
         while pending and len(visited) < MAX_PRODUCTS and time.monotonic() < deadline:
             code = pending.pop(0)
@@ -531,23 +576,36 @@ async def search(series: str, publisher: str, year: int | None,
                 try:
                     page = Page(await read(client, url))
                     product = parse_product(page, series, publisher, code, url)
-                    if product:
+                    if product and (year is None or product.published.year >= year):
                         products.append(product)
                         succeeded = True
                     # A related-edition link often points to the hardcover
                     # only; inspect that product for its paperback sibling.
                     # Such pages are hints, never accepted as paperback evidence.
-                    if any(trade_title(series, h) for h in page.headings):
+                    heading = next((h for h in page.headings if trade_title(series, h)), None)
+                    if heading:
+                        siblings = [c for c in related_isbns(page, series, heading) if c not in visited]
                         more = [c for c in related_isbns(page, series) if c not in visited]
-                        pending = list(dict.fromkeys(pending + more))[:MAX_HINTS]
+                        targeted = [c for c in pending if c in direct]
+                        # Sibling editions are highest priority, then the direct
+                        # result set, then author recommendations and generic ISBNs.
+                        pending = list(dict.fromkeys(siblings + targeted + more + pending))[:MAX_HINTS]
+                    # Avoid querying every mirror of a definite hardcover when
+                    # its sibling format is already queued. A broken paperback
+                    # parser must still be allowed to try the other storefronts.
+                    if heading and not product and siblings:
+                        break
                     # Check both distributor views for conflicting contents.
                 except (ValueError, httpx.HTTPError, KeyError, TypeError) as exc:
                     reason = (f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError)
                               else str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
-                    notices.append(f"{host}: {reason[:100]}")
+                    # A missing ISBN is an ordinary candidate miss, not a catalog
+                    # outage. A real 403/429 or connection error remains visible.
+                    if not (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404):
+                        notices.append(f"{host}: {reason[:100]}")
         if pending:
             notices.append("Catalog search limit reached; additional editions may require review")
-        if not hints:
+        if not hints and not direct and not loose_hints:
             notices.append("No matching ISBNs found in public bibliographic sources")
         elif not products:
             notices.append(f"No matching publisher paperback found among {len(visited)} ISBN(s) checked")
@@ -558,4 +616,4 @@ async def search(series: str, publisher: str, year: int | None,
         if proposed:
             products.extend(proposed)
             notices.append("Collected-edition table used as review-only fallback; confirm before assembly")
-    return SearchResult(products, identified, list(dict.fromkeys(notices)), succeeded)
+    return SearchResult(products, identified, list(dict.fromkeys(notices)), succeeded, writers)
