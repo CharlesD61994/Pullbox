@@ -18,8 +18,8 @@
   </div>
 </template>
 {% endmacro %}
-<div class="tp tp-shelf" x-data="tpbShelf({{ series.id }})" x-cloak x-show="shelf.enabled || current!==null" :class="{grouped:shelf.enabled && !classic && current===null}" :data-detail-open="current!==null ? 'true' : 'false'">
-  <div x-show="current===null" class="tp-shelf-list">
+<div class="tp tp-shelf" x-data="tpbShelf({{ series.id }})" x-cloak x-show="shelf.enabled || current!==null || editorPage" :class="{grouped:shelf.enabled && !classic && current===null && !editorPage}" :data-detail-open="current!==null || editorPage ? 'true' : 'false'">
+  <div x-show="current===null && !editorPage" class="tp-shelf-list">
   <div class="tp-bar tp-shelf-heading">
     <h2 x-text="'TPBs · '+groups.length"></h2>
     <button class="tp-boundaries" @click="edit()" x-text="selected.length ? 'Create from '+selected.length+' selected' : 'Boundaries'"></button>
@@ -56,10 +56,6 @@
         <button type="button" class="tp-icon" aria-label="Close management menu" @click="closeManagement()">{{ icon('M6 6l12 12M18 6 6 18') }}</button>
       </header>
       <div class="tp-management-list" x-show="managementPanel==='menu'">
-        <h3>Discovery &amp; boundaries</h3>
-        <button :disabled="discoveryBusy || ['queued','running'].includes(shelf.discovery?.phase)" @click="discoverTPBs()" class="tp-menu-item">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}<span x-text="discoveryBusy || ['queued','running'].includes(shelf.discovery?.phase) ? 'Discovering TPBs…' : 'Discover TPBs now'"></span></button>
-        <button @click="edit()" class="tp-menu-item">{{ icon('M4 6h16M4 12h16M4 18h16') }} Edit TPB boundaries</button>
-        <button @click="edit(undefined,true)" class="tp-menu-item">{{ icon('M12 16V4m-5 5 5-5 5 5M4 17v3h16v-3') }} Import series JSON</button>
         <h3 x-show="shelf.batch && groups.length && !classic">Assembly &amp; covers</h3>
         <button x-show="shelf.batch && groups.length && !classic" :disabled="actionBusy" @click="execute('assemble')" class="tp-menu-item">{{ icon('M3 7l9-4 9 4-9 4-9-4zm0 5l9 4 9-4M3 17l9 4 9-4') }} Assemble eligible TPBs</button>
         <button x-show="shelf.batch && groups.length && !classic" :disabled="actionBusy" @click="execute('find')" class="tp-menu-item">{{ icon('M3 4h18v16H3zM3 16l6-6 4 4 3-3 5 5') }} Find missing covers</button>
@@ -174,7 +170,7 @@
   </div>
 
   </div>
-  <section class="tp-detail-page" x-show="current!==null" aria-label="TPB detail">
+  <section class="tp-detail-page" x-show="current!==null && !editorPage" aria-label="TPB detail">
     <div class="tp-detail-back">
       <button type="button" class="tp-detail-back-button" @click="closeDetail()" aria-label="Back to series">{{ icon('M19 12H5m7-7-7 7 7 7') }} {{ series.title }}</button>
     </div>

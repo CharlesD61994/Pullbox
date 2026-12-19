@@ -1,30 +1,87 @@
-<dialog x-ref="editor" aria-label="TPB Boundaries">
-  <div class="tp-stack">
-    <div class="tp-bar"><h2>TPB Boundaries</h2><button @click="$refs.editor.close()">Close</button></div>
-    <template x-if="!review">
-      <div class="tp-stack">
-        <label x-ref="seriesPublicationSetting">Publication for this series
-          <select x-model="override">
-            <option value="">Use global setting</option>
-            {% include "partials/tpb_modes.html" %}
-          </select>
-        </label>
-        <details :open="importOpen">
-          <summary>Import or export JSON (whole series)</summary>
-          <textarea aria-label="Boundary JSON" rows="6" x-model="raw" placeholder='{"books":[{"volume":1,"title":"Origins","issue_range":[1,6]}]}'></textarea>
-          <div class="tp-bar"><button @click="importJSON()">Load pasted JSON</button><button @click="exportJSON()">Export JSON</button></div>
-          <p role="status" x-show="importNotice" x-text="importNotice"></p>
-          <small>The JSON replaces the series map. Future issues remain pending until catalogued.</small>
-        </details>
-        <div class="tp-bar">
-          <select aria-label="TPB to edit" x-model.number="index">
-            <template x-for="(b,i) in draft" :key="i"><option :value="i" x-text="'TPB '+b.volume+' · '+(b.title || 'Untitled')"></option></template>
-          </select>
-          <button @click="addBook()">Add TPB</button>
-          <button x-show="book" @click="removeBook()">Remove</button>
+<section class="tp-editor-page" x-show="editorPage" aria-label="TPB editor">
+  <header class="tp-editor-header">
+    <button type="button" class="tp-detail-back-button" @click="closeEditor()" :disabled="busy">← {{ series.title }}</button>
+    <div class="tp-bar tp-editor-title">
+      <h1 x-ref="editorHeading" tabindex="-1" x-text="editorTitle"></h1>
+      <div class="tp-detail-menu-wrap" x-show="editorPage==='boundaries' && editorPanel==='list' && !review">
+        <button type="button" class="tp-icon tp-detail-menu-trigger" aria-label="Boundary actions" :aria-expanded="editorMenu" :disabled="editorLocked" @click="editorMenu=!editorMenu">⋯</button>
+        <div class="tp-detail-menu" x-show="editorMenu" @click.outside="editorMenu=false" @keydown.escape.stop="editorMenu=false">
+          <button type="button" @click="showEditorJSON()">Import / export series JSON</button>
+          <button type="button" class="warn" x-show="editorDirty" @click="editorMenu=false; discardEditorDraft()">Discard draft</button>
         </div>
-        <template x-if="book">
-          <div class="tp-stack">
+      </div>
+    </div>
+    <small x-show="editorDirty" class="warn">Unsaved changes</small>
+    <p role="status" class="ok" x-show="editorSaved && !editorDirty" x-text="editorSaved"></p>
+  </header>
+
+  <div class="tp-stack" x-show="!editorReady">
+    <p role="status" x-text="detailLoadError || (detailLoaded && !shelf.enabled ? 'TPBs are disabled for this series.' : 'Loading latest boundaries…')"></p>
+    <button x-show="detailLoadError" @click="reload()">Retry</button>
+  </div>
+  <div class="tp-stack" x-show="editorReady">
+    <div class="tp-editor-alert warn" x-show="editorStale">
+      <p role="alert">The saved series map changed while you were editing. Reload the latest boundaries before continuing.</p>
+      <button @click="discardEditorDraft()" :disabled="busy">Discard draft and reload</button>
+    </div>
+
+    <template x-if="editorPage==='boundaries' && !review && editorPanel==='list'">
+      <div class="tp-stack">
+        <div class="tp-editor-toolbar">
+          <button type="button" :disabled="editorLocked || editorDirty" @click="discoverFromBoundaries()" x-text="discoveryRunning ? 'Discovering TPBs…' : 'Discover TPBs now'"></button>
+          <button type="button" class="tp-main" :disabled="editorLocked" @click="preview()">Preview changes</button>
+        </div>
+        <small x-show="editorDirty && !editorStale">Save or discard your draft before discovering more TPBs.</small>
+        <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length" class="tp-editor-discovery">
+          <p role="status" :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
+          <details x-show="shelf.discovery?.notices?.length">
+            <summary>Discovery details</summary>
+            <template x-for="(message,i) in (shelf.discovery?.notices || [])" :key="i"><p class="warn" x-text="message"></p></template>
+          </details>
+        </div>
+        <p role="status" x-show="importNotice" x-text="importNotice"></p>
+        <div class="tp-bar tp-editor-list-heading">
+          <h2 x-text="'TPBs · '+draft.length"></h2>
+          <button type="button" :disabled="editorLocked" @click="addBook()">+ Add TPB</button>
+        </div>
+        <p x-show="!draft.length">No boundaries yet. Discover official collections or add a TPB manually.</p>
+        <div class="tp-editor-list">
+          <template x-for="(b,i) in draft" :key="i">
+            <button type="button" class="tp-editor-book" :disabled="editorLocked" @click="openBook(i)">
+              <div class="tp-editor-book-art">
+                <template x-if="groups.find(g=>g.volume===b.volume)?.cover.thumb">
+                  <img :src="media(groups.find(g=>g.volume===b.volume),'thumb')" alt="" loading="lazy">
+                </template>
+                <span x-show="!groups.find(g=>g.volume===b.volume)?.cover.thumb" aria-hidden="true">▤</span>
+              </div>
+              <span class="tp-editor-book-text">
+                <strong x-text="'TPB '+b.volume+' · '+(b.title || 'Untitled')"></strong>
+                <small><span x-text="draftRange(b)"></span><span x-show="b.confidence" x-text="' · '+b.confidence"></span></small>
+              </span>
+              <span aria-hidden="true">›</span>
+            </button>
+          </template>
+        </div>
+      </div>
+    </template>
+
+    <template x-if="editorPage==='boundaries' && !review && editorPanel==='json'">
+      <div class="tp-stack">
+        <button type="button" class="tp-detail-back-button" @click="doneBook()">← All TPBs</button>
+        <small>Import replaces the entire draft map. Nothing is saved until you preview and confirm.</small>
+        <textarea aria-label="Boundary JSON" rows="9" x-model="raw" placeholder='{"books":[{"volume":1,"title":"Origins","issue_range":[1,6]}]}'></textarea>
+        <div class="tp-editor-toolbar">
+          <button @click="exportJSON()">Export JSON</button>
+          <button class="tp-main" :disabled="editorLocked || !raw.trim()" @click="importJSON()">Load pasted JSON</button>
+        </div>
+        <p role="status" x-show="importNotice" x-text="importNotice"></p>
+      </div>
+    </template>
+
+    <template x-if="editorPage==='boundaries' && !review && editorPanel==='book' && book">
+      <div class="tp-stack">
+        <button type="button" class="tp-detail-back-button" @click="doneBook()">← All TPBs</button>
+        <fieldset class="tp-editor-fields tp-stack" :disabled="editorLocked">
             <div class="tp-pair">
               <label>Volume<input type="number" min="1" x-model.number="draft[index].volume"></label>
               <label>Collection title<input x-model="draft[index].title"></label>
@@ -50,7 +107,7 @@
             <h3>Reading order</h3>
             <small x-show="book.issue_range" x-text="'Range: '+book.issue_range?.join(' – ')"></small>
             <template x-for="(r,i) in book.issues || []" :key="i">
-              <div class="tp-bar">
+              <div class="tp-bar tp-editor-order">
                 <span x-text="(i+1)+'. '+refLabel(r)"></span>
                 <button aria-label="Move up" @click="move(i,i-1)">↑</button>
                 <button aria-label="Move down" @click="move(i,i+1)">↓</button>
@@ -70,25 +127,49 @@
             <button :disabled="!issueLocal" @click="addRef({issue_id:+issueLocal})">Add issue</button>
             <label>Comic Vine issue ID · any series<input type="number" x-model.number="issueCV"></label>
             <button :disabled="!issueCV" @click="addRef({comicvine_id:issueCV}); issueCV=''">Add by ID</button>
-          </div>
-        </template>
-        <button class="tp-main" :disabled="busy" @click="preview()">Preview changes</button>
+
+            <button class="tp-editor-remove" @click="removeBook()">Remove TPB from draft</button>
+        </fieldset>
+        <div class="tp-editor-footer">
+          <button type="button" class="tp-main" @click="doneBook()">Done</button>
+        </div>
       </div>
     </template>
+
+    <template x-if="editorPage==='publication' && !review">
+      <div class="tp-stack">
+        <label>Publication for this series
+          <select x-model="override" :disabled="editorLocked">
+            <option value="">Use global setting</option>
+            {% include "partials/tpb_modes.html" %}
+          </select>
+        </label>
+        <small>Changes how this series is published in the library. TPB boundaries remain unchanged.</small>
+        <button x-show="editorDirty" :disabled="busy" @click="discardEditorDraft()">Discard draft</button>
+        <button class="tp-main" :disabled="editorLocked" @click="preview()">Preview changes</button>
+      </div>
+    </template>
+
     <template x-if="review">
       <div class="tp-stack">
-        <p x-text="'Review all '+review.books.length+' TPBs in this series.'"></p>
-        <p>This will replace the series map. Changed volumes need reassembly. If in-place publication is enabled, verified TPBs can replace and delete the individual archives.</p>
-        <template x-for="b in review.books">
-          <article class="tp-card">
-            <h3 x-text="'TPB '+b.volume+' · '+b.title+' · '+b.confidence"></h3>
-            <template x-for="(r,i) in b.issues" :key="i"><p x-text="refLabel(r,review.items)+' · '+(review.items[r.issue_id]?.status || 'Pending catalogue')"></p></template>
-          </article>
-        </template>
-        <button @click="review=null">Back to editing</button>
-        <button class="tp-main" @click="saveMap()">Confirm and save boundaries</button>
+        <p x-text="editorPage==='publication' ? 'Review the publication mode for this series.' : 'Review all '+review.books.length+' TPBs in this series.'"></p>
+        <p class="warn">If in-place publication is enabled, verified TPBs can replace and delete the individual archives. Changed volumes need reassembly. Keep an external backup.</p>
+        <p x-show="editorPage==='publication'" x-text="'Publication: '+(override ? ({legacy:'Legacy',issues:'Issues Only',tpbs:'TPBs Only',latest:'TPBs + Latest Issues'})[override] : 'Use global setting')"></p>
+        <details :open="editorPage==='boundaries'">
+          <summary x-text="'Review '+review.books.length+' TPBs'"></summary>
+          <template x-for="(b,j) in review.books" :key="j">
+            <article class="tp-card">
+              <h3 x-text="'TPB '+b.volume+' · '+b.title+' · '+b.confidence"></h3>
+              <template x-for="(r,i) in b.issues" :key="i"><p x-text="refLabel(r,review.items)+' · '+(review.items[r.issue_id]?.status || 'Pending catalogue')"></p></template>
+            </article>
+          </template>
+        </details>
+        <div class="tp-editor-toolbar">
+          <button :disabled="busy" @click="review=null; editorScrollTop()">Back to editing</button>
+          <button class="tp-main" :disabled="editorLocked" @click="saveMap()" x-text="busy ? 'Saving…' : editorPage==='publication' ? 'Confirm and save settings' : 'Confirm and save boundaries'"></button>
+        </div>
       </div>
     </template>
-    <p role="alert" class="warn" x-text="error"></p>
+    <p role="alert" class="warn" x-show="error" x-text="error"></p>
   </div>
-</dialog>
+</section>

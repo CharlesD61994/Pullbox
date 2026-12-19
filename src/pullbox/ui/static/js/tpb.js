@@ -147,6 +147,9 @@ function tpbShelf(sid) {
   const empty = () => ({volume:1,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
   let generation = 0, timer, active = true, toastTimer, activityId = 0;
   let pageURL = "", previousHash = "", previousScroll = 0, previousFocus = null, historyListener;
+  let editorReturnHash = "", editorScroll = 0, editorFocus = null;
+  const editorRoute = hash => hash === "#tpb-boundaries" ? "boundaries" :
+    hash === "#tpb-publication" ? "publication" : "";
   const detailVolume = (hash) => {
     const match = /^#tpb-([1-9][0-9]*)$/.exec(hash || "");
     const volume = match ? Number(match[1]) : null;
@@ -159,7 +162,9 @@ function tpbShelf(sid) {
     sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false, menu:false,
     selected:[], pendingSelected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
     searchBusy:false, actionBusy:false, discoveryBusy:false, manualTarget:null,
-    raw:"", review:null, importOpen:false, importNotice:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
+    raw:"", review:null, importNotice:"",
+    editorPage:"", editorPanel:"list", editorReady:false, editorBaseline:"", editorModeBaseline:"",
+    editorMenu:false, editorStale:false, editorSaved:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
     detailTab:"issues", detailMenu:false, detailLoaded:false, detailLoadError:"",
     transferReview:null, transferBusy:false,
@@ -172,15 +177,27 @@ function tpbShelf(sid) {
       if (typeof window !== "undefined") {
         pageURL = window.location.pathname + window.location.search;
         this.current = detailVolume(window.location.hash);
-        if (this.current === null) previousHash = window.location.hash;
+        this.editorPage = editorRoute(window.location.hash);
+        if (this.current === null && !this.editorPage) previousHash = window.location.hash;
         historyListener = event => {
           if (pageURL !== window.location.pathname + window.location.search) return;
           const next = detailVolume(window.location.hash);
-          if (next === null && this.current === null) return;
-          // HTMX restores whole pages on popstate; this is navigation within the
-          // mounted series page. Do not replace its DOM or lose scroll/drafts.
+          const nextEditor = editorRoute(window.location.hash);
+          if (next === null && this.current === null && !this.editorPage && !nextEditor) return;
+          // Keep all TPB views within the mounted series DOM.
           event.stopImmediatePropagation();
-          if (next === null) this.leaveDetail();
+          if (this.editorPage) {
+            if (nextEditor === this.editorPage) return;
+            if (!this.canLeaveEditor()) {
+              window.history.pushState({...window.history.state, pullboxTpbEditor:sid}, "", pageURL+"#tpb-"+this.editorPage);
+              return;
+            }
+            this.leaveEditor();
+            if (!nextEditor && next === this.current) return;
+          }
+          if (nextEditor) {
+            this.openEditor(nextEditor);
+          } else if (next === null) this.leaveDetail();
           else this.enterDetail(next, "issues");
         };
         window.addEventListener("popstate", historyListener, true);
@@ -284,6 +301,7 @@ function tpbShelf(sid) {
           .sort((a,b) => Number(a.number)-Number(b.number));
         const oldDiscovery = this.shelf.discovery;
         this.shelf = data;
+        this.syncEditor();
         if (["queued","running"].includes(oldDiscovery?.phase) &&
             !["queued","running"].includes(data.discovery?.phase) && data.discovery?.status)
           this.reportNotice(data.discovery.status, data.discovery.phase === "completed" ? "success" : "warning");
@@ -360,7 +378,6 @@ function tpbShelf(sid) {
       this.leaveDetail();
     },
     leaveDetail() {
-      if (this.$refs.editor?.open) this.$refs.editor.close();
       this.current = null; this.detailMenu = false;
       this.error = ""; this.notice = ""; this.noticeKind = ""; this.link = ""; this.transferReview = null;
       this.$nextTick(() => {
@@ -387,7 +404,10 @@ function tpbShelf(sid) {
         const report=await tpbRequest(sid+"/discover","POST");
         this.shelf.discovery=report;
         await this.reload();
-      } catch(e) { this.reportNotice(e.message,"warning"); }
+      } catch(e) {
+        if (this.editorPage === "boundaries") this.error=e.message;
+        this.reportNotice(e.message,"warning");
+      }
       finally { this.discoveryBusy=false; }
     },
     async previewSeriesTransfer() {
@@ -489,23 +509,136 @@ function tpbShelf(sid) {
       } catch(e) { this.error = e.message; }
       input.value = "";
     },
-    edit(volume, importing=false, publicationOnly=false) {
+    get discoveryRunning() {
+      return this.discoveryBusy || ["queued","running"].includes(this.shelf.discovery?.phase);
+    },
+    get editorDirty() {
+      return this.editorReady && (JSON.stringify(this.draft) !== this.editorBaseline || this.override !== this.editorModeBaseline);
+    },
+    get editorLocked() {
+      return !this.editorReady || this.busy || this.discoveryRunning || this.editorStale;
+    },
+    get editorTitle() {
+      if (this.editorPage === "publication") return "Publication settings";
+      if (this.review) return "Preview changes";
+      if (this.editorPanel === "book") return "Edit TPB " + (this.book?.volume ?? "");
+      if (this.editorPanel === "json") return "Series JSON";
+      return "TPB Boundaries";
+    },
+    editorScrollTop() {
+      this.$nextTick(() => {
+        if (content()) content().scrollTop = 0;
+        this.$refs.editorHeading?.focus({preventScroll:true});
+      });
+    },
+    resetEditorDraft() {
+      this.draft = copy(this.shelf.books);
+      this.override = this.shelf.mode || "";
+      this.editingRevision = this.shelf.revision;
+      this.editorBaseline = JSON.stringify(this.draft);
+      this.editorModeBaseline = this.override;
+      this.editorReady = this.shelf.enabled !== false && this.shelf.revision != null;
+      this.editorStale = false; this.review = null;
+      this.index = 0;
+    },
+    syncEditor() {
+      if (!this.editorPage) return;
+      if (!this.editorReady) { this.resetEditorDraft(); return; }
+      if (this.editingRevision === this.shelf.revision && this.editorModeBaseline === (this.shelf.mode || "")) return;
+      if (this.editorDirty || this.review || this.busy) {
+        this.editorStale = true; return;
+      }
+      const volume = this.book?.volume;
+      this.resetEditorDraft();
+      if (this.editorPanel === "book") {
+        const index = this.draft.findIndex(b => b.volume === volume);
+        if (index < 0) this.editorPanel = "list";
+        else this.index = index;
+      }
+    },
+    openEditor(page, volume, importing=false) {
       this.closeManagement();
       this.detailMenu = false;
-      this.error = ""; this.raw = ""; this.review = null;
-      this.importOpen = importing; this.importNotice = "";
-      this.editingRevision = this.shelf.revision;
-      this.override = this.shelf.mode || "";
-      this.draft = copy(this.shelf.books);
-      this.index = Math.max(0,this.draft.findIndex(b => b.volume === volume));
-      if (!publicationOnly && !importing && (!this.draft.length || (!volume && this.selected.length))) this.addBook();
-      this.$refs.editor.showModal(); this.$refs.editor?.scrollTo(0,0);
-      if (publicationOnly) this.$nextTick(() => this.$refs.seriesPublicationSetting?.querySelector("select")?.focus());
+      editorScroll = content()?.scrollTop || 0;
+      editorFocus = typeof document !== "undefined" ? document.activeElement : null;
+      this.editorPage = page; this.editorPanel = importing ? "json" : "list";
+      this.editorMenu = false; this.error = ""; this.raw = ""; this.importNotice = ""; this.editorSaved = "";
+      this.resetEditorDraft();
+      if (page === "boundaries" && this.editorReady) {
+        if (volume != null) {
+          const index = this.draft.findIndex(b => b.volume === volume);
+          if (index >= 0) this.openBook(index);
+        } else if (!importing && this.selected.length && !this.editorLocked) this.addBook();
+      }
+      this.editorScrollTop();
+    },
+    edit(volume, importing=false, publicationOnly=false) {
+      if (this.editorPage) return;
+      const page = publicationOnly ? "publication" : "boundaries";
+      if (typeof window !== "undefined") {
+        editorReturnHash = window.location.hash;
+        window.history.pushState({...window.history.state,pullboxTpbEditor:sid}, "", pageURL+"#tpb-"+page);
+      }
+      this.openEditor(page, volume, importing);
+    },
+    canLeaveEditor() {
+      return !this.busy && (!this.editorDirty || confirm("Discard unsaved TPB changes?"));
+    },
+    closeEditor() {
+      if (!this.canLeaveEditor()) return;
+      // Let popstate restore the underlying series or TPB without a second prompt.
+      this.editorBaseline = JSON.stringify(this.draft);
+      this.editorModeBaseline = this.override;
+      if (typeof window !== "undefined") {
+        if (window.history.state?.pullboxTpbEditor === sid) {
+          window.history.back(); return;
+        }
+        window.history.replaceState(window.history.state, "", pageURL+editorReturnHash);
+      }
+      this.leaveEditor();
+    },
+    leaveEditor() {
+      this.editorPage=""; this.editorPanel="list"; this.editorReady=false;
+      this.editorMenu=false; this.editorStale=false; this.review=null; this.error="";
+      this.$nextTick(() => {
+        if (content()) content().scrollTop = editorScroll;
+        if (editorFocus?.isConnected) editorFocus.focus({preventScroll:true});
+      });
+    },
+    discardEditorDraft() {
+      if (this.busy || (this.editorDirty && !confirm("Discard unsaved changes and reload the latest boundaries?"))) return;
+      this.resetEditorDraft(); this.editorPanel="list"; this.raw=""; this.error=""; this.importNotice="";
+      this.editorScrollTop();
+    },
+    openBook(index) {
+      if (this.editorLocked || !this.draft[index] || this.editorPage !== "boundaries") return;
+      this.index=index; this.editorPanel="book"; this.editorMenu=false;
+      this.first=""; this.last=""; this.issueLocal=""; this.issueCV=""; this.filterText=""; this.error="";
+      this.editorScrollTop();
+    },
+    doneBook() {
+      this.editorPanel="list"; this.editorMenu=false; this.error=""; this.editorScrollTop();
+    },
+    showEditorJSON() {
+      if (this.editorLocked || this.editorPage !== "boundaries") return;
+      this.editorPanel="json"; this.editorMenu=false; this.error=""; this.editorScrollTop();
+    },
+    draftRange(b) {
+      if (b.issue_range?.length) return "#"+b.issue_range.join("–");
+      const group = this.groups.find(g => g.volume === b.volume);
+      const original = this.shelf.books.find(item => item.volume === b.volume);
+      if (group && original && JSON.stringify(original.issues) === JSON.stringify(b.issues)) return group.shortRange;
+      return (b.issues || []).length+" issues";
+    },
+    async discoverFromBoundaries() {
+      if (this.editorPage !== "boundaries" || this.editorLocked || this.editorDirty || this.review) return;
+      this.error=""; this.editorSaved=""; await this.discoverTPBs();
     },
     addBook() {
+      if (this.editorLocked || this.editorPage !== "boundaries") return;
       const volume = Math.max(0,...this.draft.map(b => +b.volume)) + 1;
       this.draft.push({...empty(),volume,issues:this.selected.map(id => ({issue_id:+id}))});
-      this.index = this.draft.length - 1;
+      this.openBook(this.draft.length - 1);
     },
     addRef(ref) {
       delete this.book.issue_range;
@@ -514,7 +647,7 @@ function tpbShelf(sid) {
     },
     removeBook() {
       if (confirm("Remove this TPB from the map? Its managed reader copy will be retired after saving.")) {
-        this.draft.splice(this.index,1); this.index = 0;
+        this.draft.splice(this.index,1); this.index = 0; this.doneBook();
       }
     },
     move(i,j) {
@@ -522,12 +655,14 @@ function tpbShelf(sid) {
       if (j >= 0 && j < list.length) list.splice(j,0,list.splice(i,1)[0]);
     },
     importJSON() {
+      if (this.editorLocked || this.editorPage !== "boundaries") return;
       try {
         const data = JSON.parse(this.raw);
         const books = Array.isArray(data) ? data : data.books;
         if (!Array.isArray(books) || books.some(b => !b || typeof b !== "object" || (b.issues && !Array.isArray(b.issues)))) throw Error("Expected a list of TPBs.");
         this.index=0; this.draft=books; this.error="";
-        this.importNotice=books.length+" TPBs loaded for this series. Preview and confirm once to apply all boundaries.";
+        this.importNotice=books.length+" TPBs loaded into the draft. Preview changes before saving.";
+        this.editorPanel="list"; this.editorScrollTop();
       } catch(e) { this.error=e.message; }
     },
     exportJSON() {
@@ -545,7 +680,8 @@ function tpbShelf(sid) {
       setTimeout(() => URL.revokeObjectURL(a.href),1000);
     },
     async preview() {
-      this.error=""; this.busy=true;
+      if (this.editorLocked || !this.editorPage || this.review) return;
+      this.error=""; this.editorSaved=""; this.busy=true;
       const body={books:copy(this.draft),mode:this.override || null,revision:this.editingRevision};
       for (const b of body.books) {
         if (!b.published) delete b.published;
@@ -554,18 +690,22 @@ function tpbShelf(sid) {
       try {
         const data = await tpbRequest(sid+"/boundaries","POST",body);
         this.review = {...data,body};
-        const editor = this.$refs.editor; this.$nextTick(() => editor?.scrollTo(0,0));
+        this.editorScrollTop();
       } catch(e) { this.error=e.message; }
       finally { this.busy=false; }
     },
     async saveMap() {
+      if (!this.review || this.editorLocked || !this.editorPage) return;
       const {token,body} = this.review;
-      this.$refs.editor.close();
-      this.reportNotice("Saving boundaries…","progress");
+      this.busy=true; this.error="";
       try {
         await tpbRequest(sid+"/boundaries","POST",{...body,token});
-        this.review=null; this.reportNotice("TPB boundaries saved.","success"); this.selected=[]; await this.reload();
-      } catch(e) { this.reportNotice(e.message,"warning"); this.error=e.message; this.$refs.editor.showModal(); }
+        const message = this.editorPage === "publication" ? "Publication settings saved." : "TPB boundaries saved.";
+        this.review=null; this.editorPanel="list"; this.editorReady=false;
+        this.editorSaved=message; this.importNotice=""; this.reportNotice(message,"success");
+        this.selected=[]; await this.reload(); this.editorScrollTop();
+      } catch(e) { this.reportNotice(e.message,"warning"); this.error=e.message; }
+      finally { this.busy=false; }
     }
   };
 }

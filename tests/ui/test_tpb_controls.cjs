@@ -9,6 +9,7 @@ const vm = require("node:vm");
 
 const root = resolve(__dirname, "../..");
 const template = readFileSync(resolve(root, "src/pullbox/ui/templates/partials/tpb_shelf.html"), "utf8");
+const editorTemplate = readFileSync(resolve(root, "src/pullbox/ui/templates/partials/tpb_editor.html"), "utf8");
 const source = readFileSync(resolve(root, "src/pullbox/ui/static/js/tpb.js"), "utf8");
 
 function disabledBinding(handler) {
@@ -181,10 +182,11 @@ test("shelf management retains the original series Komga confirmation and transi
 });
 
 test("management dialog retains existing actions and read-only publication preview", () => {
-  for (const handler of ["discoverTPBs()","edit(undefined,true)","execute('assemble')","execute('find')",
+  for (const handler of ["execute('assemble')","execute('find')",
     "previewSeriesTransfer()","edit(undefined,false,true)","searchSelected()","searchIssues(g)","assembleVolume(g.volume)"])
     assert.ok(template.includes('@click="'+handler+'"'),handler);
   assert.match(template,/x-ref="management"/);
+  assert.doesNotMatch(template,/Edit TPB boundaries|Import series JSON|@click="discoverTPBs\(\)"/);
   assert.match(template,/metadata_inherited = true/);
   assert.match(template,/Preview only\. Use this token for offline recovery\./);
   assert.match(template,/group\.warnings/);
@@ -224,10 +226,12 @@ function detailNavigation(initialHash = "", initialState = {htmx:true}) {
   const component=context.tpbShelf(42);
   component.reload=async()=>{};
   component.$nextTick=fn=>fn();
-  component.$refs={management:{open:false},editor:{open:false,showModal(){this.open=true;},close(){this.open=false;},scrollTo(){}},
+  component.$refs={management:{open:false},editorHeading:{focus(){}},
     detailHeading:{focus(){}},detailTabs:{querySelector:()=>({focus(){}})}};
   component.groups=[{volume:1,eligible:true,build:{file:"t.cbz"},cover:{}},{volume:2,eligible:true,build:{},cover:{}}];
   component.shelf.books=[{volume:1,title:"One",issues:[]},{volume:2,title:"Two",issues:[]}];
+  component.shelf.revision=7;
+  component.shelf.enabled=true;
   component.init();
   return {component, context, history, location, content, listeners, focusRestored:()=>focusRestored};
 }
@@ -277,9 +281,13 @@ test("editing boundaries and approving covers preserve the dedicated TPB page", 
   c.edit(1);
   assert.equal(c.current,1);
   assert.equal(c.detailTab,"cover");
-  assert.equal(c.$refs.editor.open,true);
+  assert.equal(c.editorPage,"boundaries");
+  assert.equal(c.editorPanel,"book");
+  assert.equal(t.location.hash,"#tpb-boundaries");
   assert.equal(c.draft[c.index].volume,1);
-  c.$refs.editor.close();
+  c.closeEditor();
+  assert.equal(c.editorPage,"");
+  assert.equal(t.location.hash,"#tpb-1");
   const calls=[];
   t.context.tpbRequest=async(path,method,data)=>{calls.push({path,method,...data});return {queued:1};};
   await c.execute("approve",c.groups[0]);
@@ -312,4 +320,131 @@ test("dedicated detail panels preserve download, boundaries, cover and recovery 
   assert.match(template,/Preview only\. No file has been removed\./);
   assert.match(css,/\.series-domain-page:has\(> \.tp-shelf\[data-detail-open="true"\]\)/);
   assert.match(seriesPage,/class="series-domain-page/);
+});
+
+test("boundaries has one direct discovery action, a single JSON entry and independent publication settings", () => {
+  assert.match(editorTemplate,/<section class="tp-editor-page"/);
+  assert.doesNotMatch(editorTemplate,/<dialog/);
+  assert.match(editorTemplate,/editorPanel==='list'/);
+  assert.match(editorTemplate,/@click="discoverFromBoundaries\(\)"[^>]*Discover TPBs now/);
+  assert.match(editorTemplate,/@click="preview\(\)">Preview changes/);
+  assert.match(editorTemplate,/@click="showEditorJSON\(\)">Import \/ export series JSON/);
+  assert.match(editorTemplate,/editorPage==='publication' && !review/);
+  for (const handler of ["addBook()","removeBook()","addRef({issue_id:+issueLocal})","addRef({comicvine_id:issueCV})",
+    "move(i,i-1)","move(i,i+1)","importJSON()","exportJSON()","saveMap()","doneBook()"])
+    assert.ok(editorTemplate.includes(handler), handler);
+});
+
+test("Done keeps edits in a detached draft and saving submits the reviewed map and revision once", async () => {
+  const t=detailNavigation(), c=t.component;
+  const calls=[];
+  t.context.tpbRequest=async(path,method,data)=>{
+    calls.push({path,method,data:JSON.parse(JSON.stringify(data))});
+    if(!data.token) return {books:data.books,items:{},token:"review-token"};
+    return {revision:8};
+  };
+  c.reload=async()=>{c.shelf.revision=8;c.shelf.books=[{volume:1,title:"Changed",issues:[]},{volume:2,title:"Two",issues:[]}];c.syncEditor();};
+  c.edit();
+  assert.equal(c.editorPanel,"list");
+  c.openBook(0);
+  c.book.title="Changed";
+  c.doneBook();
+  assert.equal(c.editorPanel,"list");
+  assert.equal(c.editorDirty,true);
+  assert.equal(c.shelf.books[0].title,"One");
+  assert.equal(calls.length,0);
+  await c.preview();
+  assert.equal(c.review.token,"review-token");
+  assert.equal(calls[0].data.revision,7);
+  assert.equal(calls[0].data.books[0].title,"Changed");
+  await c.saveMap();
+  assert.equal(calls.length,2);
+  assert.deepEqual(calls[1].data,{...calls[0].data,token:"review-token"});
+  assert.equal(c.editorPage,"boundaries");
+  assert.equal(c.editorDirty,false);
+  assert.equal(c.editorSaved,"TPB boundaries saved.");
+  assert.equal(c.review,null);
+  c.destroy();
+});
+
+test("discovery works on an empty map, updates a clean draft, and cannot overwrite edits", async()=>{
+  const t=detailNavigation(), c=t.component;
+  c.shelf.books=[];
+  c.edit();
+  assert.equal(c.draft.length,0);
+  assert.equal(c.editorPanel,"list");
+  const calls=[];
+  t.context.tpbRequest=async(path,method)=>{calls.push({path,method});return {phase:"queued"};};
+  c.reload=async()=>{
+    c.shelf.discovery={phase:"completed",status:"One TPB discovered"};
+    c.shelf.revision=8;c.shelf.books=[{volume:1,title:"Discovered",issues:[]}];
+    c.syncEditor();
+  };
+  await c.discoverFromBoundaries();
+  assert.deepEqual(calls,[{path:"42/discover",method:"POST"}]);
+  assert.equal(c.draft[0].title,"Discovered");
+  c.openBook(0);c.book.title="My edit";c.doneBook();
+  await c.discoverFromBoundaries();
+  assert.equal(calls.length,1);
+  c.shelf.revision=9;
+  c.shelf.books=[{volume:1,title:"New map",issues:[]}];c.syncEditor();
+  assert.equal(c.draft[0].title,"My edit");
+  assert.equal(c.editorStale,true);
+  await c.preview();assert.equal(calls.length,1);
+  c.discardEditorDraft();
+  assert.equal(c.draft[0].title,"New map");
+  assert.equal(c.editorDirty,false);
+  assert.equal(c.editorStale,false);
+  c.destroy();
+});
+
+test("publication mode previews original boundaries, ignoring selection and without adding a volume",async()=>{
+  const t=detailNavigation(),c=t.component;
+  const calls=[];
+  t.context.tpbRequest=async(path,method,data)=>{calls.push({path,method,data:JSON.parse(JSON.stringify(data))});return {books:data.books,items:{},token:"mode-token"};};
+  c.selected=[11];
+  c.edit(undefined,false,true);
+  assert.equal(c.editorPage,"publication");
+  assert.equal(t.location.hash,"#tpb-publication");
+  assert.equal(c.draft.length,2);
+  c.addBook();assert.equal(c.draft.length,2);
+  c.override="issues";
+  await c.preview();
+  assert.equal(calls[0].data.mode,"issues");
+  assert.deepEqual(calls[0].data.books,c.shelf.books);
+  c.destroy();
+});
+
+test("leave and browser Back protect an unsaved draft and return to the original series",()=>{
+  const t=detailNavigation(),c=t.component;
+  c.edit();c.openBook(0);c.book.title="Changed";c.doneBook();
+  t.context.confirm=()=>false;
+  c.closeEditor();assert.equal(c.editorPage,"boundaries");
+  t.history.back();assert.equal(c.editorPage,"boundaries");
+  assert.equal(t.location.hash,"#tpb-boundaries");
+  assert.equal(c.draft[0].title,"Changed");
+  t.context.confirm=()=>true;
+  c.closeEditor();assert.equal(c.editorPage,"");assert.equal(t.location.hash,"");
+  assert.equal(t.content.scrollTop,620);
+  assert.equal(t.history.forward(),true);
+  assert.equal(c.editorPage,"boundaries");assert.equal(c.draft[0].title,"One");
+  c.destroy();
+});
+
+test("JSON import is only a draft, and a failed save retains the exact review for retry",async()=>{
+  const t=detailNavigation(),c=t.component;
+  c.edit();c.showEditorJSON();
+  c.raw='{"books":[{"volume":3,"title":"Three","issue_range":[13,17]}]}';
+  c.importJSON();assert.equal(c.editorPanel,"list");assert.equal(c.editorDirty,true);
+  let requests=0;
+  t.context.tpbRequest=async(path,method,data)=>{
+    requests++;
+    if(data.token) throw Error("Save failed.");
+    return {books:data.books,items:{},token:"token"};
+  };
+  await c.preview();assert.equal(c.review.body.books[0].volume,3);
+  await c.saveMap();
+  assert.equal(requests,2);assert.equal(c.editorPage,"boundaries");assert.equal(c.review.token,"token");
+  assert.equal(c.error,"Save failed.");assert.equal(c.busy,false);
+  c.destroy();
 });
