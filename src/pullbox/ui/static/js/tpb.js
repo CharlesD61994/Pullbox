@@ -32,7 +32,9 @@ function tpbMetadataRepair(sid = null) {
         const result = await tpbRequest("metadata/status");
         if (!active) return;
         this.metadataConfigured = result.configured;
+        const previous = this.metadataState;
         this.metadataState = result;
+        this.onMetadataStatus?.(previous, result);
       } catch(e) { if (active) this.metadataNotice = e.message; }
       if (active) timer = setTimeout(() => this.refreshMetadataStatus(),
         this.metadataRunning ? 2500 : 15000);
@@ -112,11 +114,41 @@ function tpbAssemblyStatus(info, total, data) {
   return info.build.status || (info.eligible ? "Ready to assemble" : "Waiting");
 }
 
+// Only abbreviate genuine consecutive issue numbers within the host series.
+function tpbIssueRange(rows, sid) {
+  const exact = rows.map(r => (r.series_id === sid ? "" : (r.series || "Other series") + " ") + "#" + r.number).join(", ");
+  if (!rows.length) return { exact, short: "" };
+  if (rows.some(r => r.series_id !== sid)) return { exact, short: "Multi-series" };
+  const numbers = rows.map(r => String(r.number));
+  const consecutive = numbers.every((n,i) => /^(0|[1-9][0-9]*)$/.test(n) &&
+    Number.isSafeInteger(Number(n)) && (i===0 || Number(n)===Number(numbers[i-1])+1));
+  const short = consecutive && numbers.length > 1 ? "#" + numbers[0] + "–" + numbers.at(-1) :
+    numbers.slice(0,3).map(n=>"#"+n).join(", ") + (numbers.length>3 ? " +" + (numbers.length-3) : "");
+  return {exact, short};
+}
+
+function tpbCardWarnings(g, data) {
+  const notes = [...(g.blockers || [])];
+  if (g.missing_extras) notes.push("Missing extras: " + g.missing_extras);
+  if (!g.cover.queued && !g.approved) notes.push(g.cover.status || "Cover missing");
+  if (g.build.error) notes.push(g.build.status || "Assembly failed");
+  if (g.build.file && !g.published && !tpbInPlace(data) && !g.build.error && !g.build.queued && g.progress == null)
+    notes.push("Local CBZ only · original issues retained");
+  if (g.status === "Awaiting publication" && g.publicationReason) notes.push(g.publicationReason);
+  for (const tr of g.transfers || []) {
+    if (tr.phase !== "retired") notes.push("Transfer · " + tr.phase);
+    else if (tr.manifest !== g.build.manifest) notes.push("Published · rebuild not yet applied");
+  }
+  return [...new Set(notes)];
+}
+
 function tpbShelf(sid) {
   const copy = obj => JSON.parse(JSON.stringify(obj));
   const empty = () => ({volume:1,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
-  let generation = 0, timer, active = true;
+  let generation = 0, timer, active = true, toastTimer, activityId = 0;
+  const metadata = tpbMetadataRepair(sid);
   return {
+    ...metadata,
     sid, shelf:{books:[],items:{},details:{}}, groups:[], loose:[], limit:50, classic:false, menu:false,
     selected:[], pendingSelected:[], expanded:{}, notice:"", error:"", busy:false, draft:[], index:0,
     searchBusy:false, actionBusy:false, discoveryBusy:false, manualTarget:null,
@@ -124,8 +156,78 @@ function tpbShelf(sid) {
     editingRevision:0, override:"", current:null, filterText:"",
     transferReview:null, transferBusy:false,
     seriesTransferReview:null, seriesTransferMode:"latest", seriesTransferBusy:false,
-    init() { this.reload(); },
-    destroy() { active = false; clearTimeout(timer); },
+    managementPanel:"menu", toast:null, activity:[], noticeKind:"",
+    get metadataRunning() {
+      return ["queued", "running"].includes(this.metadataState.manual?.phase);
+    },
+    init() { metadata.init.call(this); this.reload(); },
+    destroy() {
+      active = false; clearTimeout(timer); clearTimeout(toastTimer);
+      metadata.destroy.call(this);
+    },
+    dismissToast() {
+      if (toastTimer != null) clearTimeout(toastTimer);
+      this.toast = null;
+    },
+    reportNotice(message, kind="info") {
+      this.notice = message;
+      this.noticeKind = kind;
+      if (!message || kind === "progress") return;
+      const entry = {id:++activityId, text:message, kind};
+      if (this.activity[0]?.text !== message || this.activity[0]?.kind !== kind)
+        this.activity = [entry, ...this.activity].slice(0,30);
+      this.dismissToast();
+      this.toast = entry;
+      if (kind !== "warning" && typeof setTimeout === "function")
+        toastTimer = setTimeout(() => { if (active && this.toast?.id === entry.id) this.toast = null; }, 6500);
+    },
+    onMetadataStatus(previous, result) {
+      if ((result.manual?.sid == null || result.manual.sid === sid) &&
+          ["queued","running"].includes(previous.manual?.phase) &&
+          !["queued","running"].includes(result.manual?.phase) && result.manual?.status) {
+        this.reportNotice(result.manual.status, result.manual.phase === "complete" ? "success" : "warning");
+      }
+    },
+    get metadataAttention() {
+      return !!(this.metadataNotice || this.metadataReview?.unmatched ||
+        this.metadataReview?.trash === false ||
+        ((this.metadataState.manual?.sid == null || this.metadataState.manual.sid === sid) &&
+          ["failed","attention"].includes(this.metadataState.manual?.phase)) ||
+        this.metadataState.automatic?.phase === "failed");
+    },
+    get activeSummary() {
+      const tasks = [];
+      if (this.discoveryBusy || ["queued","running"].includes(this.shelf.discovery?.phase)) tasks.push("Discovering TPBs");
+      if (this.metadataRunning || this.metadataBusy) tasks.push("Komga repair");
+      if (this.groups.some(g=>g.cover.queued)) tasks.push("Finding covers");
+      if (this.groups.some(g=>g.progress != null || g.build.queued)) tasks.push("Assembling");
+      if (this.groups.some(g=>g.status === "Awaiting publication") && !["attention","blocked","failed"].includes(this.shelf.publication?.phase))
+        tasks.push("Publishing");
+      if (this.seriesTransferBusy) tasks.push("Verifying publication");
+      if (this.searchBusy) tasks.push("Searching issues");
+      if (this.noticeKind === "progress" && this.notice && !tasks.length) tasks.push(this.notice);
+      return tasks.join(" · ");
+    },
+    get attentionSummary() {
+      const warnings = [];
+      if (["attention","failed"].includes(this.shelf.discovery?.phase)) warnings.push("Discovery needs review");
+      if (["blocked","attention","failed"].includes(this.shelf.publication?.phase)) warnings.push("Library publication needs review");
+      if (this.metadataAttention) warnings.push("Komga needs review");
+      return warnings.join(" · ");
+    },
+    get managementTitle() {
+      return ({menu:"Manage TPBs",publication:"Library publication",komga:"Komga metadata",activity:"Activity & results"})[this.managementPanel];
+    },
+    showManagement(panel="menu") {
+      this.managementPanel = panel;
+      this.menu = true;
+      this.$refs.management.showModal();
+      this.$refs.management.scrollTop = 0;
+    },
+    closeManagement() {
+      if (this.$refs.management?.open) this.$refs.management.close();
+      this.menu = false;
+    },
     async reload() {
       const ticket = ++generation;
       clearTimeout(timer);
@@ -145,12 +247,18 @@ function tpbShelf(sid) {
           const owned = rows.filter(r => r.owned).length;
           const status = tpbAssemblyStatus(info, rows.length, data);
           if (info.published) this.expanded[b.volume] = false;
-          return {...b,...info,rows,owned,status,publicationReason:data.publication?.volumes?.[b.volume] || "",range:rows.map(r =>
-            (r.series_id !== sid ? r.series + " " : "") + "#" + r.number).join(", ")};
+          const range = tpbIssueRange(rows,sid);
+          const g = {...b,...info,rows,owned,status,publicationDate:b.published,
+            publicationReason:data.publication?.volumes?.[b.volume] || "",range:range.exact,shortRange:range.short};
+          return {...g,warnings:tpbCardWarnings(g,data)};
         });
         this.loose = Object.values(data.items).filter(r => r.series_id === sid && !assigned.has(r.issue_id))
           .sort((a,b) => Number(a.number)-Number(b.number));
+        const oldDiscovery = this.shelf.discovery;
         this.shelf = data;
+        if (["queued","running"].includes(oldDiscovery?.phase) &&
+            !["queued","running"].includes(data.discovery?.phase) && data.discovery?.status)
+          this.reportNotice(data.discovery.status, data.discovery.phase === "completed" ? "success" : "warning");
         if (this.current && !this.group) this.$refs.actions.close();
         const assembling = this.groups.some(g => g.build.queued || g.progress != null);
         const publishing = ["queued","running","review","deferred","waiting"].includes(data.publication?.phase)
@@ -160,7 +268,7 @@ function tpbShelf(sid) {
         timer = setTimeout(() => this.reload(), assembling ? 1000 : (publishing || covers || discovering) ? 5000 : 45000);
       } catch(e) {
         if (ticket !== generation || !active) return;
-        this.notice = e.message;
+        if (this.activity[0]?.text !== e.message) this.reportNotice(e.message,"warning");
         // A temporary admission pause during publication must not stop live progress.
         timer = setTimeout(() => this.reload(), 5000);
       }
@@ -188,24 +296,25 @@ function tpbShelf(sid) {
       return file ? "/api/v1/tpb/" + sid + "/file/" + g.volume + "/" + kind + "?v=" + file : null;
     },
     actions(g) {
+      this.closeManagement();
       this.current = g.volume; this.error = ""; this.notice = ""; this.link = ""; this.transferReview=null;
       this.$refs.actions.showModal();
     },
     async discoverTPBs() {
       if (this.discoveryBusy || ["queued","running"].includes(this.shelf.discovery?.phase)) return;
-      this.discoveryBusy=true; this.notice="";
+      this.discoveryBusy=true; this.notice=""; this.noticeKind="";
       try {
         const report=await tpbRequest(sid+"/discover","POST");
         this.shelf.discovery=report;
         await this.reload();
-      } catch(e) { this.notice=e.message; }
+      } catch(e) { this.reportNotice(e.message,"warning"); }
       finally { this.discoveryBusy=false; }
     },
     async previewSeriesTransfer() {
-      this.seriesTransferBusy=true; this.seriesTransferReview=null; this.notice="";
+      this.seriesTransferBusy=true; this.seriesTransferReview=null; this.notice=""; this.noticeKind="";
       try {
         this.seriesTransferReview=await tpbRequest(sid+"/transfer-series/preview?mode="+this.seriesTransferMode);
-      } catch(e) { this.notice=e.message; }
+      } catch(e) { this.reportNotice(e.message,"warning"); }
       finally { this.seriesTransferBusy=false; }
     },
     async previewTransfer(g) {
@@ -221,14 +330,14 @@ function tpbShelf(sid) {
       const g = this.groups.find(item => item.volume === volume);
       if (this.actionBusy) return;
       if (!g || !g.eligible || g.build.queued || g.progress != null) {
-        this.error = this.notice = "This TPB is not eligible. Review assembly status.";
+        this.error = "This TPB is not eligible. Review assembly status."; this.reportNotice(this.error,"warning");
         return;
       }
       await this.execute("assemble", g);
     },
     async searchIssues(g, positions=null) {
       if (this.searchBusy || g.published) return;
-      this.searchBusy=true; this.notice="Preparing missing issues…"; this.manualTarget=null;
+      this.searchBusy=true; this.reportNotice("Preparing missing issues…","progress"); this.manualTarget=null;
       try {
         const data = await tpbRequest(sid+"/prepare-issues","POST",
           {volume:g.volume,positions,revision:this.shelf.revision});
@@ -238,7 +347,7 @@ function tpbShelf(sid) {
           if (target.review && !confirm("Catalogue match: "+label+". Search this individual issue?")) {
             reports.push(label+": catalogue match not confirmed"); continue;
           }
-          this.notice="Searching "+label+"…";
+          this.reportNotice("Searching "+label+"…","progress");
           try {
             const result=await tpbApi("issues/"+target.issue_id+"/download","POST");
             reports.push(label+": "+(result.message || result.status));
@@ -246,10 +355,10 @@ function tpbShelf(sid) {
               this.manualTarget=target;
           } catch(e) { reports.push(label+": "+e.message); }
         }
-        this.notice=reports.join(" · ") || "No eligible missing issues.";
+        this.reportNotice(reports.join(" · ") || "No eligible missing issues.",this.manualTarget ? "warning" : "info");
         this.selected=[]; this.pendingSelected=[];
         await this.reload();
-      } catch(e) { this.notice=e.message; }
+      } catch(e) { this.reportNotice(e.message,"warning"); }
       finally { this.searchBusy=false; }
     },
     async searchSelected() {
@@ -265,7 +374,7 @@ function tpbShelf(sid) {
         const g=this.groups.find(item=>item.volume===selection.volume);
         if (g) { await this.searchIssues(g,selection.positions); reports.push(this.notice); }
       }
-      this.notice=reports.join(" · ") || "Select missing issues in a TPB.";
+      this.reportNotice(reports.join(" · ") || "Select missing issues in a TPB.", "info");
     },
     async execute(action,g=null,url="") {
       if (action === "approve" && !confirm("Approve this artwork for this edition? The existing local TPB may be rebuilt.")) return;
@@ -274,16 +383,17 @@ function tpbShelf(sid) {
         "Assemble eligible TPBs and refresh managed reader copies?")) return;
       if (this.actionBusy) return;
       this.actionBusy=true;
-      this.error = ""; this.notice = action === "assemble" ?
-        (g ? "Queuing TPB " + g.volume + "…" : "Queuing eligible TPBs…") : "";
+      this.error = "";
+      this.reportNotice(action === "assemble" ?
+        (g ? "Queuing TPB " + g.volume + "…" : "Queuing eligible TPBs…") : "Working…","progress");
       try {
         const resp = await tpbRequest(sid + "/actions","POST",{action,revision:this.shelf.revision,
           volume:g?.volume || null,url,file:g?.cover.file || ""});
-        this.notice = action === "approve" ? "Cover approved." :
-          action === "assemble" && g ? "TPB " + g.volume + " queued for assembly." : resp.queued + " queued";
+        this.reportNotice(action === "approve" ? "Cover approved." :
+          action === "assemble" && g ? "TPB " + g.volume + " queued for assembly." : resp.queued + " queued","success");
         await this.reload();
         if (!["find","find_isbn","assemble"].includes(action)) this.$refs.actions.close();
-      } catch(e) { this.error = this.notice = e.message; }
+      } catch(e) { this.error=e.message; this.reportNotice(e.message,"warning"); }
       finally { this.actionBusy=false; }
     },
     async upload(input) {
@@ -298,7 +408,8 @@ function tpbShelf(sid) {
       } catch(e) { this.error = e.message; }
       input.value = "";
     },
-    edit(volume, importing=false) {
+    edit(volume, importing=false, publicationOnly=false) {
+      this.closeManagement();
       this.$refs.actions.close();
       this.error = ""; this.raw = ""; this.review = null;
       this.importOpen = importing; this.importNotice = "";
@@ -306,8 +417,9 @@ function tpbShelf(sid) {
       this.override = this.shelf.mode || "";
       this.draft = copy(this.shelf.books);
       this.index = Math.max(0,this.draft.findIndex(b => b.volume === volume));
-      if (!importing && (!this.draft.length || (!volume && this.selected.length))) this.addBook();
+      if (!publicationOnly && !importing && (!this.draft.length || (!volume && this.selected.length))) this.addBook();
       this.$refs.editor.showModal(); this.$refs.editor?.scrollTo(0,0);
+      if (publicationOnly) this.$nextTick(() => this.$refs.seriesPublicationSetting?.querySelector("select")?.focus());
     },
     addBook() {
       const volume = Math.max(0,...this.draft.map(b => +b.volume)) + 1;
@@ -368,11 +480,11 @@ function tpbShelf(sid) {
     async saveMap() {
       const {token,body} = this.review;
       this.$refs.editor.close();
-      this.notice="Saving boundaries…";
+      this.reportNotice("Saving boundaries…","progress");
       try {
         await tpbRequest(sid+"/boundaries","POST",{...body,token});
-        this.review=null; this.notice="TPB boundaries saved."; this.selected=[]; await this.reload();
-      } catch(e) { this.notice=e.message; this.error=e.message; this.$refs.editor.showModal(); }
+        this.review=null; this.reportNotice("TPB boundaries saved.","success"); this.selected=[]; await this.reload();
+      } catch(e) { this.reportNotice(e.message,"warning"); this.error=e.message; this.$refs.editor.showModal(); }
     }
   };
 }

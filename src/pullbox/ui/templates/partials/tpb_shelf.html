@@ -18,34 +18,59 @@
   </div>
 </template>
 {% endmacro %}
-<div class="tp" x-data="tpbShelf({{ series.id }})" x-cloak x-show="shelf.enabled" :class="{grouped:shelf.enabled && !classic}">
-  <div class="tp-bar">
+<div class="tp tp-shelf" x-data="tpbShelf({{ series.id }})" x-cloak x-show="shelf.enabled" :class="{grouped:shelf.enabled && !classic}">
+  <div class="tp-bar tp-shelf-heading">
     <h2 x-text="'TPBs · '+groups.length"></h2>
-    <button class="tp-boundaries" @click="edit()" x-text="selected.length ? 'Create from '+selected.length+' selected' : 'TPB Boundaries'"></button>
-    <button @click="menu=!menu" :aria-expanded="menu" aria-label="More TPB options" class="tp-icon">{{ icon('M4 6h16M4 12h16M4 18h16') }}</button>
+    <button class="tp-boundaries" @click="edit()" x-text="selected.length ? 'Create from '+selected.length+' selected' : 'Boundaries'"></button>
+    <button type="button" @click="showManagement()" :aria-expanded="menu" aria-haspopup="dialog" aria-label="Manage TPBs" class="tp-icon">{{ icon('M4 6h16M4 12h16M4 18h16') }}</button>
   </div>
-  <div class="tp-bar">
-    <button @click="edit(undefined,true)">Import series JSON</button>
-    <button :disabled="discoveryBusy || ['queued','running'].includes(shelf.discovery?.phase)" @click="discoverTPBs()" x-text="['queued','running'].includes(shelf.discovery?.phase) ? 'Discovering TPBs…' : 'Discover TPBs now'"></button>
-  </div>
-  <p role="status" x-show="shelf.discovery?.status" :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
-  <details x-show="shelf.discovery?.notices?.length">
-    <summary>TPB discovery review</summary>
-    <template x-for="(message,i) in (shelf.discovery?.notices || [])" :key="i"><p class="warn" x-text="message"></p></template>
-  </details>
-  <div class="tp-bar" x-show="menu">
-    <button @click="classic=!classic" x-text="classic ? 'Grouped issues' : 'All issues'"></button>
+  <div class="tp-bar tp-shelf-toolbar">
+    <button @click="classic=!classic" :aria-pressed="classic" x-text="classic ? 'Grouped issues' : 'All issues'"></button>
     <button @click="reload()" class="tp-icon" aria-label="Refresh TPBs">{{ icon('M20 11a8 8 0 1 0-2 6M20 4v7h-7') }}</button>
+    <button class="tp-main tp-batch" x-show="shelf.batch && groups.length && !classic"
+      :disabled="!!(actionBusy || !groups.some(g=>g.eligible && !g.published && !g.build.queued && g.progress == null))"
+      @click="execute('assemble')">{{ icon('M3 7l9-4 9 4-9 4-9-4zm0 5l9 4 9-4M3 17l9 4 9-4') }} Assemble all</button>
   </div>
-  <div class="tp-bar" x-show="menu && shelf.batch && groups.length && !classic">
-    <button @click="execute('assemble')">Assemble eligible</button>
-    <button @click="execute('find')">Find missing covers</button>
+  <div class="tp-shelf-feedback" x-show="activeSummary || attentionSummary || toast">
+    <div class="tp-feedback-line" role="status" x-show="activeSummary">
+      <span class="tp-spinner" aria-hidden="true"></span><span x-text="activeSummary"></span>
+      <button class="tp-text-button" @click="showManagement('activity')">Details</button>
+    </div>
+    <div class="tp-feedback-line warn" x-show="attentionSummary">
+      {{ icon('M12 3 2 21h20L12 3zm0 6v5m0 3h.01') }}<span x-text="attentionSummary"></span>
+      <button class="tp-text-button" @click="showManagement(metadataAttention ? 'komga' : 'activity')">Review</button>
+    </div>
+    <div class="tp-feedback-line" :class="{ok:toast?.kind==='success',warn:toast?.kind==='warning'}" role="status" x-show="toast">
+      <span class="tp-toast-message" x-text="toast?.text"></span>
+      <button class="tp-text-button" @click="showManagement('activity')">Details</button>
+      <button class="tp-text-button" aria-label="Dismiss notification" @click="dismissToast()">×</button>
+    </div>
   </div>
-  <div x-show="menu">
-    {% set metadata_sid = series.id %}{% include "partials/tpb_metadata.html" %}
-  </div>
-  <details x-show="menu">
-    <summary>Preview in-place series publication</summary>
+
+  <dialog x-ref="management" class="tp-management" aria-labelledby="tp-management-title-{{ series.id }}" @close="menu=false">
+    <div class="tp-management-inner">
+      <header class="tp-bar tp-management-heading">
+        <button type="button" class="tp-icon" x-show="managementPanel!=='menu'" aria-label="Back to management menu" @click="managementPanel='menu'">{{ icon('M19 12H5m7-7-7 7 7 7') }}</button>
+        <h2 id="tp-management-title-{{ series.id }}" x-text="managementTitle"></h2>
+        <button type="button" class="tp-icon" aria-label="Close management menu" @click="closeManagement()">{{ icon('M6 6l12 12M18 6 6 18') }}</button>
+      </header>
+      <div class="tp-management-list" x-show="managementPanel==='menu'">
+        <h3>Discovery &amp; boundaries</h3>
+        <button :disabled="discoveryBusy || ['queued','running'].includes(shelf.discovery?.phase)" @click="discoverTPBs()" class="tp-menu-item">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}<span x-text="discoveryBusy || ['queued','running'].includes(shelf.discovery?.phase) ? 'Discovering TPBs…' : 'Discover TPBs now'"></span></button>
+        <button @click="edit()" class="tp-menu-item">{{ icon('M4 6h16M4 12h16M4 18h16') }} Edit TPB boundaries</button>
+        <button @click="edit(undefined,true)" class="tp-menu-item">{{ icon('M12 16V4m-5 5 5-5 5 5M4 17v3h16v-3') }} Import series JSON</button>
+        <h3 x-show="shelf.batch && groups.length && !classic">Assembly &amp; covers</h3>
+        <button x-show="shelf.batch && groups.length && !classic" :disabled="actionBusy" @click="execute('assemble')" class="tp-menu-item">{{ icon('M3 7l9-4 9 4-9 4-9-4zm0 5l9 4 9-4M3 17l9 4 9-4') }} Assemble eligible TPBs</button>
+        <button x-show="shelf.batch && groups.length && !classic" :disabled="actionBusy" @click="execute('find')" class="tp-menu-item">{{ icon('M3 4h18v16H3zM3 16l6-6 4 4 3-3 5 5') }} Find missing covers</button>
+        <h3>Library &amp; Komga</h3>
+        <button @click="managementPanel='publication'" class="tp-menu-item">{{ icon('M3 5h7a2 2 0 0 1 2 2v14a2 2 0 0 0-2-2H3zm18 0h-7a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h7z') }} Preview library publication</button>
+        <button @click="managementPanel='komga'" class="tp-menu-item">{{ icon('M14 6a5 5 0 0 0-7 6L2 17l5 5 5-5a5 5 0 0 0 6-7l-3 3-4-4z') }} Repair Komga metadata</button>
+        <button @click="edit(undefined,false,true)" class="tp-menu-item">{{ icon('M12 2v4m0 12v4M2 12h4m12 0h4M5 5l3 3m8 8 3 3M5 19l3-3m8-8 3-3M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0') }} Publication settings</button>
+        <h3>Diagnostics</h3>
+        <button @click="managementPanel='activity'" class="tp-menu-item">{{ icon('M3 12a9 9 0 1 0 3-7M3 4v6h6M12 7v5l3 2') }} Activity &amp; results<span class="warn" x-show="attentionSummary"> · Review</span></button>
+      </div>
+      <section class="tp-stack" x-show="managementPanel==='publication'">
+        <small x-text="'Publication: '+publicationMode+(shelf.in_place ? ' · In-place enabled' : ' · In-place disabled')"></small>
     <div class="tp-stack">
       <label>Target mode<select x-model="seriesTransferMode" @change="seriesTransferReview=null">{% include "partials/tpb_modes.html" %}</select></label>
       <button :disabled="seriesTransferBusy" @click="previewSeriesTransfer()" x-text="seriesTransferBusy ? 'Verifying…' : 'Preview series conversion'"></button>
@@ -66,15 +91,44 @@
         </div>
       </template>
     </div>
-  </details>
-  <small x-show="groups.length" x-text="'Publication: '+publicationMode+(shelf.in_place ? ' · In-place enabled' : ' · In-place disabled')"></small>
-  <small :class="{warn:['blocked','attention'].includes(shelf.publication?.phase)}" x-text="shelf.publication?.status"></small>
+      </section>
+      <section x-show="managementPanel==='komga'">
+        {% set metadata_sid = series.id %}{% set metadata_inherited = true %}{% include "partials/tpb_metadata.html" %}
+      </section>
+      <section class="tp-stack tp-activity" x-show="managementPanel==='activity'">
+        <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length">
+          <h3>TPB discovery</h3>
+          <p :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
+          <template x-for="(message,i) in (shelf.discovery?.notices || [])" :key="i"><p class="warn" x-text="message"></p></template>
+        </div>
+        <div>
+          <h3>Library publication</h3>
+          <small x-text="publicationMode+(shelf.in_place ? ' · In-place enabled' : ' · In-place disabled')"></small>
+          <p :class="{warn:['blocked','attention','failed'].includes(shelf.publication?.phase)}" x-text="shelf.publication?.status"></p>
+        </div>
+        <div x-show="metadataState.manual?.status || metadataState.automatic?.status || metadataNotice">
+          <h3>Komga metadata</h3>
+          <p x-text="metadataState.manual?.status"></p>
+          <p x-text="metadataState.automatic?.status"></p>
+          <p class="warn" x-text="metadataNotice"></p>
+          <button @click="managementPanel='komga'">Open repair tool</button>
+        </div>
+        <div x-show="activity.length">
+          <h3>Recent actions</h3>
+          <template x-for="entry in activity" :key="entry.id">
+            <p :class="{ok:entry.kind==='success',warn:entry.kind==='warning'}" x-text="entry.text"></p>
+          </template>
+        </div>
+      </section>
+      <p class="warn tp-toast-message" role="alert" x-show="managementPanel!=='activity' && toast?.kind==='warning'" x-text="toast?.text"></p>
+      <p class="ok tp-toast-message" role="status" x-show="managementPanel==='menu' && toast?.kind==='success'" x-text="toast?.text"></p>
+    </div>
+  </dialog>
   <div class="tp-bar" x-show="selected.length || pendingSelected.length"><span x-text="(selected.length+pendingSelected.length)+' selected'"></span><button type="button" :disabled="searchBusy" @click="searchSelected()">Download selected missing issues</button><button @click="selected=[]; pendingSelected=[]">Clear selection</button></div>
   <button x-show="manualTarget" @click="openIssueManualSearch({issueId:manualTarget.issue_id,issueNum:manualTarget.number,seriesTitle:manualTarget.series,seriesYear:''})">Review manual search results</button>
-  <p role="status" x-show="notice" x-text="notice"></p>
   <div x-show="!classic">
     <template x-for="g in groups" :key="g.volume">
-      <article class="tp-card">
+      <article class="tp-card tp-volume-card">
         <div class="tp-line">
           <button class="tp-cover" @click="actions(g)" :aria-label="'Cover for TPB '+g.volume">
             <template x-if="g.cover.thumb"><img :src="media(g,'thumb')" alt="" loading="lazy"></template>
@@ -82,33 +136,30 @@
           </button>
           <button class="tp-title" type="button" @click="g.published ? actions(g) : expanded[g.volume]=!expanded[g.volume]" :aria-expanded="!g.published && !!expanded[g.volume]">
             <strong><span x-text="'TPB '+g.volume"></span> · <span x-text="g.title"></span></strong>
-            <small class="tp-range" x-text="g.range"></small>
-            <small><span :class="{ok:g.eligible}" x-text="g.owned+' owned · '+(g.rows.length-g.owned)+' missing'"></span> · <span x-text="g.confidence"></span></small>
+            <small class="tp-range" :title="g.range"><span class="tp-range-label" x-text="g.shortRange"></span><span class="tp-count" :class="{ok:g.owned===g.rows.length && g.rows.length>0}" x-text="g.owned+'/'+g.rows.length+' issues'"></span></small>
           </button>
-          <div class="tp-info">
-            <span class="tp-badge" :class="{ok:g.published && !g.build.error, warn:g.build.error}" x-text="g.status" role="status"></span>
-            <progress class="w-full" aria-label="Issue assembly progress" x-show="g.progress != null" :max="g.rows.length || 1" :value="g.progress ?? 0"></progress>
-            <small class="warn" x-show="g.build.file && !g.published && !managedPublication && !g.build.error && !g.build.queued && g.progress == null">Local CBZ only · original issues retained</small>
-            <small class="warn" x-show="g.status === 'Awaiting publication' && g.publicationReason" x-text="g.publicationReason"></small>
-            <small x-text="g.cover.queued ? 'Finding cover…' : g.cover.status || 'Cover missing'"></small>
-            <template x-for="tr in g.transfers || []" :key="tr.token">
-              <small :class="{ok:tr.phase==='retired',warn:tr.phase!=='retired' || tr.manifest!==g.build.manifest}"
-                x-text="tr.phase==='retired' ? (tr.manifest===g.build.manifest ? 'Published in library' : 'Published · rebuild not yet applied') : 'Transfer · '+tr.phase"></small>
-            </template>
-            <small class="warn" x-show="g.missing_extras" x-text="'Missing extras: '+g.missing_extras"></small>
-            <small class="warn" x-show="!g.eligible" x-text="g.blockers.length+' assembly blocker(s) · see actions'"></small>
-            <div class="tp-bar" x-show="g.confidence === 'estimated'">
-              <button type="button" @click="edit(g.volume)">Review boundaries</button>
-            </div>
-            <div class="tp-bar" x-show="!g.published && g.eligible">
-              <button type="button" class="tp-main" :aria-label="(g.build.file ? 'Rebuild' : 'Assemble')+' TPB '+g.volume" :disabled="!!(actionBusy || !g.eligible || g.build.queued || g.progress != null)" @click="assembleVolume(g.volume)"
-                x-text="g.build.queued || g.progress != null ? 'Assembling…' : g.build.file ? 'Rebuild' : 'Assemble'"></button>
-            </div>
-          </div>
           <div class="tp-actions">
-            <button type="button" class="tp-icon" x-show="!g.published && g.owned < g.rows.length" :disabled="searchBusy" :aria-label="'Download missing issues for TPB '+g.volume" @click="searchIssues(g)">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
             <button class="tp-icon" :aria-label="'Actions for TPB '+g.volume" @click="actions(g)">{{ icon('M4 12h1m6 0h1m6 0h1') }}</button>
-            <button class="tp-icon" x-show="!g.published" :aria-label="'Toggle TPB '+g.volume" @click="expanded[g.volume]=!expanded[g.volume]" :class="{rotated:expanded[g.volume]}">{{ icon('M5 9l7 7 7-7') }}</button>
+          </div>
+          <div class="tp-info">
+            <div class="tp-card-status">
+              <span class="tp-compact-status" :class="{ok:g.published && !g.build.error,warn:g.build.error || g.status==='Awaiting publication'}" x-show="g.status!=='Ready to assemble' || !g.eligible || g.published" role="status">
+                <template x-if="g.status==='Published · CBZ'">{{ icon('M22 11.1V12a10 10 0 1 1-5.9-9.1M22 4 12 14l-3-3') }}</template>
+                <span x-text="g.status==='Waiting' && g.owned<g.rows.length ? (g.rows.length-g.owned)+' issues missing' : g.status"></span>
+              </span>
+              <button type="button" class="tp-main tp-assemble" x-show="!g.published && g.eligible && !g.build.queued && g.progress == null" :aria-label="(g.build.file ? 'Rebuild' : 'Assemble')+' TPB '+g.volume" :disabled="!!(actionBusy || !g.eligible || g.build.queued || g.progress != null)" @click="assembleVolume(g.volume)"
+                x-text="g.build.queued || g.progress != null ? 'Assembling…' : g.build.file ? 'Rebuild' : 'Assemble'"></button>
+              <button type="button" class="tp-review" x-show="g.confidence === 'estimated'" @click="edit(g.volume)">Review boundaries</button>
+              <div class="tp-inline-actions">
+                <button class="tp-icon warn" x-show="g.warnings.length" :title="g.warnings.join(' · ')" :aria-label="'Review TPB '+g.volume+': '+g.warnings.join(' · ')" @click="actions(g)">{{ icon('M12 3 2 21h20L12 3zm0 6v5m0 3h.01') }}</button>
+                <button type="button" class="tp-icon" x-show="!g.published && g.owned < g.rows.length" :disabled="searchBusy" :aria-label="'Download missing issues for TPB '+g.volume" @click="searchIssues(g)">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
+                <button class="tp-icon" x-show="!g.published" :aria-label="'Toggle TPB '+g.volume" :aria-expanded="!!expanded[g.volume]" @click="expanded[g.volume]=!expanded[g.volume]" :class="{rotated:expanded[g.volume]}">{{ icon('M5 9l7 7 7-7') }}</button>
+              </div>
+            </div>
+            <progress class="tp-progress" aria-label="Issue assembly progress" x-show="g.progress != null" :max="g.rows.length || 1" :value="g.progress ?? 0"></progress>
+            <progress class="tp-progress tp-ownership" aria-label="Owned issues" x-show="!g.published && g.progress == null && g.rows.length && g.owned<g.rows.length" :max="g.rows.length || 1" :value="g.owned"></progress>
+            <small class="warn tp-card-reason" x-show="g.status === 'Awaiting publication' && g.publicationReason" x-text="g.publicationReason"></small>
+            <small class="tp-card-reason" x-show="g.cover.queued">Finding cover…</small>
           </div>
         </div>
         <template x-if="!g.published && expanded[g.volume]"><div>{{ issues('g.rows') }}</div></template>
@@ -125,7 +176,14 @@
     <template x-if="group">
       <div class="tp-stack">
         <div class="tp-bar"><h2 x-text="'TPB '+group.volume+' · '+group.title"></h2><button @click="$refs.actions.close()">Close</button></div>
-        <small x-text="group.range"></small>
+        <small x-text="group.owned+'/'+group.rows.length+' issues · '+group.confidence"></small>
+        <details>
+          <summary x-text="'Collected issues · '+group.rows.length"></summary>
+          <small x-text="group.range"></small>
+          <ol class="tp-reading-order">
+            <template x-for="(row,i) in group.rows" :key="i"><li x-text="label(row)"></li></template>
+          </ol>
+        </details>
         <div class="tp-bar">
           <button type="button" class="tp-main" :disabled="!!(actionBusy || !group.eligible || group.build.queued || group.progress != null)" @click="assembleVolume()" x-text="group.build.queued || group.progress != null ? 'Assembling…' : group.build.file ? 'Rebuild' : 'Assemble'"></button>
           <button type="button" x-show="!group.published && group.owned < group.rows.length" :disabled="searchBusy" @click="searchIssues(group)">Download missing issues</button>
@@ -136,8 +194,7 @@
           <strong role="status" :class="{ok:group.published && !group.build.error,warn:group.build.error}" x-text="group.status"></strong>
           <progress class="w-full" aria-label="Issue assembly progress" x-show="group.progress != null" :max="group.rows.length || 1" :value="group.progress ?? 0"></progress>
           <small x-show="group.progress != null" x-text="group.progress+' / '+group.rows.length+' issues processed'"></small>
-          <template x-for="(reason,i) in group.blockers" :key="i"><p class="warn" x-text="reason"></p></template>
-          <small class="warn" x-show="group.status === 'Awaiting publication' && group.publicationReason" x-text="group.publicationReason"></small>
+          <template x-for="(reason,i) in group.warnings" :key="i"><p class="warn" x-text="reason"></p></template>
           <small x-show="group.status === 'Awaiting publication' && !group.publicationReason && shelf.publication?.status" x-text="shelf.publication?.status"></small>
         </div>
         <p class="warn" role="alert" x-show="error" x-text="error"></p>
@@ -180,7 +237,7 @@
         </details>
         <h3>Official TPB cover</h3>
         <template x-if="group.cover.file"><img class="tp-preview" :src="media(group,'cover')" alt="Cover preview"></template>
-        <small x-text="[group.publisher,group.published,group.language,group.edition].filter(Boolean).join(' · ')"></small>
+        <small x-text="[group.publisher,group.publicationDate,group.language,group.edition].filter(Boolean).join(' · ')"></small>
         <div class="tp-stack">
           <label>ISBN-13<input readonly :value="group.isbn || group.isbn_info?.isbn || ''" placeholder="Not found yet"></label>
           <small x-text="group.isbn_info?.status || 'ISBN not supplied'"></small>

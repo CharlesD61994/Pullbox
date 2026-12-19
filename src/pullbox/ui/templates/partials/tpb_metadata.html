@@ -1,4 +1,4 @@
-<div class="tp-stack" x-data="tpbMetadataRepair({{ metadata_sid }})">
+<div class="tp-stack"{% if not metadata_inherited|default(false) %} x-data="tpbMetadataRepair({{ metadata_sid }})"{% endif %}>
   <button type="button" :disabled="metadataBusy || metadataRunning || !metadataConfigured"
           @click="previewMetadata()" x-text="metadataBusy ? 'Checking Komga…' : 'Repair issue metadata in Komga'"></button>
   <small x-show="!metadataConfigured">Configure the in-place Komga integration first.</small>

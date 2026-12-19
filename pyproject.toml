@@ -97,6 +97,7 @@ pullbox = [
     "ui/templates/pages/*.html",
     "ui/templates/partials/*.html",
     "ui/static/css/tailwind.css",
+    "ui/static/css/tpb-shelf.css",
     "ui/static/fonts/*.ttf",
     "ui/static/fonts/*.woff2",
     "ui/static/img/*.svg",

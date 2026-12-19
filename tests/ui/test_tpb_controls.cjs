@@ -121,3 +121,71 @@ test("Komga repair previews and submits the exact reviewed series token", async 
   });
   assert.equal(component.metadataReview, null);
 });
+
+test("issue ranges abbreviate consecutive integers only and retain full cross-series order", () => {
+  const context = vm.createContext({});
+  vm.runInContext(source, context);
+  const range = context.tpbIssueRange;
+  const rows = numbers => numbers.map(number=>({series_id:42,number,series:"Batman"}));
+  assert.equal(range(rows([1,2,3,4,5,6]),42).short,"#1–6");
+  assert.equal(range(rows([7,9,10,12]),42).short,"#7, #9, #10 +1");
+  assert.equal(range(rows(["1","1.5","2"]),42).short,"#1, #1.5, #2");
+  assert.equal(range(rows(["01","02"]),42).short,"#01, #02");
+  assert.equal(range(rows([4,3,2]),42).short,"#4, #3, #2");
+  const mixed=range([...rows([15]),{series_id:99,series:"Annual",number:1},...rows([16])],42);
+  assert.equal(mixed.short,"Multi-series");
+  assert.equal(mixed.exact,"#15, Annual #1, #16");
+});
+
+test("compact cards retain actionable cover, mapping, file and publication warnings", () => {
+  const context = vm.createContext({});
+  vm.runInContext(source, context);
+  const warnings = context.tpbCardWarnings;
+  const g = {cover:{status:"Low resolution"},build:{file:"built.cbz",manifest:"new"},
+    approved:false,published:false,status:"Awaiting publication",publicationReason:"Needs verification",
+    blockers:["Mapping needs review"],missing_extras:"Annual",transfers:[{phase:"retired",manifest:"old"}]};
+  assert.deepEqual(Array.from(warnings(g,{in_place:true,mode:"latest"})),[
+    "Mapping needs review","Missing extras: Annual","Low resolution","Needs verification",
+    "Published · rebuild not yet applied",
+  ]);
+  assert.deepEqual(Array.from(warnings({cover:{status:"Existing cover manually approved"},approved:true,
+    build:{manifest:"same"},published:true,transfers:[{phase:"retired",manifest:"same"}]},{})),[]);
+  assert.ok(warnings({cover:{queued:true},build:{file:"local.cbz"}},{in_place:false}).includes(
+    "Local CBZ only · original issues retained"));
+});
+
+test("shelf management retains the original series Komga confirmation and transient activity", async () => {
+  const calls = [];
+  const context = vm.createContext({confirm:()=>true});
+  vm.runInContext(source, context);
+  context.tpbRequest = async (path,method,data) => {
+    calls.push({path,method,...data});
+    return {count:2,token:"series-token"};
+  };
+  const component = context.tpbShelf(42);
+  component.refreshMetadataStatus = async ()=>{};
+  await component.previewMetadata();
+  await component.applyMetadata();
+  assert.equal(calls[0].path,"metadata/preview?sid=42");
+  assert.equal(calls[1].sid,42);
+  assert.equal(calls[1].token,"series-token");
+  component.metadataState = {manual:{phase:"running",sid:42}};
+  assert.equal(component.metadataRunning,true);
+  component.onMetadataStatus(component.metadataState,{manual:{phase:"complete",sid:42,status:"2/2 repaired"}});
+  assert.equal(component.toast.text,"2/2 repaired");
+  component.dismissToast();
+  assert.equal(component.toast,null);
+  assert.equal(component.activity[0].text,"2/2 repaired");
+  component.onMetadataStatus({manual:{phase:"running"}},{manual:{phase:"complete",sid:43,status:"Other series"}});
+  assert.equal(component.toast,null);
+});
+
+test("management dialog retains existing actions and read-only publication preview", () => {
+  for (const handler of ["discoverTPBs()","edit(undefined,true)","execute('assemble')","execute('find')",
+    "previewSeriesTransfer()","edit(undefined,false,true)","searchSelected()","searchIssues(g)","assembleVolume(g.volume)"])
+    assert.ok(template.includes('@click="'+handler+'"'),handler);
+  assert.match(template,/x-ref="management"/);
+  assert.match(template,/metadata_inherited = true/);
+  assert.match(template,/Preview only\. Use this token for offline recovery\./);
+  assert.match(template,/group\.warnings/);
+});

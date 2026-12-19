@@ -3,7 +3,7 @@
     <div class="tp-bar"><h2>TPB Boundaries</h2><button @click="$refs.editor.close()">Close</button></div>
     <template x-if="!review">
       <div class="tp-stack">
-        <label>Publication for this series
+        <label x-ref="seriesPublicationSetting">Publication for this series
           <select x-model="override">
             <option value="">Use global setting</option>
             {% include "partials/tpb_modes.html" %}
