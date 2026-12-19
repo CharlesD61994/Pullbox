@@ -31,7 +31,7 @@ test("individual Assemble is explicitly enabled when the build has no queue reco
   assert.equal(disabled({ eligible: false, build: {} }), true);
   assert.equal(disabled({ eligible: true, build: {} }, true), true);
   assert.equal(disabled({ eligible: true, build: {}, progress: 0 }), true);
-  const direct = disabledBinding("assembleVolume(g.volume)");
+  const direct = disabledBinding("assembleVolume(keyOf(g))");
   assert.equal(direct({ eligible: true, build: {} }), false);
   assert.equal(direct({ eligible: true, build: { queued: true } }), true);
   assert.equal(direct({ eligible: true, build: {}, progress: 3 }), true);
@@ -183,7 +183,7 @@ test("shelf management retains the original series Komga confirmation and transi
 
 test("management dialog retains existing actions and read-only publication preview", () => {
   for (const handler of ["execute('assemble')","execute('find')",
-    "previewSeriesTransfer()","edit(undefined,false,true)","searchSelected()","searchIssues(g)","assembleVolume(g.volume)"])
+    "previewSeriesTransfer()","edit(undefined,false,true)","searchSelected()","searchIssues(g)","assembleVolume(keyOf(g))"])
     assert.ok(template.includes('@click="'+handler+'"'),handler);
   assert.match(template,/x-ref="management"/);
   assert.doesNotMatch(template,/Edit TPB boundaries|Import series JSON|@click="discoverTPBs\(\)"/);
@@ -312,7 +312,7 @@ test("dedicated detail panels preserve download, boundaries, cover and recovery 
   assert.match(template,/role="tablist"/);
   for (const tab of ["issues","cover","details"])
     assert.match(template,new RegExp('id="tp-panel-{{ series.id }}-'+tab+'"'));
-  for (const handler of ["assembleVolume()","edit(group.volume)","execute('find',group)","execute('find_isbn',group)","execute('approve',group)","execute('restore',group)","execute('find',group,link)","previewTransfer(group)","searchIssues(group,[i])"])
+  for (const handler of ["assembleVolume()","edit(keyOf(group))","execute('find',group)","execute('find_isbn',group)","execute('approve',group)","execute('restore',group)","execute('find',group,link)","previewTransfer(group)","searchIssues(group,[i])"])
     assert.ok(template.includes(handler),handler);
   assert.match(template,/:href="media\(group,'cbz'\)" hx-boost="false"/);
   assert.match(template,/Recovery token<input readonly :value="tr.token"/);
@@ -651,4 +651,28 @@ test("partial discovery shows progress and does not lock issue editing",()=>{
   assert.equal(c.attentionSummary,"");
   const future={rows:[{series_id:42,issue_id:null}],blockers:["Issue #45: not yet catalogued or mapping needs review."],cover:{},build:{}};
   assert.deepEqual(Array.from(context.tpbCardWarnings(future,{})),[]);
+});
+
+test("standalone collections use persistent IDs for navigation, editing and actions", async () => {
+  const t=detailNavigation(), c=t.component;
+  const books=["One","Two"].map((title,i)=>({title,volume:null,book_id:175123456789001+i,issues:[]}));
+  c.shelf.books=books;
+  c.groups=books.map(b=>({...b,cover:{thumb:"cover.jpg"},build:{},eligible:true}));
+  const second=c.groups[1], key=second.book_id;
+  c.actions(second);
+  assert.equal(c.group.title,"Two");
+  assert.equal(c.caption(second),"Two");
+  assert.equal(t.location.hash,"#tpb-"+key);
+  assert.match(c.media(second,"thumb"),new RegExp("/file/"+key+"/thumb"));
+  c.edit(key);
+  assert.equal(c.book.title,"Two");
+  c.closeEditor();
+  const calls=[];
+  t.context.tpbRequest=async(path,method,data)=>{calls.push(data);return {queued:1};};
+  await c.assembleVolume(key);
+  assert.equal(calls[0].volume,key);
+  assert.equal(c.notice,"Two queued for assembly.");
+  await c.execute("find",second);
+  assert.equal(calls[1].volume,key);
+  c.destroy();
 });

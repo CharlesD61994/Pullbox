@@ -130,7 +130,7 @@ class Segment:
 
 @dataclass(frozen=True)
 class Product:
-    volume: int
+    volume: int | None
     title: str
     isbn: str
     publisher: str
@@ -167,36 +167,51 @@ def primary_segment(series: str, label: str) -> bool:
     return split_title(series).base == split_title(label).base
 
 
-def trade_title(series: str, title: str) -> tuple[int, str] | None:
-    m = re.fullmatch(
-        r"(.+?)\s+vol(?:ume)?\.?\s*#?\s*0*(\d+)(?:\s*[:\-–—]\s*(.+))?", title.strip(), re.I
-    )
-    if not m:
+EXCLUDED = re.compile(
+    r"\b(?:deluxe|omnibus|compendium|hardcover|hardback|variant|facsimile|box set|"
+    r"reprint|new edition|direct market|exclusive edition|compact comics|absolute edition|"
+    r"oversized|anniversary edition|library edition|manga|coloring book|art book)\b",
+    re.I,
+)
+
+
+def title_hint(series: str, title: str) -> bool:
+    """A hint for prioritizing ISBNs, never evidence of membership."""
+    return bool(norm(series) and f" {norm(series)} " in f" {norm(title)} ")
+
+
+def trade_title(series: str, title: str, *, event: bool = False) -> tuple[int | None, str] | None:
+    """Preserve a standalone title verbatim. Only explicit numbers are ordinals."""
+    title = title.strip()
+    if not title or len(title) > 230 or EXCLUDED.search(title):
         return None
-    # Distributors often add a franchise prefix or a writer credit.
+    m = re.fullmatch(r"(.+?)\s+vol(?:ume)?\.?\s*#?\s*0*(\d+)(?:\s*[:\-–—]\s*(.+))?", title, re.I)
+    if not m:
+        if re.search(r"\bvol(?:ume)?\.?\s*#?\s*\d|#\s*\d", title, re.I):
+            return None
+        return (None, title) if event or title_hint(series, title) else None
     base = re.split(r"\s+by\s+", m[1], maxsplit=1, flags=re.I)[0]
     if not any(primary_segment(series, label) for label in (base, base.split(": ", 1)[-1])):
-        return None
-    if re.search(
-        r"\b(?:deluxe|omnibus|compendium|hardcover|variant|facsimile|box set|reprint|new edition|direct market|exclusive edition|compact comics|absolute edition|oversized)\b",
-        title,
-        re.I,
-    ):
-        return None
+        # A crossover's own ordinal is part of its title, not a number in
+        # this series. Admission still requires explicitly named issues.
+        return (None, title) if event else None
     number = int(m[2])
-    subtitle = m[3].strip() if m[3] else title.strip()
-    if (
-        not 1 <= number <= 999999
-        or len(subtitle) > 230
-        or re.search(
-            r"\b(?:deluxe|omnibus|compendium|hardcover|variant|box set|reprint|new edition|"
-            r"direct market(?: exclusive)? edition)\b",
-            subtitle,
-            re.I,
-        )
-    ):
+    if not 1 <= number <= 999999:
         return None
-    return number, subtitle
+    return number, m[3].strip() if m[3] else title
+
+
+def contents_for_edition(series: str, line: str, volume: int | None) -> tuple[Segment, ...]:
+    # "Collects #1-6" can only inherit a run from a numbered series heading.
+    # An event has no implicit series. Retain explicit names in publisher order.
+    line = re.sub(r"^the best[- ]?selling\s+", "", line, flags=re.I)
+    segments = parse_contents(series if volume is not None else "", line)
+    if volume is None and (
+        any(not s.series for s in segments)
+        or not any(primary_segment(series, s.series) for s in segments)
+    ):
+        return ()
+    return segments
 
 
 def parse_contents(series: str, line: str) -> tuple[Segment, ...]:
@@ -206,6 +221,14 @@ def parse_contents(series: str, line: str) -> tuple[Segment, ...]:
     An empty tuple means the official contents need manual review.
     """
     line = re.sub(r"^(?:collects|collecting)[:\s]+", "", line.strip(), flags=re.I).rstrip(".! ")
+    # A publisher may append "the full <event> story" after the last
+    # number. Never discard a free-form suffix that could contain more content.
+    line = re.sub(
+        r"(?<=\d)\s*(?:,|[—–-])\s*the (?:full|complete) [^#\d,;.!?]{1,150} story$",
+        "",
+        line,
+        flags=re.I,
+    )
     # Split only after an issue number so names containing "and" survive.
     line = re.sub(r"\s+#(?:#|s)\s*(?=\d)", " #", line, flags=re.I)
     line = re.sub(r"\s+issues?\s+(?=#)", " ", line, flags=re.I)
@@ -250,10 +273,11 @@ def collected_lines(body: list[str]) -> list[str]:
     # Preserve HTML paragraph boundaries and deduplicate responsive layouts.
     lines_text = "\n".join(" ".join(line.split()) for line in " ".join(body).split("\n"))
     matches = re.findall(
-        r"\b(?:Collects|Collecting|Collected issues)[: \t]+((?:[^.!?\n]|\.(?=\s*\d)){1,1200})(?=[.!?\n]|$)",
+        r"\b(?:Collects|Collecting|Collected issues)[: \t]+((?:[^.!?\n]|\.(?=\s*\d|[A-Z]\.|\s+[A-Z][\w-]*\s+#)){1,1200})(?=[.!\n]|$)",
         lines_text,
         re.I,
     )
+    # Exclude questions in the synopsis. Keep multiple statements for review.
     return list(dict.fromkeys(" ".join(m.split()) for m in matches))
 
 
@@ -266,13 +290,13 @@ def dc_product_url(series: str, year: int | None, product: Product) -> str | Non
     title = "-".join(norm(product.title).split())
     if not slug or not title:
         return None
-    suffix = (
-        "-".join(norm(product.heading).split())
-        if product.heading
-        else title
-        if trade_title(series, product.title)
-        else f"{slug}-vol-{product.volume}-{title}"
-    )
+    parsed = trade_title(series, product.title)
+    if product.heading:
+        suffix = "-".join(norm(product.heading).split())
+    elif product.volume is None or (parsed and parsed[0] is not None):
+        suffix = title
+    else:
+        suffix = f"{slug}-vol-{product.volume}-{title}"
     return f"https://www.dc.com/graphic-novels/{slug}-{year}/{suffix}"
 
 
@@ -281,16 +305,18 @@ def parse_dc_contents(
 ) -> Product | None:
     """Supplement an ISBN-verified DC paperback with the publisher's contents.
 
-    Never overwrite an existing distributor contents statement. Neither the
-    guessed URL nor a similar title independently proves the edition.
+    For events this provides independent run evidence. Keep both statements
+    for conflict detection. A guessed URL does not prove the edition.
     """
-    if product.content or product.segments or not dc_product_url(series, year, product):
+    if product.volume is not None and (product.content or product.segments):
+        return None
+    if not dc_product_url(series, year, product):
         return None
     heading = next(
         (
             (h, i)
             for h, i in page.heading_offsets
-            if (parsed := trade_title(series, h))
+            if (parsed := trade_title(series, h, event=product.volume is None))
             and parsed[0] == product.volume
             and norm(parsed[1]) == norm(product.title)
         ),
@@ -332,7 +358,7 @@ def parse_dc_contents(
     lines = collected_lines(body)
     if len(lines) != 1:
         return None
-    segments = parse_contents(series, lines[0])
+    segments = contents_for_edition(series, lines[0], product.volume)
     if not segments or not any(primary_segment(series, seg.series) for seg in segments):
         return None
     return replace(
@@ -364,11 +390,13 @@ def prefer_complete(products: list[Product]) -> list[Product]:
 def parse_product(
     page: Page, series: str, publisher: str, isbn: str, source: str
 ) -> Product | None:
-    heading = next(((h, i) for h, i in page.heading_offsets if trade_title(series, h)), None)
+    heading = next(
+        ((h, i) for h, i in page.heading_offsets if trade_title(series, h, event=True)), None
+    )
     if heading is None:
         return None
     title, start = heading
-    parsed = trade_title(series, title)
+    parsed = trade_title(series, title, event=True)
     # The HTML <title>, breadcrumbs and menus can repeat the product title well
     # before the actual H1. Anchor on its *structural* position, not text.find().
     body = page.parts[start:]
@@ -419,6 +447,11 @@ def parse_product(
     lines = collected_lines(body)
     # Related recommendations generally have no descriptive text. If they do, do
     # not silently select a possibly unrelated contents statement.
+    if parsed[0] is None:
+        if len(lines) == 1 and not contents_for_edition(series, lines[0], None):
+            return None
+        if len(lines) != 1 and not title_hint(series, title):
+            return None
     if len(lines) != 1:
         # Still expose this matching edition for manual review.
         return Product(
@@ -439,17 +472,21 @@ def parse_product(
         publisher,
         published,
         line,
-        parse_contents(series, line),
+        contents_for_edition(series, line, parsed[0]),
         source,
         author=author,
         heading=heading_label,
     )
 
 
-def related_isbns(page: Page, series: str, exact_title: str | None = None) -> list[str]:
+def related_isbns(
+    page: Page, series: str, exact_title: str | None = None, *, listing=False
+) -> list[str]:
     codes = []
     for href, label in page.links:
-        if not trade_title(series, label) or (exact_title and norm(label) != norm(exact_title)):
+        if not trade_title(series, label, event=listing or bool(exact_title)) or (
+            exact_title and norm(label) != norm(exact_title)
+        ):
             continue
         parts = urlsplit(href)
         if parts.path.rstrip("/") not in {"", "/book"}:
@@ -660,32 +697,33 @@ def wiki_products(obj: dict, series: str, publisher: str, year: int | None) -> l
                     {"released", "release date", "publication date", "published"},
                     {"isbn", "isbn 13"},
                 ]
-                # A recognized collected-edition header must identify every column.
-                if all(any(c in names for c in labels) for names in keys):
+                # A volume column is optional. The edition, date, ISBN and
+                # explicit contents remain mandatory for a review candidate.
+                if all(any(c in names for c in labels) for names in keys[1:]):
                     indexes = [
-                        next(i for i, c in enumerate(labels) if c in names) for names in keys
+                        next((i for i, c in enumerate(labels) if c in names), -1) for names in keys
                     ]
                     if len(set(indexes)) == len(keys):
                         cols = indexes
                 continue
             if max(cols) >= len(row):
                 continue
-            volume, title, content, fmt, released, isbn = (row[i] for i in cols)
-            if (
-                not volume.isdecimal()
-                or not 1 <= int(volume) <= 999999
-                or not title
-                or len(title) > 230
-            ):
+            ordinal, title, content, fmt, released, isbn = (row[i] if i >= 0 else "" for i in cols)
+            if not title or len(title) > 230 or EXCLUDED.search(title):
+                continue
+            if ordinal.isdecimal() and 1 <= int(ordinal) <= 999999:
+                volume = int(ordinal)
+            elif ordinal in {"", "-", "–", "—"}:
+                parsed_title = trade_title(series, title, event=True)
+                if not parsed_title:
+                    continue
+                volume, title = parsed_title
+            else:
                 continue
             if norm(fmt) not in {"tpb", "trade paperback", "paperback", "softcover"}:
                 continue
-            if re.search(
-                r"\b(?:deluxe|omnibus|compendium|variant|box set|new edition)\b", title, re.I
-            ):
-                continue
             codes = isbn_codes(isbn)
-            segments = parse_contents(series, content)
+            segments = contents_for_edition(series, content, volume)
             if (
                 len(codes) != 1
                 or not segments
@@ -703,7 +741,7 @@ def wiki_products(obj: dict, series: str, publisher: str, year: int | None) -> l
                 continue
             results.append(
                 Product(
-                    int(volume),
+                    volume,
                     title,
                     codes[0],
                     publisher,

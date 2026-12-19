@@ -24,7 +24,9 @@ from pullbox.services.tpb.maps import (
     Preferences,
     Ref,
     Strict,
+    addressed,
     assembly_blockers,
+    book_key,
     build_key,
     catalog,
     digest,
@@ -37,8 +39,10 @@ from pullbox.services.tpb.maps import (
     reconcile_map,
     ref_label,
     resolve,
+    slot,
     state,
 )
+from pullbox.services.tpb.publication import archive_filename
 from pullbox.services.tpb.scan_guard import active_transfers
 from pullbox.services.tpb.worker import progress
 
@@ -233,14 +237,14 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         key = build_key(sid, b)
         art = records.get(edition_key(sid, b), {})
         build = records.get(key, {})
-        details[b["volume"]] = dict(
+        details[slot(b)] = dict(
             cover={k: v for k, v in art.items() if k not in ("url", "staging", "previous")},
             can_restore=bool(art.get("previous")),
             approved=art.get("status") in VERIFIED,
             build=build,
             isbn_info={"isbn": b["isbn"], "status": "ISBN supplied"} if b["isbn"] else records.get(isbn_key(sid, b), {}),
-            transfers=transfers.get(b["volume"], []),
-            published=any(tr["phase"] == "retired" for tr in transfers.get(b["volume"], []))
+            transfers=transfers.get(book_key(b), []),
+            published=any(tr["phase"] == "retired" for tr in transfers.get(book_key(b), []))
             and all(items.get(r["issue_id"], {}).get("tpb_owned") for r in b["issues"]),
             progress=progress.get(key),
             eligible=eligible(b, items),
@@ -313,8 +317,8 @@ async def boundaries(
         raise HTTPException(409, "Preview is stale. Review assignments again.")
     # A live in-place artifact is immutable until its journal is restored.
     # Unrelated books and future boundaries may still be edited.
-    old_by_volume = {b["volume"]: b for b in plan.books}
-    new_by_volume = {b["volume"]: b for b in books}
+    old_by_volume = {book_key(b): b for b in plan.books}
+    new_by_volume = {book_key(b): b for b in books}
     for row in await active_transfers(db, sid):
         review = row["review"]
         if review["series_id"] == sid and (
@@ -382,7 +386,7 @@ async def prepare_issues(
     plan = await series_plan(db, sid)
     if plan.revision != body.revision:
         raise HTTPException(409, "Map changed. Reload first.")
-    book = next((b for b in plan.books if b["volume"] == body.volume), None)
+    book = next((b for b in plan.books if addressed(b, body.volume)), None)
     if not book:
         raise HTTPException(404, "TPB not found.")
     refs = book["issues"]
@@ -391,7 +395,7 @@ async def prepare_issues(
         raise HTTPException(422, "Select valid issues from this TPB.")
     items = await items_for(db, plan)
     mapped = await reconcile_map(db, sid, plan.books, items)
-    refs = next(b["issues"] for b in mapped if b["volume"] == body.volume)
+    refs = next(b["issues"] for b in mapped if addressed(b, body.volume))
     targets, notices = [], []
     prepared = set()
     for n in positions:
@@ -433,7 +437,7 @@ async def prepare_issues(
     # Hydrate only exact identities now present, with the normal version check.
     refreshed = await items_for(db, plan)
     updated = await reconcile_map(db, sid, plan.books, refreshed)
-    final = next(b["issues"] for b in updated if b["volume"] == body.volume)
+    final = next(b["issues"] for b in updated if addressed(b, body.volume))
     confirmed = []
     for target in targets:
         if final[target.pop("position")]["issue_id"] == target["issue_id"]:
@@ -477,7 +481,7 @@ async def actions(
     items = await items_for(db, plan)
     count = 0
     for b in plan.books:
-        if body.volume is not None and body.volume != b["volume"]:
+        if body.volume is not None and not addressed(b, body.volume):
             continue
         if body.action == "assemble":
             blockers = assembly_blockers(b, items)
@@ -541,7 +545,7 @@ async def upload(
 ) -> dict[str, Any]:
     prefs = await enabled(db)
     plan = await series_plan(db, sid)
-    b = next((b for b in plan.books if b["volume"] == volume), None)
+    b = next((b for b in plan.books if addressed(b, volume)), None)
     if not b or plan.revision != revision:
         raise HTTPException(409, "Reload this TPB first.")
     data = await file.read(covers.LIMIT + 1)
@@ -571,7 +575,7 @@ async def media(
 ) -> FileResponse:
     await enabled(db)
     p = await series_plan(db, sid)
-    b = next((x for x in p.books if x["volume"] == volume), None)
+    b = next((x for x in p.books if addressed(x, volume)), None)
     if b:
         record = await state(db, (build_key if kind == "cbz" else edition_key)(sid, b))
         name = record.get("thumb" if kind == "thumb" else "file")
@@ -591,6 +595,8 @@ async def media(
                 return FileResponse(
                     path,
                     headers={"Cache-Control": "private, max-age=31536000, immutable"},
-                    filename=f"TPB-{sid}-{volume}.cbz" if kind == "cbz" else None,
+                    filename=(
+                        f"TPB-{sid}-{b['volume']}.cbz" if b.get("volume") else archive_filename(b)
+                    ) if kind == "cbz" else None,
                 )
     raise HTTPException(404, "File not available.")

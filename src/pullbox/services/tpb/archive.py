@@ -105,7 +105,7 @@ def metadata(series: str, book: Record, refs: list[str], count: int, covered: bo
         notes += ". Missing collection content: " + book["missing_extras"]
     values = dict(
         Series=f"{series} (TPBs)",
-        Number=book["volume"],
+        **({"Number": book["volume"]} if book["volume"] is not None else {}),
         Title=book["title"],
         Summary=book["summary"],
         Publisher=book["publisher"],
@@ -399,6 +399,7 @@ def assemble(
                 archive=name,
                 sha256=Path(name).stem,
                 volume=book["volume"],
+                **({"book_id": book["book_id"]} if book.get("book_id") else {}),
                 cover_pages=int(bool(cover)),
                 page_count=len(expected),
                 issues=memberships,

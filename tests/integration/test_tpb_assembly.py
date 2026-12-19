@@ -2350,7 +2350,7 @@ async def test_discovery_generic_batman_title_prioritizes_publisher_search(monke
         if u.path == "/" and not q:
             return "<input type='hidden' name='_wpnonce-search' value='public-form-nonce'>"
         if "s" in q:
-            assert q["s"] in (["Batman Matt Fraction"], ["Batman Vol."])
+            assert q["s"] in (["Batman Matt Fraction"], ["Batman"])
             assert q["_wpnonce-search"] == ["public-form-nonce"]
             return "".join(direct)
         code = q["isbn"][0]
@@ -3673,3 +3673,504 @@ async def test_discovery_catalogue_gap_is_not_complete(monkeypatch, gap):
     assert result.succeeded and result.incomplete
     assert result.progress["failed"] == 1
     assert any("openlibrary.org" in notice for notice in result.notices)
+
+
+# Bibliographic fields only. Sources and limits of the replay are documented
+# in docs/tpb/discovery.md. Test data must never seed the production scanner.
+EVENTS = [
+    (
+        "9781779527561",
+        "Superman: House of Brainiac",
+        "Oct 22, 2024",
+        "This volume collects Action Comics #1064-1066, Superman #13-15, and Superman: House of Brainiac Special #1, the full House of Brainiac story.",
+        [
+            ("Action Comics", (1064, 1065, 1066)),
+            ("Superman", (13, 14, 15)),
+            ("Superman: House of Brainiac Special", (1,)),
+        ],
+    ),
+    (
+        "9781799508694",
+        "DC K.O. Superman",
+        "Aug 11, 2026",
+        "Collects Superman #28–35.",
+        [("Superman", tuple(range(28, 36)))],
+    ),
+    (
+        "9781799517948",
+        "Superman: Kingdom of Zod",
+        "Feb 09, 2027",
+        "Collects Action Comics #1100-1102, Superman #41-42, Supergirl #16-17, Superman Unlimited #16-17, Superman Annual: Year One Thousand #1, Superman: Kingdom of Zod Special #1, and Summer of Supergirl Special #1—the full Kingdom of Zod story.",
+        [
+            ("Action Comics", (1100, 1101, 1102)),
+            ("Superman", (41, 42)),
+            ("Supergirl", (16, 17)),
+            ("Superman Unlimited", (16, 17)),
+            ("Superman Annual: Year One Thousand", (1,)),
+            ("Superman: Kingdom of Zod Special", (1,)),
+            ("Summer of Supergirl Special", (1,)),
+        ],
+    ),
+]
+
+
+def event_page(code, title, date, line):
+    return (
+        f"<h1>{title}</h1><div>Author Joshua Williamson</div>"
+        f"<p>Paperback</p><p>DC Comics</p><p>On sale {date} | Pages | {code}</p>"
+        f"<p>{line}</p>"
+    )
+
+
+@pytest.mark.parametrize("code,title,date,line,expected", EVENTS)
+def test_standalone_event_contents_and_edition(code, title, date, line, expected):
+    from pullbox.services.tpb import discovery_sources as src
+    from pullbox.services.tpb import isbn
+    from pullbox.services.tpb.maps import stable_id
+
+    html = event_page(code, title, date, line)
+    product = src.parse_product(src.Page(html), "Superman", "DC Comics", code, "prh")
+    assert product and product.volume is None and product.title == title
+    assert list(product.segments) == [src.Segment(name, numbers) for name, numbers in expected]
+    assert "vol-none" not in src.dc_product_url("Superman", 2023, product)
+    record = Book(
+        book_id=stable_id(code),
+        title=title,
+        isbn=code,
+        publisher="DC Comics",
+        published=product.published,
+    ).model_dump(mode="json")
+    assert (
+        covers.proof(
+            "Superman",
+            record,
+            title,
+            "DC Comics",
+            str(product.published.year),
+            "en",
+            code,
+            "Paperback",
+        )
+        == "Official cover verified"
+    )
+    assert (
+        covers.proof(
+            "Superman",
+            record,
+            title + " Vol. 6",
+            "DC Comics",
+            str(product.published.year),
+            "en",
+            code,
+            "Paperback",
+        )
+        == "Wrong edition"
+    )
+    assert isbn.edition_match(
+        "Superman",
+        record,
+        {
+            "title": title,
+            "publishers": ["DC Comics"],
+            "languages": [{"key": "/languages/eng"}],
+            "physical_format": "Paperback",
+            "publish_date": date,
+        },
+    )
+    assert not src.parse_product(
+        src.Page(html.replace("Paperback", "Hardcover")), "Superman", "DC Comics", code, ""
+    )
+    assert not src.parse_product(
+        src.Page(html.replace("Paperback", "Paperback Language: French")),
+        "Superman",
+        "DC Comics",
+        code,
+        "",
+    )
+    assert not src.parse_product(
+        src.Page(html.replace(title, title + " Deluxe Edition")), "Superman", "DC Comics", code, ""
+    )
+    assert not src.parse_product(src.Page(html), "Absolute Superman", "DC Comics", code, "")
+
+
+async def test_event_catalogue_discovery_order_identity_and_deletion(library, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    from pullbox.models.creator import Creator, IssueCreator
+    from pullbox.services.tpb import discovery
+    from pullbox.services.tpb import discovery_sources as src
+    from pullbox.services.tpb.maps import book_key, stable_id
+
+    factory, settings = library
+    async with factory() as db:
+        series = await db.get(Series, 1)
+        series.title, series.year_start, series.comicvine_id = "Superman", 2023, 8765
+        db.add(
+            Series(
+                id=3, title="Superman", sort_title="superman", year_start=2016, comicvine_id=8764
+            )
+        )
+        db.add(Creator(id=1, name="Joshua Williamson"))
+        await db.flush()
+        for n in (13, 14, 15, 28, 41):
+            db.add(
+                Issue(
+                    id=n,
+                    series_id=1,
+                    issue_type=IssueType.ISSUE,
+                    issue_number=n,
+                    comicvine_id=10000 + n,
+                    status=IssueStatus.WANTED,
+                    store_date=datetime(
+                        {13: 2024, 14: 2024, 15: 2024, 28: 2025, 41: 2026}[n], 5, 1
+                    ).date(),
+                )
+            )
+            await db.flush()
+            db.add(IssueCreator(issue_id=n, creator_id=1, role="Writer"))
+        await db.commit()
+
+        # Numbered books bracket the events. Preserve an operator's existing map.
+        old = await save(
+            db, settings, Book(volume=2, title="Before", issues=[{"series_id": 1, "number": "12"}])
+        )
+        entries = [
+            *EVENTS,
+            (
+                "9781779528537",
+                "Superman Vol. 3: Next",
+                "Dec 17, 2024",
+                "Collects Superman (2023) #16-18.",
+                None,
+            ),
+            (
+                "9781799510154",
+                "Superman Vol. 7: Later",
+                "Jan 19, 2027",
+                "Collects Superman (2023) #36-40.",
+                None,
+            ),
+            (
+                "9781779527967",
+                "A Flashback",
+                "Mar 10, 2027",
+                "Collects Superman (2016) #1-3.",
+                None,
+            ),
+            (
+                "9781779525048",
+                "A Different World",
+                "May 20, 2027",
+                "Collects Superman (2023) #43 and Frontier #1.",
+                None,
+            ),
+        ]
+        pages = {
+            code: event_page(code, title, date, line) for code, title, date, line, _ in entries
+        }
+        queries = []
+
+        async def read(client, url):
+            u = urlsplit(url)
+            query = parse_qs(u.query)
+            if u.hostname == "en.wikipedia.org":
+                return "{}" if query else ""
+            if u.hostname == "openlibrary.org":
+                return '{"docs":[]}'
+            if u.hostname == "www.googleapis.com":
+                return '{"totalItems":0}'
+            if u.hostname in {"www.comics.org", "www.dc.com"}:
+                return ""
+            if "s" in query:
+                queries.append(query["s"][0])
+                return "".join(
+                    f"<a href='/book/?isbn={code}'>{title}</a>"
+                    for code, title, *_ in reversed(entries)
+                )
+            if "isbn" in query:
+                return pages[query["isbn"][0]]
+            return ""
+
+        monkeypatch.setattr(src, "read", read)
+        scan = await src.search("Superman", "DC Comics", 2023, [])
+        while scan.continuation:
+            scan = await src.search(
+                "Superman", "DC Comics", 2023, [], continuation=scan.continuation
+            )
+        assert queries == ["Superman"]
+        assert not scan.incomplete
+        report = await discovery.apply(db, 1, series, "DC Comics", scan, {2}, {}, settings.data_dir)
+        await db.commit()
+        data = await shelf(1, None, db)
+        books = data["books"]
+        assert [b["title"] for b in books] == [
+            "Before",
+            EVENTS[0][1],
+            "Next",
+            EVENTS[1][1],
+            "Later",
+            EVENTS[2][1],
+            "A Different World",
+        ], report
+        assert [b["volume"] for b in books] == [2, None, 3, None, 7, None, None]
+        assert books[0] == old and "book_id" not in old
+        assert all(b["confidence"] == "verified" for b in books[1:])
+        assert len({book_key(b) for b in books}) == 7
+        assert [r["issue_id"] for r in books[1]["issues"]][3:6] == [13, 14, 15]
+        assert len(books[5]["issues"]) == 12
+        assert all(b["book_id"] == stable_id(b["isbn"]) for b in books[1:])
+        assert all(b["book_id"] in data["details"] for b in books if not b["volume"])
+        assert not data["details"][books[5]["book_id"]]["eligible"]
+        scan.products.reverse()
+        again = await discovery.apply(
+            db, 1, series, "DC Comics", scan, set(), report, settings.data_dir
+        )
+        await db.commit()
+        assert again["added"] == 0
+        assert (await shelf(1, None, db))["revision"] == data["revision"]
+        # JSON round trip and a deliberate event deletion do not affect its neighbors.
+        plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == 1))
+        draft = Draft.model_validate_json(
+            json.dumps({"books": books[:1] + books[2:], "revision": plan.revision})
+        )
+        preview = await boundaries(1, draft, None, db, settings, REQUEST)
+        assert preview["books"] == books[:1] + books[2:]
+        draft.token = preview["token"]
+        await boundaries(1, draft, None, db, settings, REQUEST)
+        seen = await state(db, discovery.key(1))
+        auto = await discovery.apply(
+            db, 1, series, "DC Comics", scan, set(), seen, settings.data_dir
+        )
+        assert auto["added"] == 0 and len(plan.books) == 6
+        await discovery.apply(
+            db, 1, series, "DC Comics", scan, set(), {**auto, "manual": True}, settings.data_dir
+        )
+        assert plan.books == books
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "Collects #1-5.",
+        "Collects Other #1–5.",
+        "Collects Echo #1 and bonus material.",
+        "Collects Echo #1-2, plus a special.",
+    ],
+)
+def test_unrelated_event_and_incomplete_contents_do_not_claim_issues(contents):
+    from pullbox.services.tpb import discovery_sources as src
+
+    html = event_page(ISBN, "Echo: A Crisis", "Jun 13, 2026", contents)
+    assert not src.parse_product(src.Page(html), "Echo", "DC Comics", ISBN, "")
+
+
+async def test_standalone_publish_preserves_numbered_archive_and_restores(library):
+    from xml.etree import ElementTree as ET
+
+    from pullbox.services.tpb import automatic, discovery
+    from pullbox.services.tpb import discovery_sources as src
+
+    factory, settings = library
+    settings = settings.model_copy(update={"tpb_reader_root": None})
+    async with factory() as db:
+        original = await save(db, settings, book(101))
+        await actions(1, Action(action="assemble", revision=1, volume=1), None, db, REQUEST)
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        original_state = await state(db, build_key(1, original))
+        assert original_state["file"]
+        series = await db.get(Series, 1)
+        series.year_start = 2024
+        html = event_page(
+            EVENTS[0][0], "The Gathering", "Mar 06, 2025", "Collects Series 1 (2024) #2."
+        )
+        product = src.parse_product(src.Page(html), "Series 1", "DC Comics", EVENTS[0][0], "prh")
+        assert product
+        result = src.SearchResult([product], False, [], True)
+        report = await discovery.apply(
+            db, 1, series, "DC Comics", result, {1}, {}, settings.data_dir
+        )
+        await db.commit()
+        view = await shelf(1, None, db)
+        numbered, event = view["books"]
+        key = event["book_id"]
+        assert numbered == original and view["details"][1]["build"] == original_state
+        assert not event["volume"] and view["details"][key]["eligible"]
+        await actions(
+            1, Action(action="assemble", revision=view["revision"], volume=key), None, db, REQUEST
+        )
+        await put(
+            db,
+            "settings",
+            Preferences(enabled=True, automatic=True, in_place=True, mode="latest").model_dump(),
+        )
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        assert await automatic.queue(db, settings)
+        assert (await automatic.apply_pending(db, settings))["phase"] == "completed"
+        data = await shelf(1, None, db)
+        assert data["details"][key]["published"]
+        assert data["items"][2]["owned"] and data["items"][2]["source_volume"] is None
+        assert data["items"][2]["source_book_id"] == key
+        path = settings.library_root / publication.archive_filename(event)
+        assert "None" not in path.name and str(key) not in path.name
+        with zipfile.ZipFile(path) as z:
+            assert z.testzip() is None
+            root = ET.fromstring(z.read("ComicInfo.xml"))
+            assert root.find("Number") is None and root.findtext("Title") == "The Gathering"
+        series = await db.get(Series, 1)
+        repeat = await discovery.apply(
+            db, 1, series, "DC Comics", result, set(), report, settings.data_dir
+        )
+        assert repeat["added"] == 0 and (await shelf(1, None, db))["books"] == [original, event]
+        await put(
+            db, "settings", Preferences(enabled=True, in_place=True, mode="issues").model_dump()
+        )
+        await db.commit()
+        assert await automatic.queue(db, settings)
+        assert (await automatic.apply_pending(db, settings))["phase"] == "completed"
+        assert all((settings.library_root / f"{n}.cbz").exists() for n in (1, 2))
+
+
+@pytest.mark.parametrize(
+    "idx,stamp", [(0, "Tuesday, October 22nd, 2024"), (1, "Tuesday, August 11th, 2026")]
+)
+def test_dc_standalone_run_corroboration(idx, stamp):
+    from pullbox.services.tpb import discovery_sources as src
+    from pullbox.services.tpb.catalog_scan import combine
+
+    code, title, date, line, _ = EVENTS[idx]
+    product = src.parse_product(
+        src.Page(event_page(code, title, date, line)), "Superman", "DC Comics", code, "prh"
+    )
+    url = src.dc_product_url("Superman", 2023, product)
+    assert url.endswith(("/superman-house-of-brainiac", "/dc-k-o-superman"))
+    line = line if idx == 0 else "Collects the bestselling Superman #28-35."
+    page = src.Page(
+        f"<h1>{title.upper()}</h1><p>What is he collecting instead?</p><p>{line}</p>"
+        f"<p>Series: SUPERMAN 2023</p><p>U.S. Price: 17.99</p><p>On Sale Date: {stamp}</p>"
+    )
+    corroborated = src.parse_dc_contents(page, "Superman", 2023, product, url)
+    assert corroborated and corroborated.run_confirmed and product.segments == corroborated.segments
+    assert not src.parse_dc_contents(page, "Superman", 2016, product, url)
+    assert combine([product, corroborated], "Superman", 2023) == [corroborated]
+
+
+def test_standalone_secondary_table_without_volume_column():
+    from pullbox.services.tpb import discovery_sources as src
+
+    html = f"""<p>DC Comics comic book. Publication date 2023</p>
+        <h2>Collected editions</h2><table><tr><th>Title</th>
+        <th>Contents</th><th>Format</th><th>Released</th><th>ISBN</th></tr>
+        <tr><td>DC K.O.: Superman</td><td>Superman #28–35</td>
+        <td>TPB</td><td>August 11, 2026</td><td>{EVENTS[1][0]}</td></tr></table>"""
+    (p,) = src.wiki_products(
+        {"parse": {"title": "Superman", "text": html}}, "Superman", "DC Comics", 2023
+    )
+    assert p.volume is None and p.title == "DC K.O.: Superman" and not p.official
+
+
+async def test_event_alternate_isbn_duplicate_run_conflict_and_cross_plan(library):
+    from dataclasses import replace
+
+    from pullbox.services.tpb import discovery
+    from pullbox.services.tpb import discovery_sources as src
+    from pullbox.services.tpb.maps import stable_id
+
+    factory, settings = library
+    async with factory() as db:
+        series = await db.get(Series, 1)
+        series.title, series.year_start = "Signal", 2023
+        code = EVENTS[0][0]
+        html = event_page(
+            code, "The Fall", "Jun 13, 2026", "Collects Signal (2023) #1 and Series 2 #1."
+        )
+        p = src.parse_product(src.Page(html), "Signal", "DC Comics", code, "prh")
+        assert p and not p.volume
+
+        async def apply(products):
+            return await discovery.apply(
+                db,
+                1,
+                series,
+                "DC Comics",
+                src.SearchResult(products, False, [], True),
+                set(),
+                {},
+                settings.data_dir,
+            )
+
+        ambiguous = replace(p, segments=(src.Segment("Signal", (1,)),))
+        report = await apply([ambiguous])
+        assert not report["added"] and report["proposals"][0]["book"]["confidence"] == "estimated"
+        report = await apply([p, replace(p, volume=4)])
+        assert not report["added"] and "conflicting volume" in report["notices"][0]
+        overlapping = replace(
+            p,
+            isbn=EVENTS[1][0],
+            title="A Different Event",
+            segments=(src.Segment("Signal (2023)", (1, 2)),),
+        )
+        report = await apply([overlapping, p])
+        assert not report["added"] and len(report["proposals"]) == 2
+        duplicate = replace(p, isbn=EVENTS[2][0])
+        report = await apply([p, duplicate])
+        assert report["added"] == 1 and not report["proposals"]
+        await db.commit()
+        row = (await shelf(1, None, db))["books"][0]
+        assert row["book_id"] == stable_id(row["isbn"])
+        # Another title in the same crossover must not auto-publish a second copy.
+        other = await db.get(Series, 2)
+        other.year_start = 2023
+        alt = replace(
+            p,
+            isbn=row["isbn"],
+            segments=(src.Segment("Series 2 (2023)", (1,)), src.Segment("Signal (2023)", (1,))),
+        )
+        report = await discovery.apply(
+            db,
+            2,
+            other,
+            "DC Comics",
+            src.SearchResult([alt], False, [], True),
+            set(),
+            {},
+            settings.data_dir,
+        )
+        assert not report["added"] and any(
+            "already mapped in series 1" in n for n in report["diagnostics"]
+        )
+        # A publisher subsequently numbering this same ISBN cannot create a second book.
+        assert not (await apply([replace(p, volume=6, isbn=row["isbn"])]))["added"]
+        assert (await shelf(1, None, db))["books"] == [row]
+
+
+def test_crossover_ordinal_does_not_renumber_parent_series():
+    from pullbox.services.tpb import discovery_sources as src
+
+    title = "The Reckoning Vol. 2: The Return"
+    html = event_page(ISBN, title, "Feb 10, 2026", "Collects Journey (2024) #17 and Dream #2.")
+    product = src.parse_product(src.Page(html), "Journey", "DC Comics", ISBN, "prh")
+    assert product and product.volume is None and product.title == title
+    assert not src.parse_product(src.Page(html), "Another Journey", "DC Comics", ISBN, "prh")
+    assert not src.parse_product(
+        src.Page(html.replace("Journey (2024) ", "")), "Journey", "DC Comics", ISBN, "prh"
+    )
+
+
+def test_reading_order_uses_regular_primary_issues_only():
+    from pullbox.services.tpb.maps import reading_order
+
+    entry = {
+        "volume": None,
+        "book_id": 12345678,
+        "issues": [
+            {"issue_id": 99, "series_id": 2, "number": "1"},
+            {"issue_id": None, "series_id": 1, "number": None},
+            {"issue_id": 21, "series_id": 1, "number": "1"},
+            {"issue_id": 31, "series_id": 1, "number": "17"},
+            {"issue_id": None, "series_id": 1, "number": "15"},
+        ],
+    }
+    assert reading_order(entry, 1, {21: {"kind": "annual"}, 31: {"kind": "issue"}})[0] == 15

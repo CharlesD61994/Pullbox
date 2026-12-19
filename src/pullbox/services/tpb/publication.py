@@ -27,6 +27,14 @@ def title(name: str) -> str:
     return re.sub(r"[^\w .()-]", "_", name)[:60].strip(". ") or "Untitled"
 
 
+def archive_filename(book: Record) -> str:
+    label = title(book["title"])
+    if book["volume"] is not None:
+        return f"TPB {book['volume']:04d} - {label}.cbz"
+    # The suffix disambiguates sanitized/truncated titles. It is not an ordinal.
+    return f"TPB - {label} [{book['isbn'] or format(book['book_id'], 'x')}].cbz"
+
+
 def source_path(path: str, base: str) -> Path:
     if not Path(path).is_relative_to(base) or Path(path).suffix.lower() not in {
         ".cbz",
@@ -81,7 +89,7 @@ async def projection(db: AsyncSession, prefs: Preferences, settings: PullboxSett
                 if "_published" in manifest:
                     path = Path(manifest["_published"])
             folder = f"{title(name)} ({sid}) - TPBs"
-            relative = f"{folder}/TPB {b['volume']:04d} - {title(b['title'])}.cbz"
+            relative = f"{folder}/{archive_filename(b)}"
             wanted[relative] = (path, Path(file).stem)
             collected.update(r["issue_id"] for r in b["issues"])
     if prefs.mode in {"issues", "latest"} or set(modes.values()) & {"issues", "latest"}:

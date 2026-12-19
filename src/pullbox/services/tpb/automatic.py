@@ -18,7 +18,7 @@ from pullbox.models.tpb import TPBPlan
 from . import series_transfer
 from .maintenance import online_available, runtime_lease
 from .maintenance_cli import require_idle
-from .maps import Record, preferences, put, state
+from .maps import Record, book_key, book_label, preferences, put, state
 
 KEY = "automatic-transfer"
 SUPERVISED = "PULLBOX_TPB_SUPERVISED"
@@ -57,7 +57,8 @@ async def queue(db, settings, wakeup=None) -> bool:
         mode = plan.mode or prefs.mode
         review = await series_transfer.preview(db, settings, plan.series_id, mode)
         problems.extend(f"Series {plan.series_id}: {item['reason']}" for item in review["blocked"])
-        waiting.extend(f"Series {plan.series_id} TPB {item['volume']}: {item['reason']}"
+        labels = {book_key(b): book_label(b) for b in plan.books}
+        waiting.extend(f"Series {plan.series_id} {labels.get(item['volume'], 'TPB')}: {item['reason']}"
                        for item in review["waiting"])
         reasons = {
             str(item["volume"]): item["reason"]

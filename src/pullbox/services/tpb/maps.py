@@ -56,7 +56,10 @@ class Ref(Strict):
 
 
 class Book(Strict):
-    volume: PositiveInt = Field(le=999999)
+    # Old plans are addressed by volume. New catalogue entries have a durable
+    # identity outside the legacy range and safe to round-trip in JavaScript.
+    volume: PositiveInt | None = Field(default=None, le=999999)
+    book_id: int | None = Field(default=None, ge=1_000_000, le=2**53 - 1)
     title: str = Field(min_length=1, max_length=230)
     isbn: str = ""
     publisher: str = ""
@@ -108,6 +111,51 @@ def digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def stable_id(isbn: str, collection_cv=None, title="") -> int:
+    """A series-scoped ID seeded once at import. Never derived from position."""
+    seed = (
+        ("isbn", isbn)
+        if isbn
+        else ("cv", collection_cv)
+        if collection_cv
+        else ("title", name_key(title))
+    )
+    return 1_000_000 + int(digest(seed)[:12], 16)
+
+
+def book_key(book: Record) -> int:
+    """Action/journal key. Legacy maps keep their existing addresses and hashes."""
+    return book.get("book_id") or book["volume"]
+
+
+def slot(book: Record) -> int:
+    """Keep numbered shelf details and existing deletion history addressable."""
+    return book.get("volume") or book["book_id"]
+
+
+def addressed(book: Record, key: int) -> bool:
+    return key == book_key(book) or (key is not None and key == book.get("volume"))
+
+
+def book_label(book: Record) -> str:
+    return f"TPB {book['volume']}" if book.get("volume") else book["title"]
+
+
+def reading_order(book: Record, sid: int, items: dict[int, Record]) -> tuple:
+    # The first listed issue of a crossover can belong to another series.
+    # Never reorder the publisher's list of issues inside the book.
+    numbers = [
+        int(r["number"])
+        for r in book["issues"]
+        if r.get("series_id") == sid
+        and r.get("number")
+        and r["number"].isascii()
+        and r["number"].isdigit()
+        and items.get(r.get("issue_id"), {}).get("kind", "issue") == IssueType.ISSUE
+    ]
+    return (min(numbers, default=float("inf")), book.get("published") or "9999", slot(book))
 
 
 async def state(db: AsyncSession, key: str) -> Record:
@@ -271,6 +319,7 @@ async def catalog(
                 tpb_owned=True,
                 parked=manifest.get("parked", False),
                 source_volume=manifest["volume"],
+                source_book_id=manifest.get("book_id"),
                 source_series=manifest["series_id"],
             )
     return items
@@ -391,7 +440,7 @@ async def reconcile_map(
         if updated[i] == old:
             continue
         build = await state(db, build_key(sid, old))
-        if old["volume"] in protected or build.get("file") or build.get("manifest"):
+        if book_key(old) in protected or build.get("file") or build.get("manifest"):
             updated[i] = old
     return updated
 
@@ -399,12 +448,20 @@ async def reconcile_map(
 def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
     cvs, numbers = reference_indexes(sid, items)
     count = 0
-    volumes = set()
+    volumes, identifiers = set(), set()
     result = []
     for b in draft.books:
-        if b.volume in volumes:
-            raise ValueError(f"Duplicate TPB {b.volume}")
-        volumes.add(b.volume)
+        if b.volume is not None:
+            if b.volume in volumes:
+                raise ValueError(f"Duplicate TPB {b.volume}")
+            volumes.add(b.volume)
+        identifier = b.book_id
+        if not b.volume and not identifier:
+            identifier = stable_id(b.isbn, b.collection_cv, b.title)
+        if identifier:
+            if identifier in identifiers:
+                raise ValueError(f"Duplicate collection identity for {b.title}")
+            identifiers.add(identifier)
         if b.confidence == "verified" and not b.evidence:
             raise ValueError("Include the source for verified boundaries.")
         if bool(b.issues) == bool(b.issue_range):
@@ -455,14 +512,19 @@ def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
                     selected.append(ref)
                     continue
             raise ValueError(
-                f"Unknown or conflicting issue in TPB {b.volume}: {r.model_dump(exclude_none=True)}"
+                f"Unknown or conflicting issue in {b.title}: {r.model_dump(exclude_none=True)}"
             )
         if len({reference_identity(x) for x in selected}) != len(selected):
-            raise ValueError(f"Repeated issue in TPB {b.volume}")
+            raise ValueError(f"Repeated issue in {b.title}")
         count += len(selected)
         if count > 5000:
             raise ValueError("Maximum 5,000 issue references per map.")
         row = b.model_dump(mode="json", exclude={"issue_range"})
+        if identifier:
+            row["book_id"] = identifier
+        else:
+            # Adding a null field would invalidate all older build keys.
+            row.pop("book_id", None)
         row["issues"] = selected
         result.append(row)
     return result
@@ -475,6 +537,7 @@ def edition_key(sid: int, book: Record) -> str:
             {
                 k: book[k]
                 for k in (
+                    "book_id",
                     "volume",
                     "title",
                     "isbn",
@@ -485,6 +548,7 @@ def edition_key(sid: int, book: Record) -> str:
                     "edition",
                     "publisher_cover",
                 )
+                if k in book
             },
         ]
     )

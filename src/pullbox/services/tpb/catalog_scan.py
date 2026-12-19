@@ -41,7 +41,9 @@ def read_index(page, product, series, year, url):
         return None
     if src.norm(product.title) not in src.norm(page.text):
         return None
-    if not re.search(rf"\bVolume\s*:?\s*0*{product.volume}\b", page.text, re.I):
+    if product.volume is not None and not re.search(
+        rf"\bVolume\s*:?\s*0*{product.volume}\b", page.text, re.I
+    ):
         return None
     lines = src.collected_lines(page.parts)
     if len(lines) != 1:
@@ -53,7 +55,7 @@ def read_index(page, product, series, year, url):
         lines[0],
         flags=re.I,
     )
-    segments = src.parse_contents(series, line)
+    segments = src.contents_for_edition(series, line, product.volume)
     if not any(
         src.primary_segment(series, s.series) and split_title(s.series).year == year
         for s in segments
@@ -142,14 +144,14 @@ def open_edition(text, series, publisher, code, url):
     title = obj.get("title", "")
     if obj.get("subtitle"):
         title += ": " + obj["subtitle"]
-    parsed = src.trade_title(series, title)
+    parsed = src.trade_title(series, title, event=True)
     if not parsed:
         return None
     description = obj.get("description", "")
     if isinstance(description, dict):
         description = description.get("value", "")
     lines = src.collected_lines(src.Page(description).parts)
-    if len(lines) != 1 or not (segments := src.parse_contents(series, lines[0])):
+    if len(lines) != 1 or not (segments := src.contents_for_edition(series, lines[0], parsed[0])):
         return None
     for fmt in ("%B %d, %Y", "%b %d, %Y", "%Y-%m-%d", "%d %B %Y"):
         try:
@@ -274,7 +276,7 @@ class Scan:
         if kind == "home":
             return "https://prhcomics.com/"
         if kind.startswith("listing"):
-            query = self.series + (" " + self.writers[0] if kind == "listing-writer" else " Vol.")
+            query = self.series + (" " + self.writers[0] if kind == "listing-writer" else "")
             params = {"s": query}
             if nonce := self.data.get("nonce"):
                 params["_wpnonce-search"] = nonce
@@ -413,25 +415,34 @@ class Scan:
             page = src.Page(text)
             for code in src.related_isbns(page, self.series):
                 self.hint(code, "PRH title search", 2 if kind == "listing-writer" else 4)
+            # A series search can return an event with a completely unrelated
+            # title. Follow those leads last, never crawl its recommendations.
+            for code in src.related_isbns(page, self.series, listing=True):
+                self.hint(code, "PRH catalogue search", 7)
             if any(page_numbers(page, arg)):
                 self.add(kind, arg + 1, 4)
         elif kind == "product" or kind.startswith("mirror"):
             page = src.Page(text)
             p = src.parse_product(page, self.series, self.publisher, arg, url)
-            heading = next((h for h in page.headings if src.trade_title(self.series, h)), None)
+            heading = next(
+                (h for h in page.headings if src.trade_title(self.series, h, event=True)), None
+            )
             if heading:
                 siblings = src.related_isbns(page, self.series, heading)
                 for code in siblings:
                     self.hint(code, "Related format", 2)
-                for code in src.related_isbns(page, self.series):
-                    self.hint(code, "Related edition", 6)
+                if p or src.title_hint(self.series, heading):
+                    for code in src.related_isbns(page, self.series):
+                        self.hint(code, "Related edition", 6)
                 if not p and siblings and "hardcover" in src.norm(page.text):
                     return
             if p and (not self.year or p.published.year >= self.year):
                 self.data["success"] = True
                 self.products.append(p)
                 self.add("gcd", arg, 5)
-                if not p.content and src.dc_product_url(self.series, self.year, p):
+                if (not p.content or p.volume is None) and src.dc_product_url(
+                    self.series, self.year, p
+                ):
                     self.add("dc", arg, 4)
             self.more_formats(kind, arg)
         elif kind == "dc":

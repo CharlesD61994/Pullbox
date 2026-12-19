@@ -28,14 +28,19 @@ from .maps import (
     Book,
     Draft,
     Ref,
+    book_key,
+    book_label,
     build_key,
     catalog,
     digest,
     hydrate_pending,
     preferences,
     put,
+    reading_order,
     reconcile_map,
     resolve,
+    slot,
+    stable_id,
     state,
 )
 from .scan_guard import active_transfers
@@ -66,26 +71,32 @@ async def remember_boundaries(db, sid: int, old_books: list[dict], new_books: li
     if not old_books and not new_books:
         return
     old = await state(db, key(sid))
-    seen = set(old.get("seen", [])) | {b["volume"] for b in old_books + new_books}
+    seen = set(old.get("seen", [])) | {slot(b) for b in old_books + new_books}
     history = known_isbns(new_books, {"known_isbns": known_isbns(old_books, old)})
-    before = {b["volume"]: b for b in old_books}
-    managed = {
-        str(b["volume"]): old["managed"][str(b["volume"])]
-        for b in new_books
-        if b == before.get(b["volume"]) and str(b["volume"]) in old.get("managed", {})
+    seen_ids = set(old.get("seen_ids", [])) | {
+        stable_id(b["isbn"]) for b in old_books + new_books if b.get("isbn")
     }
-    removed = set(before) - {b["volume"] for b in new_books}
+    before = {slot(b): b for b in old_books}
+    managed = {
+        str(slot(b)): old["managed"][str(slot(b))]
+        for b in new_books
+        if b == before.get(slot(b)) and str(slot(b)) in old.get("managed", {})
+    }
+    removed = set(before) - {slot(b) for b in new_books}
     protected = (
         set(old.get("during_scan", [])) | removed
         if old.get("phase") in {"queued", "running"}
         else set()
     )
+    if old.get("phase") in {"queued", "running"}:
+        protected.update(stable_id(before[k]["isbn"]) for k in removed if before[k].get("isbn"))
     await put(
         db,
         key(sid),
         {
             **old,
             "seen": sorted(seen),
+            "seen_ids": sorted(seen_ids),
             "known_isbns": history,
             "during_scan": sorted(protected),
             "managed": managed,
@@ -170,10 +181,13 @@ def ref_keys(book: dict) -> set[tuple]:
     return keys
 
 
-def candidate_groups(products: list[sources.Product]):
+def candidate_groups(products: list[sources.Product], known: dict[str, int]):
     groups: dict[int, list[sources.Product]] = {}
     for p in products:
-        group = groups.setdefault(p.volume, [])
+        # Prefer the durable edition identity, even if a later solicitation
+        # supplies a different ordinal. Old numbered maps keep their slot.
+        key = known.get(p.isbn) or p.volume or stable_id(p.isbn)
+        group = groups.setdefault(key, [])
         if p not in group:
             group.append(p)
     return groups
@@ -191,7 +205,7 @@ def overlap_details(book: dict, existing: list[dict]) -> list[str]:
     """Show the actual conflicting volumes and issue identities, not just a generic error."""
     conflicts = []
     for other in existing:
-        if other["volume"] == book["volume"]:
+        if slot(other) == slot(book):
             continue
         keys = ref_keys(other)
         labels = []
@@ -203,7 +217,7 @@ def overlap_details(book: dict, existing: list[dict]) -> list[str]:
                     else f"CV {ref.get('comicvine_id')}"
                 )
         if labels:
-            conflicts.append(f"TPB {other['volume']}: " + ", ".join(labels))
+            conflicts.append(f"{book_label(other)}: " + ", ".join(labels))
     return conflicts
 
 
@@ -231,11 +245,11 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
     """
     if not report or report.get("phase") in {"queued", "running", "paused"}:
         return report
-    by_volume = {b["volume"]: b for b in books}
+    by_volume = {slot(b): b for b in books}
     notices, diagnostics, proposals = [], list(report.get("diagnostics", [])), []
     candidate_messages = set()
     for entry in report.get("proposals", []):
-        old = by_volume.get(entry["book"]["volume"])
+        old = by_volume.get(slot(entry["book"]))
         candidate = hydrate_pending([entry["book"]], sid, items)[0]
         candidate_messages.add(entry["message"])
         if (
@@ -285,10 +299,12 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
     # Also include unresolved references from the live map, even if a later
     # automatic scan returned no new books.
     for book in books:
+        if book.get("volume") is None and book["confidence"] == "estimated":
+            notices.append(f"{book_label(book)}: confirm the collected issues before assembly")
         for ref in book["issues"]:
             if ref.get("series_name") and ref.get("issue_id") is None:
                 notices.append(
-                    f"TPB {book['volume']}: {ref['series_name']} #{ref['number']} "
+                    f"{book_label(book)}: {ref['series_name']} #{ref['number']} "
                     "awaiting exact catalogue match; add the series or assign the issue in Boundaries"
                 )
     phase = report.get("phase")
@@ -304,7 +320,7 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
         status = "Earlier search reached a limit. Run discovery again to continue."
     if report.get("proposals") and not proposals and phase != "failed":
         status = "Suggested boundary corrections reviewed"
-    unmapped = [u for u in report.get("unmapped", []) if u["volume"] not in by_volume]
+    unmapped = [u for u in report.get("unmapped", []) if slot(u) not in by_volume]
     if phase == "partial" and notices:
         phase = "attention"
     return {
@@ -442,10 +458,14 @@ async def apply(
     changed = repaired != existing
     if changed:
         existing = repaired
-    by_volume = {b["volume"]: b for b in existing}
+    by_volume = {slot(b): b for b in existing}
+    known = {b["isbn"]: slot(b) for b in existing if b.get("isbn")}
+    seen_ids = set(previous.get("seen_ids", [])) | {stable_id(code) for code in known}
     seen = set(previous.get("seen", [])) | initial | set(by_volume)
     suppressed = (
-        (initial | set(previous.get("during_scan", []))) if previous.get("manual") else seen
+        (initial | set(previous.get("during_scan", [])))
+        if previous.get("manual")
+        else seen | seen_ids
     )
     notices = []
     diagnostics = list(result.notices)
@@ -463,7 +483,7 @@ async def apply(
             b.get("confidence") in {"manual", "verified"}
             and b.get("isbn")
             and b["isbn"] == p.isbn
-            and b["volume"] == p.volume
+            and slot(b) == p.volume
             and sources.norm(b["title"]) == sources.norm(p.title)
             for b in existing
             for p in result.products
@@ -538,7 +558,56 @@ async def apply(
             for p in eligible
         )
     )
-    for volume, options in sorted(candidate_groups(eligible).items()):
+    # A single ISBN cannot describe two different collections. Do not allow
+    # disagreeing providers to introduce a numbered and a standalone copy.
+    ordinals = {}
+    for p in eligible:
+        ordinals.setdefault(p.isbn, set()).add(p.volume)
+    conflicts = {code for code, numbers in ordinals.items() if len(numbers) > 1}
+    for code in sorted(conflicts):
+        notices.append(f"ISBN {code}: conflicting volume statements; manual review required")
+    eligible = [
+        p
+        for p in eligible
+        if p.isbn not in conflicts and (p.isbn in known or stable_id(p.isbn) not in suppressed)
+    ]
+    # A crossover may be returned by every participating series' search.
+    # Check other plans once, without loading their complete issue lists.
+    elsewhere = {}
+    crossovers = {
+        p.isbn
+        for p in eligible
+        if p.isbn not in known
+        and (p.volume is None or any(not is_parent(s.series, series) for s in p.segments))
+    }
+    if crossovers:
+        entries = func.json_each(TPBPlan.books).table_valued("value", joins_implicitly=True)
+        code = func.json_extract(entries.c.value, "$.isbn")
+        rows = await db.execute(
+            select(code, TPBPlan.series_id)
+            .select_from(TPBPlan, entries)
+            .where(TPBPlan.series_id != sid, code.in_(crossovers))
+            .order_by(TPBPlan.series_id)
+        )
+        for isbn, owner in rows:
+            elsewhere.setdefault(isbn, owner)
+        for isbn, owner in elsewhere.items():
+            diagnostics.append(f"ISBN {isbn}: already mapped in series {owner}")
+        eligible = [p for p in eligible if p.isbn not in elsewhere]
+
+    def priority(entry):
+        key, candidates = entry
+        # Give the original publisher edition first choice over later
+        # reprints with the same contents, regardless of response order.
+        return (
+            key > 999999,
+            not any(c.official for c in candidates),
+            min(c.published for c in candidates) if key > 999999 else None,
+            key,
+        )
+
+    for volume, options in sorted(candidate_groups(eligible, known).items(), key=priority):
+        label = f"TPB {options[0].volume}" if options[0].volume else options[0].title
         if volume in suppressed and volume not in by_volume:
             continue
 
@@ -553,7 +622,7 @@ async def apply(
                 or "Run table" in origins
                 or any(
                     b.get("isbn") == p.isbn
-                    and b["volume"] == volume
+                    and slot(b) == volume
                     and b.get("confidence") != "estimated"
                     for b in existing
                 )
@@ -564,7 +633,7 @@ async def apply(
         if not strong and not author_options and result.writers and all(p.author for p in options):
             # No run evidence and all credited creators disagree. Do not
             # silently import a later reprint of a different run.
-            diagnostics.append(f"TPB {volume}: no matching author or run evidence")
+            diagnostics.append(f"{label}: no matching author or run evidence")
             continue
         # Rank editions, not individual descriptions. A matching author on
         # one mirror must not hide a conflicting statement for the same ISBN.
@@ -590,7 +659,7 @@ async def apply(
             for p in options
         }
         if len(distinct) != 1:
-            notices.append(f"TPB {volume}: conflicting editions; manual review required")
+            notices.append(f"{label}: conflicting editions; manual review required")
             continue
         p = options[0]
         if series.year_start and p.published.year < series.year_start:
@@ -599,7 +668,7 @@ async def apply(
             # Reprints of older runs cannot establish the numbering of this run.
             continue
         if not p.segments:
-            if p.official and volume not in by_volume:
+            if p.official and p.volume is not None and volume not in by_volume:
                 unmapped.append(
                     {
                         "volume": volume,
@@ -609,7 +678,7 @@ async def apply(
                         "source": p.source,
                     }
                 )
-            diagnostics.append(f"TPB {volume}: awaiting explicit contents for ISBN {p.isbn}")
+            diagnostics.append(f"{label}: awaiting explicit contents for ISBN {p.isbn}")
             continue
         try:
             refs = await references(db, sid, series.title, p)
@@ -634,7 +703,10 @@ async def apply(
                 else "Secondary edition record"
             )
             b = Book(
-                volume=volume,
+                volume=p.volume,
+                book_id=by_volume[volume].get("book_id")
+                if volume in by_volume
+                else stable_id(p.isbn),
                 title=p.title,
                 isbn=p.isbn,
                 publisher=publisher,
@@ -655,16 +727,21 @@ async def apply(
             book = resolve(Draft(books=[b]), sid, items)[0]
         except (ValueError, TypeError) as exc:
             (notices if tied(p) or author_options else diagnostics).append(
-                f"TPB {volume} {p.title}: {str(exc)[:180]}; {p.content[:200]} ({p.source})"
+                f"{label}: {str(exc)[:180]}; {p.content[:200]} ({p.source})"
             )
             continue
         if volume in by_volume:
             old = by_volume[volume]
+            if old.get("volume") != p.volume:
+                diagnostics.append(
+                    f"{label}: existing ISBN already mapped under another title or ordinal"
+                )
+                continue
             if (
                 old != book
                 and verified
                 and not p.printed_index
-                and volume not in protected
+                and book_key(old) not in protected
                 and managed.get(str(volume)) == edition_fingerprint(old)
                 and (old["confidence"] == "estimated" or old["issues"] != book["issues"])
                 and safe_correction(old, book, sid, p, items)
@@ -682,7 +759,7 @@ async def apply(
                 p.printed_index and old.get("confidence") == "estimated"
             ):
                 message = (
-                    f"TPB {volume}: {'published edition' if p.printed_index else 'official catalog'} "
+                    f"{label}: {'published edition' if p.printed_index else 'official catalog'} "
                     f"differs from existing boundaries ({p.content[:160]}). Review suggested boundaries."
                 )
                 notices.append(message)
@@ -695,18 +772,37 @@ async def apply(
             continue
         if volume in suppressed:
             continue
+        if any(book_key(other) == book_key(book) for other in existing + additions):
+            notices.append(f"{label}: collection identity already in use; review boundaries")
+            continue
+        if p.volume is None and not verified:
+            # Without a run anchor a title or character mention alone cannot
+            # reserve issue positions or remove issues from the loose shelf.
+            message = f"{label}: confirm the series run and collected issues before assembly"
+            proposals.append({"book": book, "message": message})
+            notices.append(message)
+            continue
         if len(existing) + len(additions) >= 500 or total + len(book["issues"]) > 5000:
             notices.append("Series map limit reached")
             break
         if occupied & ref_keys(book):
+            # Same complete reading list under another ISBN/title is a
+            # duplicate edition, not another set of boundaries.
+            if any(
+                [identity(r) for r in other["issues"]] == [identity(r) for r in book["issues"]]
+                and (other.get("confidence") != "estimated" or not verified)
+                for other in existing + additions
+            ):
+                diagnostics.append(f"{label}: collected issues already mapped")
+                continue
             # A conflicting new pair has no trusted "first" volume. Keep both
             # out of the assembly lane, independent of processing order.
             if verified:
                 for other in additions:
                     if ref_keys(other) & ref_keys(book):
-                        contested.add(other["volume"])
+                        contested.add(slot(other))
             conflicts = overlap_details(book, existing + additions)
-            message = f"TPB {volume}: overlaps an existing TPB ({'; '.join(conflicts)}); manual review required"
+            message = f"{label}: overlaps an existing TPB ({'; '.join(conflicts)}); manual review required"
             notices.append(message)
             if p.printed_index or verified:
                 proposals.append({"book": book, "message": message})
@@ -716,7 +812,7 @@ async def apply(
             # The actual printed edition has known catalog errata. Require
             # explicit review even if no overlapping issues remain.
             message = (
-                f"TPB {volume}: published edition correction available; review suggested boundaries"
+                f"{label}: published edition correction available; review suggested boundaries"
             )
             notices.append(message)
             proposals.append({"book": book, "message": message})
@@ -727,24 +823,25 @@ async def apply(
         seen.add(volume)
         total += len(book["issues"])
         for ref in book["issues"]:
-            if ref.get("series_name"):
+            if ref.get("series_name") and p.volume is not None:
                 notices.append(
-                    f"TPB {volume}: {ref['series_name']} #{ref['number']} "
+                    f"{label}: {ref['series_name']} #{ref['number']} "
                     "awaiting exact catalogue match; add the series or assign the issue in Boundaries"
                 )
-        if book["confidence"] == "estimated":
-            notices.append(f"TPB {volume}: confirm the collected issues before assembly")
+        if book["confidence"] == "estimated" and p.volume is not None:
+            notices.append(f"{label}: confirm the collected issues before assembly")
     if contested:
         for candidate in additions:
-            volume = candidate["volume"]
+            volume = slot(candidate)
+            label = book_label(candidate)
             if volume in contested:
-                message = f"TPB {volume}: conflicting collection contents; review both volumes"
+                message = f"{label}: conflicting collection contents; review both volumes"
                 proposals.append({"book": candidate, "message": message})
                 notices.append(message)
                 managed.pop(str(volume), None)
                 seen.discard(volume)
-        additions = [b for b in additions if b["volume"] not in contested]
-    mapped = sorted(existing + additions, key=lambda b: b["volume"])
+        additions = [b for b in additions if slot(b) not in contested]
+    mapped = sorted(existing + additions, key=lambda b: reading_order(b, sid, items))
     if any(r["issue_id"] is None for b in mapped for r in b["issues"]):
         refreshed = await match_local_snapshot(db, sid, mapped, items, data_dir)
         changed |= refreshed != mapped
@@ -782,7 +879,8 @@ async def apply(
         repaired=changed,
         added=len(additions),
         seen=sorted(seen),
-        known_isbns=known_isbns(sorted(existing + additions, key=lambda b: b["volume"]), previous),
+        seen_ids=sorted(seen_ids | {stable_id(b["isbn"]) for b in additions}),
+        known_isbns=known_isbns(mapped, previous),
         checked=now,
         next=now + (DAY if result.succeeded and not result.incomplete else RETRY),
     )
@@ -791,6 +889,7 @@ async def apply(
 def run_identity(series):
     return digest(
         [
+            "content-based-editions-v2",
             series.title,
             series.year_start,
             series.year_end,
@@ -849,7 +948,7 @@ async def one(factory, settings, sid: int, signals) -> None:
         run = await state(db, cursor_key)
         if run.get("identity") != identity_before or old.get("phase") != "running":
             run = {}
-        initial = set(run.get("initial", [b["volume"] for b in books]))
+        initial = set(run.get("initial", [slot(b) for b in books]))
         previous = await state(db, cache_key)
         cache = (
             previous.get("facts", {})

@@ -3,7 +3,6 @@
 Search results are work-level hints only. Each accepted ISBN is validated
 against an individual edition record. Never guess a format or an ISBN.
 """
-import asyncio
 import json
 import re
 from urllib.parse import urlencode
@@ -20,12 +19,9 @@ def edition_match(series: str, book: Record, record: Record) -> bool:
     if book["edition"] != "paperback":
         return False
     title = covers.norm((record.get("title") or "") + " " + (record.get("subtitle") or ""))
-    # Accept explicit volume + collection title, not a work-level title alone.
-    expected = {
-        covers.norm(f"{series} {label} {book['volume']} {book['title']}")
-        for label in ("vol", "volume")
-    }
-    if title not in expected:
+    if title not in covers.edition_titles(series, book):
+        return False
+    if book["volume"] is None and not (book.get("publisher") and book.get("published")):
         return False
     if covers.norm(record.get("physical_format") or "") not in BINDINGS:
         return False
@@ -74,7 +70,8 @@ async def discover(series: str, book: Record) -> Record:
                 for code in codes(record):
                     found[code] = {"isbn": code, "status": "ISBN verified", "provider": provider}
 
-        query = f"{series} Vol {book['volume']} {book['title']}"
+        query = (f"{series} Vol {book['volume']} {book['title']}"
+                 if book["volume"] is not None else book["title"])
         try:
             obj = await read("https://openlibrary.org/search.json?" + urlencode(
                 {"title": query, "fields": "edition_key", "limit": 5}))

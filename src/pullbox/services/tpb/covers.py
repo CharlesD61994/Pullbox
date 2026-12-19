@@ -154,6 +154,12 @@ def norm(text: str) -> str:
     return " ".join(re.findall(r"\w+", text.casefold()))
 
 
+def edition_titles(series: str, book: Record) -> set[str]:
+    if book["volume"] is None:
+        return {norm(book["title"])}
+    return {norm(f"{series} {label} {book['volume']} {book['title']}") for label in ("vol", "volume")}
+
+
 def proof(
     series: str,
     b: Record,
@@ -167,7 +173,10 @@ def proof(
     """An ISBN hit alone is insufficient. Require explicit paperback evidence."""
     text = norm(title)
     match = re.search(r"\b(?:vol|volume) 0*(\d+)\b", text)
-    if (isbn and isbn != b["isbn"]) or (match and int(match[1]) != b["volume"]):
+    if (isbn and isbn != b["isbn"]) or (
+        match and int(match[1]) != b["volume"]
+        and not (b["volume"] is None and text == norm(b["title"]))
+    ):
         return "Wrong edition"
     if b["edition"] != "paperback":
         return "Manual review required"
@@ -188,7 +197,7 @@ def proof(
     ):
         return "Wrong edition"
     if (
-        match
+        (match or b["volume"] is None)
         and isbn
         and year
         and b["published"]
@@ -196,8 +205,7 @@ def proof(
         and b["publisher"]
         and language
         and norm(binding) in {"paperback", "trade paperback", "tpb", "softcover"}
-        and text
-        in {norm(f"{series} {label} {b['volume']} {b['title']}") for label in ("vol", "volume")}
+        and text in edition_titles(series, b)
     ):
         return "Official cover verified"
     return "Manual review required"

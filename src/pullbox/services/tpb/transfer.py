@@ -23,9 +23,9 @@ from pullbox.models.series import Series
 from pullbox.models.tpb import TPBPlan, TPBState
 
 from .archive import checksum, recover_issue, safe, stamp, temporary, verify_disassembly
-from .maps import Record, build_key, digest, preferences, put, state
+from .maps import Record, addressed, book_key, build_key, digest, preferences, put, state
 from .ownership import PREFIX, identity, manifest_root, membership, register, valid_manifest
-from .publication import source_path, title
+from .publication import archive_filename, source_path
 from .scan_guard import active_transfers
 
 if TYPE_CHECKING:
@@ -90,9 +90,10 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
     """Build an exact, reviewable plan for a fully assembled managed TPB."""
     plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
     series = await db.get(Series, sid)
-    book = next((b for b in plan.books if b["volume"] == volume), None) if plan else None
+    book = next((b for b in plan.books if addressed(b, volume)), None) if plan else None
     if not series or not book or book["missing_extras"] or book["confidence"] == "estimated":
         raise ValueError("TPB boundaries or collection contents are incomplete")
+    volume = book_key(book)
     key = build_key(sid, book)
     build = await state(db, key)
     if not build.get("manifest") or build.get("error") or build.get("queued"):
@@ -208,7 +209,7 @@ async def preview(db: AsyncSession, settings: PullboxSettings, sid: int, volume:
     if len({s["path"] for s in sources}) != len(sources):
         raise ValueError("Duplicate source paths")
     # The journal reserves the exact path before it becomes visible.
-    dest = safe(parent, f"TPB {volume:04d} - {title(book['title'])}.cbz")
+    dest = safe(parent, archive_filename(book))
     if str(dest) in {s["path"] for s in sources} or await db.scalar(
         select(LibraryFile.id).where(LibraryFile.file_path == str(dest)).limit(1)
     ):
@@ -765,7 +766,7 @@ async def replacement_preview(
     if row["phase"] != "retired":
         return None
     plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == review["series_id"]))
-    book = next((b for b in plan.books if b["volume"] == review["volume"]), None) if plan else None
+    book = next((b for b in plan.books if book_key(b) == review["volume"]), None) if plan else None
     if not book or build_key(review["series_id"], book) != review["build_key"]:
         raise ValueError("Boundaries changed; restore before replacing")
     build = await state(db, review["build_key"])

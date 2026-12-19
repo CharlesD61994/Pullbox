@@ -149,7 +149,9 @@ function tpbCardWarnings(g, data) {
 
 function tpbShelf(sid) {
   const copy = obj => JSON.parse(JSON.stringify(obj));
-  const empty = () => ({volume:1,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
+  const keyOf = b => b?.book_id ?? b?.volume;
+  const label = b => b?.volume ? "TPB "+b.volume : b?.title || "TPB";
+  const empty = () => ({volume:null,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
   let generation = 0, timer, active = true, toastTimer, activityId = 0;
   let pageURL = "", previousHash = "", previousScroll = 0, previousFocus = null, historyListener;
   let editorReturnHash = "", editorScroll = 0, editorFocus = null;
@@ -279,6 +281,12 @@ function tpbShelf(sid) {
       if (this.$refs.management?.open) this.$refs.management.close();
       this.menu = false;
     },
+    keyOf, bookLabel:label,
+    caption(b) { return b.volume ? label(b)+" · "+(b.title || "Untitled") : (b.title || "Untitled"); },
+    transferLabel(key) {
+      const b = this.shelf.books.find(b=>keyOf(b)===key);
+      return b ? label(b) : "TPB";
+    },
     async reload() {
       const ticket = ++generation;
       clearTimeout(timer);
@@ -288,9 +296,9 @@ function tpbShelf(sid) {
         if (!data.enabled) { this.shelf.enabled=false; this.detailLoaded=true; return; }
         const assigned = new Set();
         this.groups = data.books.map(b => {
-          const info = data.details[b.volume];
+          const info = data.details[b.volume ?? b.book_id];
           const rows = b.issues.map((r,i) => {
-            if (r.issue_id == null) return {...r,pending_key:b.volume+"-"+i,number:r.number || "CV "+r.comicvine_id,
+            if (r.issue_id == null) return {...r,pending_key:keyOf(b)+"-"+i,number:r.number || "CV "+r.comicvine_id,
               series_id:r.series_name ? null : (r.series_id || sid),series:r.series_name || null,
               title:r.series_name ? "Awaiting catalogue match" : "Not yet catalogued",status:"Pending catalogue",kind:"issue",owned:false};
             assigned.add(r.issue_id);
@@ -298,10 +306,10 @@ function tpbShelf(sid) {
           });
           const owned = rows.filter(r => r.owned).length;
           const status = tpbAssemblyStatus(info, rows.length, data);
-          if (info.published) this.expanded[b.volume] = false;
+          if (info.published) this.expanded[keyOf(b)] = false;
           const range = tpbIssueRange(rows,sid);
           const g = {...b,...info,rows,owned,status,publicationDate:b.published,
-            publicationReason:data.publication?.volumes?.[b.volume] || "",range:range.exact,shortRange:range.short};
+            publicationReason:data.publication?.volumes?.[keyOf(b)] || "",range:range.exact,shortRange:range.short};
           return {...g,warnings:tpbCardWarnings(g,data)};
         });
         this.loose = Object.values(data.items).filter(r => r.series_id === sid && !assigned.has(r.issue_id))
@@ -330,7 +338,7 @@ function tpbShelf(sid) {
         timer = setTimeout(() => this.reload(), 5000);
       }
     },
-    get group() { return this.groups.find(g => g.volume === this.current); },
+    get group() { return this.groups.find(g => keyOf(g) === this.current || g.volume === this.current && this.current != null); },
     get publicationMode() {
       return ({legacy:"Legacy",issues:"Issues Only",tpbs:"TPBs Only",latest:"TPBs + Latest Issues"})[tpbPublicationMode(this.shelf)];
     },
@@ -351,7 +359,7 @@ function tpbShelf(sid) {
     },
     media(g, kind) {
       const file = kind === "cbz" ? g.build.file : kind === "thumb" ? g.cover.thumb : g.cover.file;
-      return file ? "/api/v1/tpb/" + sid + "/file/" + g.volume + "/" + kind + "?v=" + file : null;
+      return file ? "/api/v1/tpb/" + sid + "/file/" + keyOf(g) + "/" + kind + "?v=" + file : null;
     },
     actions(g, tab="issues") {
       if (!g) return;
@@ -359,11 +367,11 @@ function tpbShelf(sid) {
       if (this.current === null && typeof window !== "undefined") {
         previousHash = window.location.hash;
         const state = {...window.history.state, pullboxTpbDetail: sid};
-        window.history.pushState(state, "", pageURL + "#tpb-" + g.volume);
-      } else if (typeof window !== "undefined" && this.current !== g.volume) {
-        window.history.replaceState(window.history.state, "", pageURL + "#tpb-" + g.volume);
+        window.history.pushState(state, "", pageURL + "#tpb-" + keyOf(g));
+      } else if (typeof window !== "undefined" && this.current !== keyOf(g)) {
+        window.history.replaceState(window.history.state, "", pageURL + "#tpb-" + keyOf(g));
       }
-      this.enterDetail(g.volume, tab);
+      this.enterDetail(keyOf(g), tab);
     },
     enterDetail(volume, tab="issues") {
       if (this.current === null) {
@@ -431,14 +439,14 @@ function tpbShelf(sid) {
     async previewTransfer(g) {
       this.transferBusy=true; this.transferReview=null; this.error="";
       try {
-        const data=await tpbRequest(sid+"/transfer/"+g.volume+"/preview");
-        if (this.current === g.volume) this.transferReview=data;
+        const data=await tpbRequest(sid+"/transfer/"+keyOf(g)+"/preview");
+        if (this.current === keyOf(g)) this.transferReview=data;
       } catch(e) { this.error=e.message; }
       finally { this.transferBusy=false; }
     },
     async assembleVolume(volume=this.current) {
       // Resolve the card/modal volume explicitly; never assemble unrelated TPBs.
-      const g = this.groups.find(item => item.volume === volume);
+      const g = this.groups.find(item => keyOf(item) === volume || item.volume === volume && volume != null);
       if (this.actionBusy) return;
       if (!g || !g.eligible || g.build.queued || g.progress != null) {
         this.error = "This TPB is not eligible. Review assembly status."; this.reportNotice(this.error,"warning");
@@ -452,7 +460,7 @@ function tpbShelf(sid) {
       this.reportNotice("Preparing missing issues…","progress");
       try {
         const data = await tpbRequest(sid+"/prepare-issues","POST",
-          {volume:g.volume,positions,revision:this.shelf.revision});
+          {volume:keyOf(g),positions,revision:this.shelf.revision});
         const reports=[...data.notices];
         let warning=reports.length>0;
         for (const target of data.targets) {
@@ -483,14 +491,14 @@ function tpbShelf(sid) {
       if (this.searchBusy) return;
       // Snapshot selected positions first: catalogue hydration can revise the map.
       const selections=this.groups.filter(g=>!g.published).map(g=>({
-        volume:g.volume, positions:g.rows.flatMap((r,i)=>
+        volume:keyOf(g), positions:g.rows.flatMap((r,i)=>
           !r.owned && (this.selected.map(String).includes(String(r.issue_id)) ||
             this.pendingSelected.includes(r.pending_key)) ? [i] : [])
       })).filter(g=>g.positions.length);
       const reports=[];
       let warning=false, manualTarget=null;
       for (const selection of selections) {
-        const g=this.groups.find(item=>item.volume===selection.volume);
+        const g=this.groups.find(item=>keyOf(item)===selection.volume);
         if (g) {
           await this.searchIssues(g,selection.positions); reports.push(this.notice);
           warning ||= this.noticeKind==="warning";
@@ -503,19 +511,23 @@ function tpbShelf(sid) {
     async execute(action,g=null,url="") {
       if (action === "approve" && !confirm("Approve this artwork for this edition? The existing local TPB may be rebuilt.")) return;
       if (action === "assemble" && (!g || g.build.file) && !confirm(g ?
-        "Rebuild TPB " + g.volume + " and refresh its managed reader copy?" :
+        "Rebuild " + label(g) + " and refresh its managed reader copy?" :
         "Assemble eligible TPBs and refresh managed reader copies?")) return;
       if (this.actionBusy) return;
+      if (g && keyOf(g) == null) {
+        this.reportNotice("Save the collection before requesting an action.","warning");
+        return;
+      }
       this.actionBusy=true;
       this.error = "";
       this.reportNotice(action === "assemble" ?
-        (g ? "Queuing TPB " + g.volume + "…" : "Queuing eligible TPBs…") : "Working…","progress");
+        (g ? "Queuing " + label(g) + "…" : "Queuing eligible TPBs…") : "Working…","progress");
       try {
         const resp = await tpbRequest(sid + "/actions","POST",{action,revision:this.shelf.revision,
-          volume:g?.volume || null,url,file:g?.cover.file || ""});
+          volume:keyOf(g) ?? null,url,file:g?.cover.file || ""});
         this.reportNotice(action === "approve" ? "Cover approved." :
-          action === "assemble" && g ? "TPB " + g.volume + " queued for assembly." :
-          action === "find" ? (g ? "Cover search queued for TPB " + g.volume + "." : "Cover search queued for " + resp.queued + " TPB(s).") :
+          action === "assemble" && g ? label(g) + " queued for assembly." :
+          action === "find" ? (g ? "Cover search queued for " + label(g) + "." : "Cover search queued for " + resp.queued + " TPB(s).") :
           action === "restore" ? "Previous cover restored." : resp.queued + " queued","success");
         await this.reload();
         // Keep the dedicated page open after approval or restoring a cover.
@@ -547,7 +559,7 @@ function tpbShelf(sid) {
     get editorTitle() {
       if (this.editorPage === "publication") return "Publication settings";
       if (this.review) return "Preview changes";
-      if (this.editorPanel === "book") return "Edit TPB " + (this.book?.volume ?? "");
+      if (this.editorPanel === "book") return "Edit " + label(this.book);
       if (this.editorPanel === "json") return "Series JSON";
       return "TPB Boundaries";
     },
@@ -575,10 +587,10 @@ function tpbShelf(sid) {
       if (this.editorDirty || this.review || this.busy) {
         this.editorStale = true; return;
       }
-      const volume = this.book?.volume;
+      const volume = keyOf(this.book);
       this.resetEditorDraft();
       if (this.editorPanel === "book") {
-        const index = this.draft.findIndex(b => b.volume === volume);
+        const index = this.draft.findIndex(b => keyOf(b) === volume);
         if (index < 0) this.editorPanel = "list";
         else this.index = index;
       }
@@ -593,7 +605,7 @@ function tpbShelf(sid) {
       this.resetEditorDraft();
       if (page === "boundaries" && this.editorReady) {
         if (volume != null) {
-          const index = this.draft.findIndex(b => b.volume === volume);
+          const index = this.draft.findIndex(b => keyOf(b) === volume);
           if (index >= 0) this.openBook(index);
         } else if (!importing && this.selected.length && !this.editorLocked) this.addBook();
       }
@@ -652,8 +664,8 @@ function tpbShelf(sid) {
     },
     draftRange(b) {
       if (b.issue_range?.length) return "#"+b.issue_range.join("–");
-      const group = this.groups.find(g => g.volume === b.volume);
-      const original = this.shelf.books.find(item => item.volume === b.volume);
+      const group = this.groups.find(g => keyOf(g) === keyOf(b));
+      const original = this.shelf.books.find(item => keyOf(item) === keyOf(b));
       if (group && original && JSON.stringify(original.issues) === JSON.stringify(b.issues)) return group.shortRange;
       return (b.issues || []).length+" issues";
     },
@@ -669,7 +681,7 @@ function tpbShelf(sid) {
       const draft = copy(this.draft);
       for (const proposal of proposals) {
         const book = copy(proposal.book);
-        const i = draft.findIndex(b => b.volume === book.volume);
+        const i = draft.findIndex(b => keyOf(b) === keyOf(book));
         if (i < 0) draft.push(book);
         else {
           const old = draft[i];
@@ -681,8 +693,10 @@ function tpbShelf(sid) {
           delete draft[i].issue_range;
         }
       }
-      this.draft = draft.sort((a,b) => a.volume-b.volume);
-      this.stagedDiscoveryVolumes = proposals.map(p=>p.book.volume);
+      const first = b => Math.min(...(b.issues || []).filter(r=>r.series_id===sid && r.number!=null)
+        .map(r=>Number(r.number)).filter(Number.isFinite));
+      this.draft = draft.sort((a,b) => first(a)-first(b) || (a.volume??Infinity)-(b.volume??Infinity));
+      this.stagedDiscoveryVolumes = proposals.map(p=>keyOf(p.book));
       this.importNotice = "Suggested boundaries loaded. Check collected issues and reading order, then preview changes.";
       this.error=""; this.editorScrollTop();
     },
@@ -691,11 +705,11 @@ function tpbShelf(sid) {
       // or to a different TPB that happens to have the same draft volume number.
       const b = this.book;
       if (!b) return null;
-      const saved = this.shelf.books.find(item => item.volume === b.volume);
+      const saved = this.shelf.books.find(item => keyOf(item) === keyOf(b));
       const editionFields = ["volume","title","isbn","collection_cv","publisher","published",
         "language","edition","publisher_cover"];
       if (!saved || editionFields.some(k => String(saved[k] ?? "") !== String(b[k] ?? ""))) return null;
-      return this.groups.find(g => g.volume === saved.volume) || null;
+      return this.groups.find(g => keyOf(g) === keyOf(saved)) || null;
     },
     get editorCoverSearching() {
       return this.groups.filter(g => g.cover.queued).length;
@@ -727,8 +741,7 @@ function tpbShelf(sid) {
     },
     addBook() {
       if (this.editorLocked || this.editorPage !== "boundaries") return;
-      const volume = Math.max(0,...this.draft.map(b => +b.volume)) + 1;
-      this.draft.push({...empty(),volume,issues:this.selected.map(id => ({issue_id:+id}))});
+      this.draft.push({...empty(),issues:this.selected.map(id => ({issue_id:+id}))});
       this.openBook(this.draft.length - 1);
     },
     addRef(ref) {
@@ -765,7 +778,7 @@ function tpbShelf(sid) {
     exportJSON() {
       const books = copy(this.draft);
       for (const book of books) {
-        const group = this.groups.find(g => g.volume === book.volume && g.title === book.title &&
+        const group = this.groups.find(g => keyOf(g) === keyOf(book) && g.title === book.title &&
           g.edition === book.edition && g.publisher === book.publisher && g.language === book.language);
         if (!book.isbn && group?.isbn_info?.isbn) book.isbn = group.isbn_info.isbn;
         if (book.issues) book.issues = book.issues.map(r => r.comicvine_id ? {comicvine_id:r.comicvine_id} : r);
@@ -788,9 +801,9 @@ function tpbShelf(sid) {
         if (r.series_name) keys.push("name:"+r.series_name.toLowerCase()+":"+r.number);
         for (const key of keys) {
           const other = seen.get(key);
-          if (other != null && other !== b.volume && (staged.has(other) || staged.has(b.volume)))
-            conflicts.add("TPB "+other+" and TPB "+b.volume+": "+this.refLabel(r));
-          seen.set(key,b.volume);
+          if (other != null && other !== keyOf(b) && (staged.has(other) || staged.has(keyOf(b))))
+            conflicts.add(label(books.find(row=>keyOf(row)===other))+" and "+label(b)+": "+this.refLabel(r));
+          seen.set(key,keyOf(b));
         }
       }
       return [...conflicts];
@@ -800,6 +813,7 @@ function tpbShelf(sid) {
       this.error=""; this.editorSaved=""; this.busy=true;
       const body={books:copy(this.draft),mode:this.override || null,revision:this.editingRevision};
       for (const b of body.books) {
+        if (b.volume === "") b.volume=null;
         if (!b.published) delete b.published;
         if (!b.collection_cv) delete b.collection_cv;
       }

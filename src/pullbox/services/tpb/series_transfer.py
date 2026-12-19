@@ -7,7 +7,7 @@ from sqlalchemy import select
 from pullbox.models.tpb import TPBPlan
 
 from . import parking, transfer
-from .maps import Record, digest, preferences, put, state
+from .maps import Record, book_key, digest, preferences, put, state
 from .scan_guard import active_transfers
 
 
@@ -23,7 +23,7 @@ async def preview(db, settings, sid: int, mode: str) -> Record:
         raise ValueError("No TPB boundaries for this series")
     active = await active_transfers(db, sid)
     actions, blocked, waiting = [], [], []
-    volumes = {b["volume"]: b for b in plan.books}
+    volumes = {book_key(b): b for b in plan.books}
     active_volumes = {r["review"]["volume"] for r in active}
     collected = set()
     # Reserve mapped issues of other plans from private parking while their

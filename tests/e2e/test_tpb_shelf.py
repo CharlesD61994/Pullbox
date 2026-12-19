@@ -29,6 +29,7 @@ def test_tpb_shelf(authed_page, seeded_server):
         shelf.get_by_text("Boundaries", exact=True).first.click()
         editor = page.locator(".tp-editor-page")
         editor.get_by_text("+ Add TPB").click()
+        editor.get_by_label("Volume (optional)").fill("1")
         editor.get_by_label("Collection title").fill("First Light")
         editor.get_by_label("From issue").fill("1")
         editor.get_by_label("Through issue").fill("2")
@@ -65,6 +66,24 @@ def test_tpb_shelf(authed_page, seeded_server):
             assert shelf.evaluate("(e) => e.scrollWidth <= e.clientWidth + 1")
             if path := os.environ.get("TPB_SCREENSHOTS"):
                 shelf.screenshot(path=Path(path) / f"shelf-{width}.png")
+        page.set_viewport_size({"width": 390, "height": 844})
+        shelf.get_by_text("Boundaries", exact=True).first.click()
+        editor = page.locator(".tp-editor-page")
+        editor.get_by_text("+ Add TPB").click()
+        expect(editor.get_by_label("Volume (optional)")).to_have_value("")
+        editor.get_by_label("Collection title").fill("Crossing Paths")
+        editor.get_by_label("From issue").fill("3")
+        editor.get_by_label("Through issue").fill("3")
+        editor.get_by_text("Replace order with range").click()
+        editor.get_by_text("Done", exact=True).click()
+        editor.get_by_text("Preview changes").click()
+        editor.get_by_text("Confirm and save boundaries").click(timeout=7000)
+        expect(editor.get_by_text("TPB boundaries saved.").first).to_be_visible()
+        editor.locator(".tp-detail-back-button").click()
+        expect(shelf.get_by_label("Toggle TPB 1")).to_be_visible()
+        expect(shelf.get_by_label("Toggle Crossing Paths")).to_be_visible()
+        expect(shelf.get_by_label("Toggle TPB 2")).to_have_count(0)
+        expect(shelf.locator(".tp-cover img")).to_be_visible()
         assert not errors, errors
     finally:
         page.evaluate("async () => { await tpbRequest('settings','PUT',{enabled:false}) }")
@@ -155,7 +174,8 @@ def test_individual_assemble_button_without_existing_build(authed_page, seeded_s
 
 
 @pytest.mark.e2e
-def test_cross_series_magnifiers(authed_page, seeded_server):
+@pytest.mark.parametrize("standalone", [False, True])
+def test_cross_series_magnifiers(authed_page, seeded_server, standalone):
     """Exercise Alpine's nested row index, the group button and the real fetch paths."""
     page = authed_page
     page.set_viewport_size({"width": 390, "height": 844})
@@ -209,6 +229,12 @@ def test_cross_series_magnifiers(authed_page, seeded_server):
         },
     }
 
+    key = 170285467123456 if standalone else 1
+    label = "Crossover" if standalone else "TPB 1"
+    if standalone:
+        data["books"][0].update(volume=None, book_id=key)
+        data["details"][str(key)] = data["details"].pop("1")
+
     def prepare(route):
         calls.append(route.request.post_data_json)
         route.fulfill(json={"notices": [], "targets": [data["items"]["92"]], "revision": 3})
@@ -223,17 +249,21 @@ def test_cross_series_magnifiers(authed_page, seeded_server):
     page.goto(seeded_server + "/series/1")
     card = page.locator(".tp-volume-card")
     expect(card.get_by_text("Multi-series")).to_be_visible()
-    card.get_by_label("Toggle TPB 1").click()
+    if standalone:
+        expect(card.get_by_text("Crossover", exact=True)).to_be_visible()
+        expect(card).not_to_contain_text(str(key))
+        expect(card).not_to_contain_text("TPB null")
+    card.get_by_label("Toggle " + label).click()
     buttons = card.get_by_label("Search missing issue")
     expect(buttons.first).to_be_disabled()
     with page.expect_response("**/api/v1/issues/92/download", timeout=7000):
         buttons.last.click()
     with page.expect_response("**/api/v1/issues/92/download", timeout=7000):
-        card.get_by_label("Download missing issues for TPB 1").click()
+        card.get_by_label("Download missing issues for " + label).click()
     assert calls == [
-        {"volume": 1, "positions": [1], "revision": 3},
+        {"volume": key, "positions": [1], "revision": 3},
         "issues/92/download",
-        {"volume": 1, "positions": None, "revision": 3},
+        {"volume": key, "positions": None, "revision": 3},
         "issues/92/download",
     ]
     assert not errors, errors

@@ -14,11 +14,12 @@ from pullbox.database import dispose_engine, get_session_factory
 from pullbox.models.direct_acquisition import DirectAcquisitionAttempt, DirectAcquisitionState
 from pullbox.models.download import DownloadHistory, DownloadState
 from pullbox.models.import_job import ImportJob, ImportJobStatus
+from pullbox.models.tpb import TPBPlan
 from pullbox.utilities.models import JobState, UtilityJob
 
 from . import series_transfer, transfer
 from .maintenance import runtime_lease
-from .maps import preferences, state
+from .maps import addressed, book_key, preferences, state
 
 
 async def require_idle(db) -> None:
@@ -78,8 +79,14 @@ async def execute(db, settings, args):
         if old:
             row = await transfer.journal(db, token)
             review = row["review"]
-            if (review["series_id"], review["volume"]) != (args.series, args.volume):
+            if review["series_id"] != args.series:
                 raise ValueError("Transfer belongs to another series or volume")
+            if review["volume"] != args.volume:
+                plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == args.series))
+                if not plan or not any(
+                    addressed(b, args.volume) and book_key(b) == review["volume"] for b in plan.books
+                ):
+                    raise ValueError("Transfer belongs to another series or volume")
             if row["phase"] in {"retiring", "retired"}:
                 return await transfer.retire_sources(db, settings, token)
         await transfer.stage(db, settings, args.series, args.volume, token)

@@ -43,7 +43,7 @@
         <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length || shelf.discovery?.diagnostics?.length" class="tp-editor-discovery">
           <p role="status" :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
           <template x-for="u in (shelf.discovery?.unmapped || [])" :key="u.isbn">
-            <small x-text="'TPB '+u.volume+' · '+u.title+' · '+u.published+' · ISBN '+u.isbn+' · Awaiting explicit contents'"></small>
+            <small x-text="caption(u)+' · '+u.published+' · ISBN '+u.isbn+' · Awaiting explicit contents'"></small>
           </template>
           <details x-show="shelf.discovery?.notices?.length || shelf.discovery?.diagnostics?.length">
             <summary>Discovery details</summary>
@@ -51,9 +51,9 @@
             <template x-for="(message,i) in (shelf.discovery?.diagnostics || [])" :key="i"><p x-text="message"></p></template>
           </details>
           <div class="tp-stack" x-show="shelf.discovery?.proposals?.length && !editorDirty">
-            <template x-for="proposal in (shelf.discovery?.proposals || [])" :key="proposal.book.volume">
+            <template x-for="proposal in (shelf.discovery?.proposals || [])" :key="keyOf(proposal.book)">
               <div>
-                <strong x-text="'TPB '+proposal.book.volume+' · '+proposal.book.title"></strong>
+                <strong x-text="caption(proposal.book)"></strong>
                 <p x-text="proposal.book.issues.map(r=>refLabel(r)).join(', ')"></p>
                 <small x-text="proposal.book.evidence"></small>
                 <template x-for="conflict in proposal.conflicts || []"><p class="warn" x-text="conflict"></p></template>
@@ -72,17 +72,17 @@
           <template x-for="(b,i) in draft" :key="i">
             <button type="button" class="tp-editor-book" :disabled="editorLocked" @click="openBook(i)">
               <div class="tp-editor-book-art">
-                <template x-if="groups.find(g=>g.volume===b.volume)?.cover.thumb">
-                  <img :src="media(groups.find(g=>g.volume===b.volume),'thumb')" alt="" loading="lazy">
+                <template x-if="groups.find(g=>keyOf(g)===keyOf(b))?.cover.thumb">
+                  <img :src="media(groups.find(g=>keyOf(g)===keyOf(b)),'thumb')" alt="" loading="lazy">
                 </template>
-                <span x-show="!groups.find(g=>g.volume===b.volume)?.cover.thumb" aria-hidden="true">▤</span>
+                <span x-show="!groups.find(g=>keyOf(g)===keyOf(b))?.cover.thumb" aria-hidden="true">▤</span>
               </div>
               <span class="tp-editor-book-text">
-                <strong x-text="'TPB '+b.volume+' · '+(b.title || 'Untitled')"></strong>
+                <strong x-text="caption(b)"></strong>
                 <small><span x-text="draftRange(b)"></span><span x-show="b.confidence" x-text="' · '+b.confidence"></span></small>
-                <small x-show="!editorDirty && groups.find(g=>g.volume===b.volume)?.cover.queued" x-text="'Finding cover…'"></small>
-                <small class="warn" x-show="!editorDirty && groups.find(g=>g.volume===b.volume) && !groups.find(g=>g.volume===b.volume)?.cover.queued && !groups.find(g=>g.volume===b.volume)?.approved && groups.find(g=>g.volume===b.volume)?.cover.status!=='Low resolution'"
-                  x-text="groups.find(g=>g.volume===b.volume)?.cover.status || 'Cover missing'"></small>
+                <small x-show="!editorDirty && groups.find(g=>keyOf(g)===keyOf(b))?.cover.queued" x-text="'Finding cover…'"></small>
+                <small class="warn" x-show="!editorDirty && groups.find(g=>keyOf(g)===keyOf(b)) && !groups.find(g=>keyOf(g)===keyOf(b))?.cover.queued && !groups.find(g=>keyOf(g)===keyOf(b))?.approved && groups.find(g=>keyOf(g)===keyOf(b))?.cover.status!=='Low resolution'"
+                  x-text="groups.find(g=>keyOf(g)===keyOf(b))?.cover.status || 'Cover missing'"></small>
               </span>
               <span aria-hidden="true">›</span>
             </button>
@@ -124,7 +124,7 @@
         </div>
         <fieldset class="tp-editor-fields tp-stack" :disabled="editorLocked">
             <div class="tp-pair">
-              <label>Volume<input type="number" min="1" x-model.number="draft[index].volume"></label>
+              <label>Volume (optional)<input type="number" min="1" max="999999" placeholder="Unnumbered" x-model.number="draft[index].volume"></label>
               <label>Collection title<input x-model="draft[index].title"></label>
               <label>ISBN<input x-model="draft[index].isbn"></label>
               <label>Collection issue CV ID<input type="number" x-model.number="draft[index].collection_cv"></label>
@@ -210,7 +210,7 @@
           <summary x-text="'Review '+review.books.length+' TPBs'"></summary>
           <template x-for="(b,j) in review.books" :key="j">
             <article class="tp-card">
-              <h3 x-text="'TPB '+b.volume+' · '+b.title+' · '+b.confidence"></h3>
+              <h3 x-text="caption(b)+' · '+b.confidence"></h3>
               <template x-for="(r,i) in b.issues" :key="i"><p x-text="refLabel(r,review.items)+' · '+(review.items[r.issue_id]?.status || 'Pending catalogue')"></p></template>
             </article>
           </template>
