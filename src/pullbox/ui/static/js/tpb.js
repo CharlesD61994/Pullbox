@@ -176,7 +176,7 @@ function tpbShelf(sid) {
     detailTab:"issues", detailMenu:false, detailLoaded:false, detailLoadError:"",
     transferReview:null, transferBusy:false,
     seriesTransferReview:null, seriesTransferMode:"latest", seriesTransferBusy:false,
-    managementPanel:"menu", toast:null, activity:[], noticeKind:"", stagedDiscoveryVolumes:[], stagedDiscoveryIds:[], reorderMode:false, draggedBook:null, isbnLookup:null, isbnLookupBusy:false, proposalBusy:false,
+    managementPanel:"menu", toast:null, activity:[], noticeKind:"", stagedDiscoveryVolumes:[], stagedDiscoveryIds:[], reorderMode:false, draggedBook:null, isbnLookup:null, isbnLookupBusy:false, proposalBusy:false, localMatchBusy:false, draftLocalItems:{}, lastRemovedBook:null,
     get metadataRunning() {
       return ["queued", "running"].includes(this.metadataState.manual?.phase);
     },
@@ -344,18 +344,73 @@ function tpbShelf(sid) {
     },
     get managedPublication() { return tpbInPlace(this.shelf); },
     get book() { return this.draft[this.index]; },
+    get editorItems() {
+      const items={...this.shelf.items};
+      for(const [id,local] of Object.entries(this.draftLocalItems || {})) {
+        const live=items[id] || {};
+        items[id]={...local,...live,external_candidates:[...new Set([
+          ...(local.external_candidates || []),...(live.external_candidates || [])
+        ])]};
+      }
+      return items;
+    },
     get choices() {
-      return Object.values(this.shelf.items).filter(r =>
+      return Object.values(this.editorItems).filter(r =>
         this.label(r).toLowerCase().includes(this.filterText.toLowerCase())).slice(0,100);
     },
     label(r) {
       return (r.series || "Series " + r.series_id) + " #" + r.number +
         (r.kind && r.kind !== "issue" ? " · " + r.kind : "") + (r.title ? " · " + r.title : "");
     },
-    refLabel(r, items=this.shelf.items) {
+    refLabel(r, items=null) {
+      items ||= this.editorPage ? this.editorItems : this.shelf.items;
       const item = items[r.issue_id] || Object.values(items).find(x => r.comicvine_id && r.comicvine_id === x.comicvine_id);
       if (r.series_name) return r.series_name+" #"+r.number+" · Pending catalogue";
       return item ? this.label(item) : (r.number ? "Issue #"+r.number : r.comicvine_id ? "Comic Vine "+r.comicvine_id : "Issue ID "+r.issue_id);
+    },
+    refOwnership(r, items=null) {
+      items ||= this.editorItems;
+      const item=items[r.issue_id] || Object.values(items).find(x=>r.comicvine_id && x.comicvine_id===r.comicvine_id);
+      if (!item) return "";
+      return item.owned ? (item.tpb_owned ? "Owned · in TPB" : "Owned") :
+        item.ambiguous ? "Multiple files · check mapping" : "Not owned";
+    },
+    localChoices(r) {
+      if (!r?.series_name) return [];
+      const key=r.series_name.toLowerCase().match(/[\p{L}\p{N}_]+/gu)?.join(" ") || "";
+      return Object.values(this.editorItems).filter(item=>
+        item.external_candidates?.includes(key) && String(+item.number)===String(+r.number)
+      ).sort((a,b)=>Number(b.owned)-Number(a.owned) || (b.series_year||0)-(a.series_year||0));
+    },
+    localChoiceLabel(item) {
+      return this.label(item)+(item.series_year ? " · run "+item.series_year : "")+
+        (item.issue_date ? " · "+item.issue_date : "")+" · "+(item.owned ? "Owned" : "Not owned");
+    },
+    async matchLocalIssue(i) {
+      const ref=this.book?.issues?.[i];
+      if (this.editorLocked || this.localMatchBusy || !ref?.series_name) return;
+      const book=this.book, before=JSON.stringify(ref);
+      this.localMatchBusy=true; this.error="";
+      try {
+        const result=await tpbRequest(sid+"/boundaries/local","POST",{ref:copy(ref)});
+        if (this.editorLocked || this.book!==book || JSON.stringify(this.book.issues[i])!==before) return;
+        this.draftLocalItems={...this.draftLocalItems,...result.items};
+        if(result.match) this.assignLocalIssue(i,result.match.issue_id);
+        else this.importNotice=Object.keys(result.items).length ? "Choose the correct local series run." : "No matching issue in the local catalogue.";
+      } catch(e) { this.error=e.message; }
+      finally { this.localMatchBusy=false; }
+    },
+    assignLocalIssue(i,id) {
+      const ref=this.book?.issues?.[i];
+      if (this.editorLocked || !ref?.series_name || !this.localChoices(ref).some(item=>item.issue_id===+id)) return;
+      if(this.book.issues.some((r,j)=>j!==i && (r.issue_id===+id || (r.comicvine_id && r.comicvine_id===this.editorItems[id]?.comicvine_id)))) {
+        this.error="This issue is already assigned to this TPB.";return;
+      }
+      const item=this.editorItems[id];
+      this.book.issues.splice(i,1,{issue_id:item.issue_id,comicvine_id:item.comicvine_id,series_id:item.series_id,number:item.number});
+      this.book.confidence="manual";
+      this.importNotice="Local issue assigned to draft.";
+      this.error="";
     },
     media(g, kind) {
       const file = kind === "cbz" ? g.build.file : kind === "thumb" ? g.cover.thumb : g.cover.file;
@@ -579,7 +634,7 @@ function tpbShelf(sid) {
       this.editorStale = false; this.review = null;
       this.stagedDiscoveryVolumes = []; this.stagedDiscoveryIds = [];
       this.reorderMode = false; this.draggedBook = null;
-      this.isbnLookup = null;
+      this.isbnLookup = null; this.draftLocalItems={}; this.lastRemovedBook=null;
       this.index = 0;
     },
     syncEditor() {
@@ -764,6 +819,7 @@ function tpbShelf(sid) {
       if (wasSaved) this.draft.splice(this.index,0,merged);
       else this.index=this.insertInReadingOrder(merged);
       this.stagedDiscoveryVolumes.push(keyOf(merged));
+      this.draftLocalItems={...this.draftLocalItems,...(option.items || {})};
       this.isbnLookup=null; this.error="";
       this.importNotice="ISBN contents loaded. Check series identity, issues and position before saving.";
     },
@@ -838,9 +894,27 @@ function tpbShelf(sid) {
       this.book.confidence="manual";
     },
     removeBook() {
-      if (confirm("Remove this TPB from the draft? Published TPBs must be restored before their boundaries can change.")) {
-        this.draft.splice(this.index,1); this.index = 0; this.doneBook();
+      if (this.editorLocked || this.editorPage!=="boundaries" || !this.book) return;
+      // This is a reversible local draft edit. Do not depend on a browser
+      // confirm dialog, and never remove a published file here.
+      const key=keyOf(this.book), staged=this.stagedDiscoveryVolumes.includes(key);
+      this.lastRemovedBook={book:copy(this.book),index:this.index,staged};
+      this.editorPanel="list";
+      this.draft.splice(this.index,1);
+      this.stagedDiscoveryVolumes=this.stagedDiscoveryVolumes.filter(v=>v!==key);
+      this.index=0; this.isbnLookup=null; this.doneBook();
+      this.importNotice="TPB removed from draft. Preview and confirm to save.";
+    },
+    undoRemoveBook() {
+      if(this.editorLocked || !this.lastRemovedBook) return;
+      const {book,index,staged}=this.lastRemovedBook;
+      if(this.draft.some(b=>(keyOf(book)!=null && keyOf(b)===keyOf(book)) ||
+          (book.isbn && b.isbn===book.isbn))) {
+        this.error="This TPB is already in the draft.";return;
       }
+      this.draft.splice(Math.min(index,this.draft.length),0,book);
+      if(staged) this.stagedDiscoveryVolumes.push(keyOf(book));
+      this.lastRemovedBook=null; this.importNotice="TPB restored to draft.";this.error="";
     },
     move(i,j) {
       const list = this.book.issues;
@@ -852,7 +926,7 @@ function tpbShelf(sid) {
         const data = JSON.parse(this.raw);
         const books = Array.isArray(data) ? data : data.books;
         if (!Array.isArray(books) || books.some(b => !b || typeof b !== "object" || (b.issues && !Array.isArray(b.issues)))) throw Error("Expected a list of TPBs.");
-        this.index=0; this.draft=books; this.stagedDiscoveryVolumes=[]; this.stagedDiscoveryIds=[]; this.error="";
+        this.index=0; this.draft=books; this.stagedDiscoveryVolumes=[]; this.stagedDiscoveryIds=[]; this.lastRemovedBook=null; this.draftLocalItems={}; this.error="";
         this.importNotice=books.length+" TPBs loaded into the draft. Preview changes before saving.";
         this.editorPanel="list"; this.editorScrollTop();
       } catch(e) { this.error=e.message; }

@@ -73,6 +73,7 @@
           </details>
         </div>
         <p role="status" x-show="importNotice" x-text="importNotice"></p>
+        <button type="button" x-show="lastRemovedBook" :disabled="editorLocked" @click="undoRemoveBook()">Undo remove</button>
         <div class="tp-bar tp-editor-list-heading">
           <h2 x-text="'TPBs · '+draft.length"></h2>
         </div>
@@ -160,7 +161,9 @@
                     <strong x-text="caption(option.book)"></strong>
                     <small x-text="'ISBN '+option.book.isbn+' · Suggested position '+option.position"></small>
                     <p class="warn" x-show="!option.run_confirmed">Series run not independently confirmed. Check the source before using these issues.</p>
-                    <p x-text="option.book.issues.map(r=>refLabel(r)).join(', ')"></p>
+                    <template x-for="(r,k) in option.book.issues" :key="k">
+                      <small x-text="[refLabel(r,option.items || {}),refOwnership(r,option.items || {})].filter(Boolean).join(' · ')"></small>
+                    </template>
                     <small x-text="option.book.evidence"></small>
                     <template x-for="conflict in option.conflicts"><p class="warn" x-text="conflict"></p></template>
                     <button type="button" @click="useISBNContents(option)">Use these issues</button>
@@ -186,7 +189,8 @@
             <template x-for="(r,i) in book.issues || []" :key="i">
               <div>
                 <div class="tp-bar tp-editor-order">
-                  <span x-text="(i+1)+'. '+refLabel(r)"></span>
+                  <span><span x-text="(i+1)+'. '+refLabel(r)"></span>
+                    <small x-show="refOwnership(r)" x-text="refOwnership(r)"></small></span>
                   <button aria-label="Move up" @click="move(i,i-1)">↑</button>
                   <button aria-label="Move down" @click="move(i,i+1)">↓</button>
                   <button aria-label="Remove issue" @click="book.issues.splice(i,1)">×</button>
@@ -194,7 +198,11 @@
                 <template x-if="r.series_name">
                   <details x-data="{replacementCV:''}">
                     <summary>Assign missing issue</summary>
-                    <small>Add the exact series to Pullbox for automatic matching, or enter the confirmed Comic Vine issue ID below.</small>
+                    <button type="button" :disabled="localMatchBusy || editorLocked" @click="matchLocalIssue(i)" x-text="localMatchBusy ? 'Checking local catalogue…' : 'Find in my library'"></button>
+                    <template x-for="item in localChoices(r)" :key="item.issue_id">
+                      <button type="button" @click="assignLocalIssue(i,item.issue_id)" x-text="localChoiceLabel(item)"></button>
+                    </template>
+                    <small>If several series runs match, choose the exact issue above or enter its confirmed Comic Vine ID.</small>
                     <label>Comic Vine issue ID<input type="number" min="1" step="1" x-model="replacementCV"></label>
                     <button type="button" :disabled="!replacementCV || +replacementCV<=0" @click="replaceExternal(i,replacementCV)">Assign issue</button>
                   </details>
@@ -221,7 +229,8 @@
             <label>Comic Vine issue ID · any series<input type="number" x-model.number="issueCV"></label>
             <button :disabled="!issueCV" @click="addRef({comicvine_id:issueCV}); issueCV=''">Add by ID</button>
 
-            <button class="tp-editor-remove" @click="removeBook()">Remove TPB from draft</button>
+            <button type="button" class="tp-editor-remove" :disabled="editorLocked" @click="removeBook()">Remove TPB from draft</button>
+            <small>Only the draft changes. Published TPB boundaries stay protected until restored.</small>
         </fieldset>
         <div class="tp-editor-footer">
           <button type="button" class="tp-main" @click="doneBook()">Done</button>

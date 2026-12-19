@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pullbox.core.issue_numbers import format_issue_number, normalize_issue_number_text
@@ -215,6 +215,70 @@ async def catalog(
     for name, series_id in external_ids.items():
         named.setdefault(series_id, []).append(name)
     related = {r.series_id for r in refs if r.series_id and r.number and not r.issue_id}
+    ambiguous_names = {}
+    for name, runs in local.items():
+        if len(runs) != 1:
+            for run in runs:
+                ambiguous_names.setdefault(run, []).append(name)
+    # Specials can also be catalogue issues inside another regular series,
+    # rather than independent one-shot/annual series. Match the issue kind
+    # and the issue's release year (not the parent run's starting year).
+    child_bases = {}
+    if parent:
+        for name in names:
+            if local[name]:
+                continue
+            parsed = split_title(name)
+            child = re.fullmatch(r"(.+) (annual|special|one shot)", parsed.base)
+            if child:
+                child_bases[name] = (child[1], child[2].replace(" ", "_"))
+            elif child_kind(name, parent):
+                child_bases[name] = (parent.title, child_kind(name, parent))
+    bases = await local_series(db, sid, list(dict.fromkeys(base for base, _ in child_bases.values())))
+    embedded = {}
+    for name, (base, kind) in child_bases.items():
+        runs = bases.get(base, [])
+        for run in runs:
+            embedded.setdefault(run, []).append((name, kind, len(runs) == 1))
+    pending_numbers = {
+        int(r.number) for r in refs if r.series_name and r.number
+        and len(r.number) <= 9 and r.number.isascii() and r.number.isdigit()
+    }
+    # A high legacy number can distinguish runs only if every competing
+    # run is known to be complete and its numbered range excludes that issue.
+    # A missing issue in a partially catalogued run is NOT evidence.
+    complete_ranges = {}
+    if ambiguous_names:
+        ranges = await db.execute(
+            select(Series.id, Series.issue_count, func.count(func.distinct(Issue.issue_number)),
+                   func.min(Issue.issue_number), func.max(Issue.issue_number))
+            .join(Issue, Issue.series_id == Series.id)
+            .where(Series.id.in_(ambiguous_names), Series.year_end.is_not(None),
+                   Series.issue_count > 0, Issue.issue_type == IssueType.ISSUE)
+            .group_by(Series.id, Series.issue_count)
+        )
+        complete_ranges = {
+            run: (lo, hi) for run, expected, count, lo, hi in ranges
+            if count >= expected and lo is not None and hi is not None
+        }
+
+    def unique_number(label, series_id, number):
+        # Explicitly named annuals/specials are handled by kind/year, not
+        # a regular run's numeric bounds.
+        if re.search(r"\b(?:annual|special|one shot)$", split_title(label).base):
+            return False
+        if not number or not number.isascii() or not number.isdigit() or len(number) > 9:
+            return False
+        n = int(number)
+        return all(
+            other == series_id or (
+                other in complete_ranges
+                and not complete_ranges[other][0] <= n <= complete_ranges[other][1]
+            )
+            for other in local[label]
+        )
+
+    extra_runs = set(ambiguous_names) | set(embedded)
     q = (
         select(
             Issue.id,
@@ -228,6 +292,7 @@ async def catalog(
             Issue.title,
             Series.id,
             Series.title,
+            Series.year_start,
             Series.monitored,
             LibraryFile.id,
             LibraryRoot.enabled,
@@ -241,6 +306,7 @@ async def catalog(
                 Issue.id.in_(ids),
                 Issue.comicvine_id.in_(cvs),
                 Series.id.in_(set(external_ids.values()) | related),
+                (Series.id.in_(extra_runs) & Issue.issue_number.in_(pending_numbers)),
             )
         )
         .order_by(Issue.issue_number, Issue.id)
@@ -258,6 +324,7 @@ async def catalog(
         title,
         series,
         name,
+        series_year,
         monitored,
         file,
         enabled,
@@ -272,6 +339,8 @@ async def catalog(
             title=title,
             series_id=series,
             series=name,
+            series_year=series_year,
+            issue_date=(store_date or released).isoformat() if (store_date or released) else None,
             monitored=monitored,
             owned=status == IssueStatus.OWNED
             and file is not None
@@ -289,15 +358,23 @@ async def catalog(
             for label in named.get(series, ())
             if series != sid or kind == IssueType.ISSUE
         ]
-        if series == sid and kind != IssueType.ISSUE and parent:
-            for label in names:
-                if local[label] or child_kind(label, parent) != kind.value:
-                    continue
-                year = split_title(label).year
-                if not year or ((store_date or released) and (store_date or released).year == year):
-                    aliases.append(name_key(label))
+        candidates = [name_key(label) for label in ambiguous_names.get(series, ())]
+        if kind == IssueType.ISSUE:
+            aliases.extend(
+                name_key(label) for label in ambiguous_names.get(series, ())
+                if unique_number(label, series, items[i]["number"])
+            )
+        for label, expected_kind, unique in embedded.get(series, ()):
+            if kind.value != expected_kind:
+                continue
+            year = split_title(label).year
+            if year and (not (store_date or released) or (store_date or released).year != year):
+                continue
+            (aliases if unique else candidates).append(name_key(label))
         if aliases:
-            items[i]["external_names"] = aliases
+            items[i]["external_names"] = list(dict.fromkeys(aliases))
+        if aliases or candidates:
+            items[i]["external_candidates"] = list(dict.fromkeys(aliases + candidates))
     candidates = {
         i
         for i, item in items.items()

@@ -29,7 +29,7 @@ def split_title(label: str) -> Title:
     """Keep numbers that are part of a proper title (e.g. Spider-Man 2099)."""
     label = label.strip()
     year = volume = None
-    run = re.search(rf"\s*\(({YEAR})(?:\s*[-–—]\s*(?:{YEAR}|present|ongoing)?)?\)\s*$", label, re.I)
+    run = re.search(rf"\s*\(({YEAR})(?:\s*[-–—]\s*(?:{YEAR}|present|ongoing)?)?(?:\s+series)?\)\s*$", label, re.I)
     if run:
         year = int(run[1])
         label = label[: run.start()]

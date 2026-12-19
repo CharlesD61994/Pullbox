@@ -4275,3 +4275,74 @@ async def test_exact_isbn_provider_only_checks_one_edition(monkeypatch):
     assert len(products) == 1 and products[0].volume is None
     assert products[0].isbn == code and products[0].segments
     assert len(calls) <= 6 and not any("search" in url for url in calls)
+
+
+async def test_cross_series_embedded_annual_is_owned_and_matched_locally(library):
+    from pullbox.api.v1.tpb import LocalReferenceLookup, lookup_local_boundary_issue
+    from pullbox.services.tpb.maps import Ref, catalog, resolve
+
+    factory, settings = library
+    async with factory() as db:
+        issue = await db.get(Issue, 3)
+        issue.store_date = datetime(2026, 1, 1).date()
+        ref = Ref(series_name="Series 2 2026 Annual", number="1")
+        await db.commit()
+        items = await catalog(db, 1, [ref], data_dir=settings.data_dir)
+        row = resolve(Draft(books=[Book(volume=1,title="Event", issues=[ref])]), 1, items)[0]
+        assert row["issues"][0]["issue_id"] == 3
+        assert items[3]["owned"]
+        result = await lookup_local_boundary_issue(1, LocalReferenceLookup(ref=ref), None, db, settings)
+        assert result["match"]["issue_id"] == 3
+        assert result["items"][3]["owned"]
+        wrong = Ref(series_name="Series 2 2025 Annual", number="1")
+        wrong_items = await catalog(db, 1, [wrong], data_dir=settings.data_dir)
+        assert resolve(Draft(books=[Book(volume=1,title="Event",issues=[wrong])]),1,wrong_items)[0]["issues"][0]["issue_id"] is None
+
+
+async def test_unqualified_cross_series_range_matches_only_with_complete_ended_run(library):
+    from pullbox.api.v1.tpb import LocalReferenceLookup, lookup_local_boundary_issue
+    from pullbox.services.tpb.maps import Ref, catalog, resolve
+
+    factory, settings = library
+    async with factory() as db:
+        db.add_all([
+            Series(id=8,title="Action Comics",sort_title="action comics",
+                   year_start=1938,year_end=2011,issue_count=1),
+            Series(id=9,title="Action Comics",sort_title="action comics",year_start=2016),
+        ])
+        await db.flush()
+        db.add_all([
+            Issue(id=80,series_id=8,issue_number=1,issue_type=IssueType.ISSUE,
+                  comicvine_id=800,status=IssueStatus.WANTED),
+            Issue(id=90,series_id=9,issue_number=1064,issue_type=IssueType.ISSUE,
+                  comicvine_id=900,status=IssueStatus.OWNED),
+            Issue(id=91,series_id=9,issue_number=1,issue_type=IssueType.ISSUE,
+                  comicvine_id=901,status=IssueStatus.OWNED),
+        ])
+        await db.flush()
+        for issue_id in (90,91):
+            path = settings.library_root / f"{issue_id}.cbz"
+            path.write_bytes((settings.library_root / "1.cbz").read_bytes())
+            db.add(LibraryFile(issue_id=issue_id,file_name=path.name,file_path=str(path),
+                file_size=path.stat().st_size,file_modified_at=datetime.now(UTC),
+                file_format=FileFormat.CBZ,library_root_id=1))
+        await db.commit()
+        ref = Ref(series_name="Action Comics",number="1064")
+        result = await lookup_local_boundary_issue(1,LocalReferenceLookup(ref=ref),None,db,settings)
+        assert result["match"]["issue_id"] == 90 and result["items"][90]["owned"]
+        # Both runs contain #1. Ownership alone cannot select the right run.
+        ambiguous = Ref(series_name="Action Comics",number="1")
+        result = await lookup_local_boundary_issue(1,LocalReferenceLookup(ref=ambiguous),None,db,settings)
+        assert result["match"] is None
+        assert set(result["items"]) == {80,91}
+        assert result["items"][91]["owned"] and not result["items"][80]["owned"]
+        # A partial old catalogue cannot rule its run out, even with a unique
+        # local file in a newer run.
+        (await db.get(Series,8)).issue_count=100
+        await db.commit()
+        result = await lookup_local_boundary_issue(1,LocalReferenceLookup(ref=ref),None,db,settings)
+        assert result["match"] is None and result["items"][90]["owned"]
+        explicit = Ref(series_name="Action Comics (2016 series)",number="1064")
+        items = await catalog(db,1,[explicit],data_dir=settings.data_dir)
+        row = resolve(Draft(books=[Book(volume=None,title="Event",issues=[explicit])]),1,items)[0]
+        assert row["issues"][0]["issue_id"] == 90

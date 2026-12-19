@@ -706,3 +706,51 @@ test("ISBN, file import and mobile order controls are direct editor actions",()=
       "moveBook(i,i-1)","moveBook(i,i+1)","rejectDiscoveryProposal(proposal)"])
     assert.ok(editorTemplate.includes(action),action);
 });
+
+
+test("Remove TPB changes only the draft without a native dialog and can be undone",()=>{
+  const t=detailNavigation(), c=t.component;
+  t.context.confirm=()=>{throw Error("draft removal must not use a native confirmation")};
+  c.edit();c.openBook(0);
+  const original=JSON.stringify(c.shelf.books);
+  const n=c.draft.length;
+  c.removeBook();
+  assert.equal(c.draft.length,n-1);
+  assert.equal(c.editorPanel,"list");
+  assert.equal(JSON.stringify(c.shelf.books),original);
+  assert.ok(c.editorDirty);
+  c.undoRemoveBook();
+  assert.equal(JSON.stringify(c.draft),original);
+  assert.equal(c.editorDirty,false);
+  c.destroy();
+});
+
+test("local issue choices show ownership and require explicit identity when ambiguous",()=>{
+  const t=detailNavigation(), c=t.component;
+  c.shelf.books[0].issues=[{issue_id:11},{series_name:"Action Comics",number:"1"},{issue_id:12}];
+  c.edit();c.openBook(0);
+  c.draftLocalItems={
+    61:{issue_id:61,comicvine_id:601,series_id:3,series:"Action Comics",series_year:1938,number:"1",kind:"issue",owned:false,external_candidates:["action comics"]},
+    62:{issue_id:62,comicvine_id:602,series_id:4,series:"Action Comics",series_year:2016,number:"1",kind:"issue",owned:true,external_candidates:["action comics"]},
+  };
+  assert.deepEqual(Array.from(c.localChoices(c.book.issues[1]),x=>x.issue_id),[62,61]);
+  assert.match(c.localChoiceLabel(c.editorItems[62]),/2016.*Owned/);
+  assert.equal(c.book.issues[1].series_name,"Action Comics");
+  c.assignLocalIssue(1,62);
+  assert.equal(c.book.issues[1].issue_id,62);
+  assert.equal(c.refOwnership(c.book.issues[1]),"Owned");
+  assert.equal(c.shelf.books[0].issues[1].series_name,"Action Comics");
+  c.destroy();
+});
+
+test("exact ISBN matches keep local external ownership details in the draft",()=>{
+  const t=detailNavigation(), c=t.component;
+  c.edit();c.addBook();c.book.isbn="9781779527561";
+  c.isbnLookup={isbn:c.book.isbn,options:[]};
+  c.useISBNContents({book:{volume:null,book_id:1234567,title:"Event",isbn:c.book.isbn,
+    issues:[{issue_id:71,series_id:3,number:"1064"}],evidence:"ISBN source"},
+    items:{71:{issue_id:71,series_id:3,series:"Action Comics",number:"1064",kind:"issue",owned:true}}});
+  assert.match(c.refLabel(c.book.issues[0]),/Action Comics #1064/);
+  assert.equal(c.refOwnership(c.book.issues[0]),"Owned");
+  c.destroy();
+});

@@ -36,6 +36,10 @@ from pullbox.services.tpb.maps import (
     eligible,
     isbn_key,
     matches,
+    number_key,
+    pending_match,
+    reference_indexes,
+    dump_ref,
     preferences,
     put,
     reconcile_map,
@@ -323,6 +327,37 @@ async def reject_discovery_proposal(
     return {"rejected": True}
 
 
+class LocalReferenceLookup(Strict):
+    ref: Ref
+
+
+@router.post("/{sid}/boundaries/local")
+async def lookup_local_boundary_issue(
+    sid: int, body: LocalReferenceLookup, _user: InteractiveOperatorUser,
+    db: DbSession, settings: Settings,
+) -> dict[str, Any]:
+    """Search only the local catalogue; never acquire, create or remap an issue."""
+    from pullbox.services.tpb.series_identity import name_key
+
+    await enabled(db)
+    await series_plan(db, sid)
+    ref = dump_ref(body.ref)
+    if not ref.get("series_name") or not ref.get("number") or any(
+        ref.get(key) for key in ("issue_id", "series_id", "comicvine_id")
+    ):
+        raise HTTPException(422, "Provide an external series name and issue number.")
+    items = await catalog(db, sid, [body.ref], data_dir=settings.data_dir)
+    candidates = {
+        i: item for i, item in items.items()
+        if name_key(ref["series_name"]) in item.get("external_candidates", [])
+        and number_key(item["number"]) == number_key(ref["number"])
+    }
+    match = pending_match(ref, sid, *reference_indexes(sid, items), items)
+    if match:
+        candidates[match["issue_id"]] = items[match["issue_id"]]
+    return {"match": match, "items": candidates}
+
+
 class ISBNLookup(Strict):
     isbn: str
 
@@ -333,7 +368,7 @@ async def lookup_boundary_isbn(
 ) -> dict[str, Any]:
     """Read-only, exact-ISBN lookup for a manual boundary draft."""
     from pullbox.services.tpb import catalog_scan, discovery_sources as src
-    from pullbox.services.tpb.series_identity import is_parent, split_title
+    from pullbox.services.tpb.series_identity import is_parent, name_key, split_title
 
     await enabled(db)
     series = await db.get(Series, sid)
@@ -378,8 +413,18 @@ async def lookup_boundary_isbn(
                 issues=refs,
             )]), sid, items)[0]
             others = [b for b in plan.books if b.get("isbn") != code]
+            matched_ids = {r["issue_id"] for r in book["issues"] if r["issue_id"] is not None}
+            pending = [(name_key(r["series_name"]), number_key(r["number"]))
+                       for r in book["issues"] if r.get("series_name")]
+            relevant_items = {
+                i: item for i, item in items.items()
+                if i in matched_ids or any(
+                    name in item.get("external_candidates", [])
+                    and number_key(item["number"]) == number for name, number in pending
+                )
+            }
             options.append({
-                "book": book, "run_confirmed": bool(confirmed),
+                "book": book, "items": relevant_items, "run_confirmed": bool(confirmed),
                 "position": 1 + sum(reading_order(b, sid, items) < reading_order(book, sid, items) for b in others),
                 "conflicts": discovery.overlap_details(book, others),
             })
