@@ -203,7 +203,12 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
     if not prefs.enabled:
         return {"enabled": False}
     plan = await series_plan(db, sid)
-    items = await items_for(db, plan)
+    discovery_report = await state(db, discovery.key(sid))
+    proposed_refs = [Ref(**r) for entry in discovery_report.get("proposals", []) for r in entry["book"]["issues"]]
+    if proposed_refs:
+        items = await catalog(db, sid, [Ref(**r) for b in plan.books for r in b["issues"]] + proposed_refs)
+    else:
+        items = await items_for(db, plan)
     keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key, isbn_key)]
     records = dict(
         (await db.execute(select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys)))).all()
@@ -253,7 +258,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         default_mode=prefs.mode,
         in_place=prefs.in_place,
         batch=prefs.batch,
-        discovery=await state(db, discovery.key(sid)),
+        discovery=discovery.public_report(discovery_report, sid, plan.books, items),
         publication=await publication_status(db, "automatic-transfer" if prefs.in_place else "publication", sid),
     )
 

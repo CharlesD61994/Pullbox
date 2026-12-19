@@ -7,6 +7,7 @@ The standard build worker binds future references and owns assembly/publication.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from contextlib import suppress
 
@@ -22,7 +23,7 @@ from pullbox.models.series import Series, SeriesType
 from pullbox.models.tpb import TPBPlan, TPBState
 
 from . import discovery_sources as sources
-from .maps import Book, Draft, Ref, catalog, preferences, put, resolve, state
+from .maps import Book, Draft, Ref, catalog, hydrate_pending, preferences, put, resolve, state
 
 log = structlog.get_logger(__name__)
 PREFIX = "boundary-discovery:"
@@ -41,7 +42,7 @@ async def enqueue(db, sid: int) -> dict:
             old = {**old, "manual": True}
             await put(db, key(sid), old)
         return old
-    row = {**old, "phase": "queued", "manual": True, "status": "TPB discovery queued", "notices": []}
+    row = {**old, "phase": "queued", "manual": True, "status": "TPB discovery queued", "notices": [], "diagnostics": [], "proposals": []}
     await put(db, key(sid), row)
     return row
 
@@ -99,6 +100,92 @@ def compatible_existing(old: dict, new: dict) -> bool:
             and [identity(r) for r in old["issues"]] == [identity(r) for r in new["issues"]])
 
 
+def overlap_details(book: dict, existing: list[dict]) -> list[str]:
+    """Show the actual conflicting volumes and issue identities, not just a generic error."""
+    conflicts = []
+    for other in existing:
+        if other["volume"] == book["volume"]:
+            continue
+        keys = ref_keys(other)
+        labels = []
+        for ref in book["issues"]:
+            if keys & ref_keys({"issues": [ref]}):
+                labels.append(f"{ref.get('series_name') or 'Issue'} #{ref['number']}" if ref.get("number")
+                              else f"CV {ref.get('comicvine_id')}")
+        if labels:
+            conflicts.append(f"TPB {other['volume']}: " + ", ".join(labels))
+    return conflicts
+
+
+def informational(message: str) -> bool:
+    return (message.startswith(("Wikipedia ", "Open Library unavailable", "Publisher title search unavailable",
+                                "Catalog search time limit reached", "Catalog search limit reached",
+                                "Collected-edition table used", "DC publisher contents unavailable",
+                                "No matching ISBNs found", "No matching publisher paperback found"))
+            or bool(re.match(r"^[\w.-]+\.[a-z]+: ", message)))
+
+
+def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dict:
+    """The discovery badge is a live view; the stored scan is historical evidence.
+
+    Reconcile even reports written by older releases. A hydrated or manually
+    assigned annual must stop raising a warning without another network scan.
+    """
+    if not report or report.get("phase") in {"queued", "running", "paused"}:
+        return report
+    by_volume = {b["volume"]: b for b in books}
+    notices, diagnostics, proposals = [], list(report.get("diagnostics", [])), []
+    candidate_messages = set()
+    for entry in report.get("proposals", []):
+        old = by_volume.get(entry["book"]["volume"])
+        candidate = hydrate_pending([entry["book"]], sid, items)[0]
+        candidate_messages.add(entry["message"])
+        if (old and compatible_existing(old, candidate) and old.get("confidence") != "estimated"
+                and not overlap_details(old, books)):
+            continue
+        proposals.append({**entry, "book": candidate,
+                          "conflicts": overlap_details(candidate, books)})
+        notices.append(entry["message"])
+    for message in report.get("notices", []):
+        if message in candidate_messages:
+            continue
+        match = re.match(r"TPB (\d+): (.+) #(\d+) awaiting exact catalogue match;", message)
+        if match:
+            book = by_volume.get(int(match[1]))
+            if not book or not any(r.get("series_name") and sources.norm(r["series_name"]) == sources.norm(match[2])
+                                   and str(r.get("number")) == match[3] for r in book["issues"]):
+                continue
+        match = re.fullmatch(r"TPB (\d+): confirm the collected issues before assembly", message)
+        if match:
+            book = by_volume.get(int(match[1]))
+            if not book or book.get("confidence") != "estimated":
+                continue
+        match = re.match(r"TPB (\d+): overlaps an existing TPB", message)
+        if match:
+            book = by_volume.get(int(match[1]))
+            if book and not overlap_details(book, books):
+                continue
+        if informational(message) and report.get("phase") != "failed":
+            diagnostics.append(message)
+        else:
+            notices.append(message)
+    # Also include unresolved references from the live map, even if a later
+    # automatic scan returned no new books.
+    for book in books:
+        for ref in book["issues"]:
+            if ref.get("series_name") and ref.get("issue_id") is None:
+                notices.append(f"TPB {book['volume']}: {ref['series_name']} #{ref['number']} "
+                               "awaiting exact catalogue match; add the series or assign the issue in Boundaries")
+    phase = report.get("phase")
+    if phase in {"completed", "attention"} and not report.get("status", "").startswith("Map changed"):
+        phase = "attention" if notices else "completed"
+    status = report.get("status")
+    if report.get("proposals") and not proposals and phase != "failed":
+        status = "Suggested boundary corrections reviewed"
+    return {**report, "phase": phase, "status": status, "notices": list(dict.fromkeys(notices)),
+            "diagnostics": list(dict.fromkeys(diagnostics)), "proposals": proposals}
+
+
 async def references(db, sid: int, series: str, product: sources.Product) -> list[Ref]:
     """Retain explicit external issue identities even before catalogue matching.
 
@@ -128,6 +215,7 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
     by_volume = {b["volume"]: b for b in existing}
     seen = set(previous.get("seen", [])) | initial | set(by_volume)
     notices = list(result.notices)
+    proposals = []
     additions = []
     occupied = set().union(*(ref_keys(b) for b in existing))
     total = sum(len(b["issues"]) for b in existing)
@@ -139,7 +227,8 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
         and b["volume"] == p.volume and sources.norm(b["title"]) == sources.norm(p.title)
         for b in existing for p in result.products
     )
-    eligible = [p for p in result.products if
+    products = sources.apply_printed_errata(result.products, series.title, publisher, series.year_start)
+    eligible = [p for p in products if
                 (not series.year_start or p.published.year >= series.year_start) and
                 (not series.year_end or p.published.year <= series.year_end + 3)]
     # The author and an early first volume explicitly collecting issue #1
@@ -178,8 +267,9 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
         try:
             refs = await references(db, sid, series.title, p)
             author_tied = author_anchor and sources.author_matches(p.author, result.writers)
-            verified = p.official and (author_tied or anchored or p.run_confirmed)
-            source_type = "Publisher/distributor paperback catalog" if p.official else "Community collected-edition table"
+            verified = (p.official or p.printed_index) and (author_tied or anchored or p.run_confirmed)
+            source_type = ("Published edition index (ISBN-checked)" if p.printed_index else
+                           "Publisher/distributor paperback catalog" if p.official else "Community collected-edition table")
             b = Book(volume=volume, title=p.title, isbn=p.isbn, publisher=publisher,
                      published=p.published, publisher_cover=p.cover,
                      confidence="verified" if verified else "estimated",
@@ -193,9 +283,13 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
             notices.append(f"TPB {volume} {p.title}: {str(exc)[:180]}; {p.content[:200]} ({p.source})")
             continue
         if volume in by_volume:
-            if not compatible_existing(by_volume[volume], book):
-                notices.append(f"TPB {volume}: official catalog differs from existing boundaries "
-                               f"({p.content[:160]}). Existing map retained; review manually.")
+            old = by_volume[volume]
+            if not compatible_existing(old, book) or (p.printed_index and old.get("confidence") == "estimated"):
+                message = (f"TPB {volume}: {'published edition' if p.printed_index else 'official catalog'} "
+                           f"differs from existing boundaries ({p.content[:160]}). Review suggested boundaries.")
+                notices.append(message)
+                if p.printed_index and old.get("isbn", "") in {"", book["isbn"]} and old.get("edition") == "paperback":
+                    proposals.append({"book": book, "message": message})
             continue
         if volume in seen:
             continue
@@ -203,7 +297,18 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
             notices.append("Series map limit reached")
             break
         if occupied & ref_keys(book):
-            notices.append(f"TPB {volume}: overlaps an existing TPB; manual review required")
+            conflicts = overlap_details(book, existing + additions)
+            message = f"TPB {volume}: overlaps an existing TPB ({'; '.join(conflicts)}); manual review required"
+            notices.append(message)
+            if p.printed_index:
+                proposals.append({"book": book, "message": message})
+            continue
+        if p.printed_index:
+            # The actual printed edition has known catalog errata. Require
+            # explicit review even if no overlapping issues remain.
+            message = f"TPB {volume}: published edition correction available; review suggested boundaries"
+            notices.append(message)
+            proposals.append({"book": book, "message": message})
             continue
         additions.append(book)
         occupied.update(ref_keys(book))
@@ -225,9 +330,10 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
     if not result.succeeded:
         phase = "failed"
     message = (f"{len(additions)} new TPB(s) discovered" if additions else
+               f"{len(proposals)} suggested boundary correction(s) to review" if proposals else
                "No new verified TPB editions found" if result.succeeded else
                "Catalog discovery unavailable; will retry")
-    return dict(phase=phase, status=message, notices=list(dict.fromkeys(notices))[:30],
+    return dict(phase=phase, status=message, notices=list(dict.fromkeys(notices))[:50], proposals=proposals,
                 added=len(additions), seen=sorted(seen), checked=now,
                 next=now + (DAY if result.succeeded else RETRY))
 
@@ -260,7 +366,7 @@ async def one(factory, settings, sid: int, signals) -> None:
         writers = tuple(dict.fromkeys(name for name, number in writer_rows
                                       if number == writer_rows[0][1])) if writer_rows else ()
         await put(db, key(sid), {**old, "phase": "running", "manual": requested,
-                                  "status": "Searching official TPB catalogs", "notices": []})
+                                  "status": "Searching official TPB catalogs", "notices": [], "diagnostics": [], "proposals": []})
         await db.commit()
     if publisher:
         try:

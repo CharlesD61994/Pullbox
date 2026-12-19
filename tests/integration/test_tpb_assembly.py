@@ -2409,6 +2409,7 @@ async def test_discovered_annual_is_retained_until_exact_catalogue_match(library
         report = await discovery.apply(db, 1, await db.get(Series, 1), "DC Comics",
             src.SearchResult([product], True, [], True), set(), {}, settings.data_dir)
         assert report["added"] == 1 and annual in " ".join(report["notices"])
+        await put(db, discovery.key(1), report)
         await db.commit()
         data = await shelf(1, None, db)
         plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == 1))
@@ -2439,6 +2440,8 @@ async def test_discovered_annual_is_retained_until_exact_catalogue_match(library
         data = await shelf(1, None, db)
         b = data["books"][0]
         assert [r["issue_id"] for r in b["issues"]] == [1, 2, 6]
+        assert data["discovery"]["phase"] == "completed"
+        assert not data["discovery"]["notices"]
         assert not data["details"][3]["eligible"]  # Annual is still wanted.
         path = settings.library_root / "6.cbz"
         path.write_bytes((settings.library_root / "1.cbz").read_bytes())
@@ -2574,3 +2577,61 @@ async def test_discovery_dc_fallback_for_incomplete_superman_catalog(monkeypatch
     from dataclasses import replace
     partial = replace(candidate, content="material from Superman #19")
     assert src.prefer_complete([partial, verified]) == [partial, verified]
+
+
+def test_discovery_current_report_reconciles_legacy_warnings():
+    from pullbox.services.tpb.discovery import public_report
+
+    annual = {"series_name": "Series 1 2026 Annual", "number": "1",
+              "issue_id": None, "comicvine_id": None, "series_id": None}
+    pending = {"volume": 3, "confidence": "verified", "issues": [annual]}
+    message = ("TPB 3: Series 1 2026 Annual #1 awaiting exact catalogue match; "
+               "add the series or assign the issue in Boundaries")
+    report = {"phase": "attention", "status": "1 new TPB(s) discovered",
+              "notices": [message, "Wikipedia article fallback unavailable",
+                          "Catalog search time limit reached"]}
+    current = public_report(report, 1, [pending], {})
+    assert current["phase"] == "attention" and current["notices"] == [message]
+    assert len(current["diagnostics"]) == 2
+    resolved = {**pending, "issues": [{"series_id": 5, "number": "1", "issue_id": 8, "comicvine_id": 108}]}
+    current = public_report(report, 1, [resolved], {})
+    assert current["phase"] == "completed" and not current["notices"]
+    assert len(current["diagnostics"]) == 2
+    assert public_report({**report, "phase": "failed"}, 1, [resolved], {})["phase"] == "failed"
+
+
+async def test_discovery_printed_superman_errata_are_review_only(library):
+    from pullbox.services.tpb import discovery, discovery_sources as src
+
+    factory, settings = library
+    async with factory() as db:
+        series = await db.get(Series, 1)
+        series.title, series.year_start = "Superman", 2023
+        refs = [{"series_id": 1, "number": str(n)} for n in range(16, 22)]
+        b = Book(volume=3, title="The Dark Path", isbn="9781779528537",
+                 publisher="DC Comics", confidence="estimated", issues=refs)
+        original = await boundaries(1, Draft(books=[b]), None, db, settings, REQUEST)
+        await boundaries(1, Draft(books=[b], token=original["token"]), None, db, settings, REQUEST)
+        plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == 1))
+        before = list(plan.books)
+        report = await discovery.apply(db, 1, series, "DC Comics",
+            src.SearchResult([], False, [], True), {3}, {}, settings.data_dir)
+        assert [entry["book"]["volume"] for entry in report["proposals"]] == [3, 4]
+        assert report["added"] == 0 and plan.books == before
+        await put(db, discovery.key(1), report)
+        await db.commit()
+        data = await shelf(1, None, db)
+        assert data["discovery"]["phase"] == "attention"
+        proposals = data["discovery"]["proposals"]
+        assert proposals[1]["conflicts"] == ["TPB 3: Issue #19, Issue #20, Issue #21"]
+        assert [r["number"] for r in proposals[1]["book"]["issues"]
+                if r.get("series_id") == 1] == ["19", "20", "21", "22", "23"]
+        plan.books = [entry["book"] for entry in proposals]
+        await db.commit()
+        data = await shelf(1, None, db)
+        assert not data["discovery"]["proposals"]
+        # Missing crossover issues are still actionable; overlap is resolved.
+        assert not any("overlaps" in n for n in data["discovery"]["notices"])
+        assert any("Knight Terrors" in n for n in data["discovery"]["notices"])
+    assert not src.apply_printed_errata([], "Superman", "DC Comics", 2016)
+    assert not src.apply_printed_errata([], "Absolute Superman", "DC Comics", 2023)

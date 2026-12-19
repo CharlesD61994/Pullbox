@@ -594,3 +594,35 @@ test("single annual search uses the external issue ID and retains a useful failu
   assert.match(c.toast.text,/no exact match/);
   assert.equal(c.searchBusy,false);
 });
+
+test("suggested corrections stage a draft without saving existing books", () => {
+  const context = vm.createContext({});
+  vm.runInContext(source, context);
+  const c = context.tpbShelf(42);
+  const old = {volume:3,title:"The Dark Path",isbn:"9781779528537",publisher_cover:"old-cover",issues:[{number:"19"}]};
+  c.shelf = {revision:7,books:[old],discovery:{phase:"attention",proposals:[
+    {book:{volume:3,title:"The Dark Path",isbn:old.isbn,issues:[{number:"16"}],confidence:"verified",evidence:"Printed index"}},
+    {book:{volume:4,title:"Rise of the Superwoman",issues:[{number:"19"}],confidence:"verified"}}
+  ]}};
+  c.editorPage="boundaries"; c.editorPanel="list";
+  c.editorScrollTop=()=>{};
+  c.resetEditorDraft();
+  c.stageDiscoveryCorrections();
+  assert.equal(c.draft.length,2);
+  assert.equal(c.draft[0].issues[0].number,"16");
+  assert.equal(c.draft[0].publisher_cover,"old-cover");
+  assert.equal(c.shelf.books[0].issues[0].number,"19");
+  assert.equal(c.editorDirty,true);
+});
+
+test("suggested corrections detect residual overlaps before save", () => {
+  const context = vm.createContext({});
+  vm.runInContext(source, context);
+  const c = context.tpbShelf(42);
+  c.stagedDiscoveryVolumes=[4];
+  const books=[{volume:3,issues:[{series_id:42,number:"19"}]},
+    {volume:4,issues:[{series_id:42,number:"19"}]}];
+  assert.match(c.discoveryDraftConflicts(books)[0],/TPB 3 and TPB 4/);
+  books[0].issues[0].number="18";
+  assert.equal(c.discoveryDraftConflicts(books).length,0);
+});

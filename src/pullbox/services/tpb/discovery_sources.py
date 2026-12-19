@@ -130,6 +130,7 @@ class Product:
     official: bool = True
     author: str = ""
     run_confirmed: bool = False
+    printed_index: bool = False
 
     @property
     def cover(self) -> str:
@@ -143,6 +144,37 @@ class SearchResult:
     notices: list[str]
     succeeded: bool
     writers: tuple[str, ...] = ()
+
+
+# Reviewed catalog errata are keyed by series run and paperback ISBN; this
+# is not a heuristic that trims overlapping numbers. These printed-edition
+# indexes disagree with outdated solicitations. Keep them review-only, even
+# if an exact ISBN and date are known. Additional errata can use the same path.
+PRINTED_ERRATA = {
+    ("superman", 2023, "dc comics"): (
+        Product(3, "The Dark Path", "9781779528537", "DC Comics", date(2024, 12, 17),
+                "Superman #16–18; Knight Terrors: Superman #1–2",
+                (Segment("Superman", (16, 17, 18)), Segment("Knight Terrors: Superman", (1, 2))),
+                "https://www.comics.org/issue/2688529/", author="Joshua Williamson",
+                official=False, run_confirmed=True, printed_index=True),
+        Product(4, "Rise of the Superwoman", "9781799501817", "DC Comics", date(2025, 5, 27),
+                "Superman #19–23; Superwoman Special #1 (confirm special placement in reading order)",
+                (Segment("Superman", (19, 20)), Segment("Superwoman Special", (1,)),
+                 Segment("Superman", (21, 22, 23))),
+                "https://www.comics.org/issue/2742153/", author="Joshua Williamson",
+                official=False, run_confirmed=True, printed_index=True),
+    ),
+}
+
+
+def apply_printed_errata(products: list[Product], series: str, publisher: str, year: int | None) -> list[Product]:
+    corrections = PRINTED_ERRATA.get((norm(series), year, norm(publisher)), ())
+    if not corrections:
+        return products
+    # A different paperback ISBN from the same volume is not silently replaced.
+    # We supersede only the documented edition (or an unverified wiki row).
+    keys = {(p.volume, p.isbn) for p in corrections}
+    return [p for p in products if (p.volume, p.isbn) not in keys] + list(corrections)
 
 
 def trade_title(series: str, title: str) -> tuple[int, str] | None:
@@ -639,7 +671,7 @@ async def search(series: str, publisher: str, year: int | None,
         except (ValueError, httpx.HTTPError, KeyError, TypeError):
             notices.append("Open Library unavailable")
         # Prioritize established editions and new related links over stale ISBNs.
-        pending = list(dict.fromkeys(direct + [p.isbn for p in reversed(fallback)] + hints + known[2:] + loose_hints))[:MAX_HINTS]
+        pending = list(dict.fromkeys(known[:2] + direct + [p.isbn for p in reversed(fallback)] + known[2:] + hints + loose_hints))[:MAX_HINTS]
         visited: set[str] = set()
         dc_checked: set[tuple] = set()
         while pending and len(visited) < MAX_PRODUCTS and time.monotonic() < deadline:
@@ -708,7 +740,10 @@ async def search(series: str, publisher: str, year: int | None,
                         notices.append("DC publisher contents unavailable")
             products[first_product:] = candidates
         if pending:
-            notices.append("Catalog search limit reached; additional editions may require review")
+            if time.monotonic() >= deadline:
+                notices.append("Catalog search time limit reached")
+            else:
+                notices.append("Catalog search limit reached; additional editions may require review")
         if not hints and not direct and not loose_hints:
             notices.append("No matching ISBNs found in public bibliographic sources")
         elif not products:

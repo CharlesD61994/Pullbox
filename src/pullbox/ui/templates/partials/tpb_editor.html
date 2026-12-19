@@ -40,12 +40,24 @@
           <button type="button" x-show="shelf.batch && draft.length" :disabled="editorBatchCoverDisabled" @click="findBoundaryCovers()" x-text="!editorMissingCovers && !editorDirty ? 'Covers complete' : 'Find missing covers'"></button>
         </div>
         <small x-show="editorDirty && !editorStale">Save or discard your draft before discovering TPBs or searching for covers in bulk.</small>
-        <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length" class="tp-editor-discovery">
+        <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length || shelf.discovery?.diagnostics?.length" class="tp-editor-discovery">
           <p role="status" :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
-          <details x-show="shelf.discovery?.notices?.length">
+          <details x-show="shelf.discovery?.notices?.length || shelf.discovery?.diagnostics?.length">
             <summary>Discovery details</summary>
             <template x-for="(message,i) in (shelf.discovery?.notices || [])" :key="i"><p class="warn" x-text="message"></p></template>
+            <template x-for="(message,i) in (shelf.discovery?.diagnostics || [])" :key="i"><p x-text="message"></p></template>
           </details>
+          <div class="tp-stack" x-show="shelf.discovery?.proposals?.length && !editorDirty">
+            <template x-for="proposal in (shelf.discovery?.proposals || [])" :key="proposal.book.volume">
+              <div>
+                <strong x-text="'TPB '+proposal.book.volume+' · '+proposal.book.title"></strong>
+                <p x-text="proposal.book.issues.map(r=>refLabel(r)).join(', ')"></p>
+                <small x-text="proposal.book.evidence"></small>
+                <template x-for="conflict in proposal.conflicts || []"><p class="warn" x-text="conflict"></p></template>
+              </div>
+            </template>
+            <button type="button" :disabled="editorLocked || editorDirty" @click="stageDiscoveryCorrections()">Review suggested boundaries</button>
+          </div>
         </div>
         <p role="status" x-show="importNotice" x-text="importNotice"></p>
         <div class="tp-bar tp-editor-list-heading">

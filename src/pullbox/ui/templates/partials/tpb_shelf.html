@@ -93,10 +93,15 @@
         {% set metadata_sid = series.id %}{% set metadata_inherited = true %}{% include "partials/tpb_metadata.html" %}
       </section>
       <section class="tp-stack tp-activity" x-show="managementPanel==='activity'">
-        <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length">
+        <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length || shelf.discovery?.diagnostics?.length">
           <h3>TPB discovery</h3>
           <p :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
           <template x-for="(message,i) in (shelf.discovery?.notices || [])" :key="i"><p class="warn" x-text="message"></p></template>
+          <details x-show="shelf.discovery?.diagnostics?.length">
+            <summary>Catalog diagnostics</summary>
+            <template x-for="(message,i) in (shelf.discovery?.diagnostics || [])" :key="i"><p x-text="message"></p></template>
+          </details>
+          <button x-show="shelf.discovery?.proposals?.length" @click="edit()">Review suggested boundaries</button>
         </div>
         <div>
           <h3>Library publication</h3>
@@ -112,8 +117,9 @@
         </div>
         <div x-show="activity.length">
           <h3>Recent actions</h3>
+          <small>History · past messages do not indicate current blockers.</small>
           <template x-for="entry in activity" :key="entry.id">
-            <p :class="{ok:entry.kind==='success',warn:entry.kind==='warning'}" x-text="entry.text"></p>
+            <p :class="{ok:entry.kind==='success'}" x-text="entry.text"></p>
           </template>
         </div>
       </section>

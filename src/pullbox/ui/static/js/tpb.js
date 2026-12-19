@@ -170,7 +170,7 @@ function tpbShelf(sid) {
     detailTab:"issues", detailMenu:false, detailLoaded:false, detailLoadError:"",
     transferReview:null, transferBusy:false,
     seriesTransferReview:null, seriesTransferMode:"latest", seriesTransferBusy:false,
-    managementPanel:"menu", toast:null, activity:[], noticeKind:"",
+    managementPanel:"menu", toast:null, activity:[], noticeKind:"", stagedDiscoveryVolumes:[],
     get metadataRunning() {
       return ["queued", "running"].includes(this.metadataState.manual?.phase);
     },
@@ -304,6 +304,9 @@ function tpbShelf(sid) {
         const oldDiscovery = this.shelf.discovery;
         this.shelf = data;
         this.syncEditor();
+        if (oldDiscovery?.phase === "attention" && data.discovery?.phase === "completed" &&
+            this.toast?.kind === "warning" && this.toast.text === oldDiscovery.status)
+          this.dismissToast();
         if (["queued","running"].includes(oldDiscovery?.phase) &&
             !["queued","running"].includes(data.discovery?.phase) && data.discovery?.status)
           this.reportNotice(data.discovery.status, data.discovery.phase === "completed" ? "success" : "warning");
@@ -557,6 +560,7 @@ function tpbShelf(sid) {
       this.editorModeBaseline = this.override;
       this.editorReady = this.shelf.enabled !== false && this.shelf.revision != null;
       this.editorStale = false; this.review = null;
+      this.stagedDiscoveryVolumes = [];
       this.index = 0;
     },
     syncEditor() {
@@ -652,6 +656,31 @@ function tpbShelf(sid) {
       if (this.editorPage !== "boundaries" || this.editorLocked || this.editorDirty || this.review) return;
       this.error=""; this.editorSaved=""; await this.discoverTPBs();
     },
+    stageDiscoveryCorrections() {
+      if (this.editorPage !== "boundaries" || this.editorPanel !== "list" ||
+          this.editorLocked || this.editorDirty || this.review) return;
+      const proposals = this.shelf.discovery?.proposals || [];
+      if (!proposals.length) return;
+      const draft = copy(this.draft);
+      for (const proposal of proposals) {
+        const book = copy(proposal.book);
+        const i = draft.findIndex(b => b.volume === book.volume);
+        if (i < 0) draft.push(book);
+        else {
+          const old = draft[i];
+          // Preserve the existing edition's metadata/cover identity where
+          // possible. Applying the draft still uses the standard token and
+          // immutable published-transfer checks.
+          draft[i] = {...book, ...old, isbn:old.isbn || book.isbn,
+            issues:book.issues, confidence:book.confidence, evidence:book.evidence};
+          delete draft[i].issue_range;
+        }
+      }
+      this.draft = draft.sort((a,b) => a.volume-b.volume);
+      this.stagedDiscoveryVolumes = proposals.map(p=>p.book.volume);
+      this.importNotice = "Suggested boundaries loaded. Check collected issues and reading order, then preview changes.";
+      this.error=""; this.editorScrollTop();
+    },
     get editorCoverGroup() {
       // Cover jobs belong to the saved edition, never to an unsaved ISBN/title
       // or to a different TPB that happens to have the same draft volume number.
@@ -742,6 +771,25 @@ function tpbShelf(sid) {
       a.download = "series-"+sid+"-tpbs.json"; a.click();
       setTimeout(() => URL.revokeObjectURL(a.href),1000);
     },
+    discoveryDraftConflicts(books) {
+      const staged = new Set(this.stagedDiscoveryVolumes || []);
+      if (!staged.size) return [];
+      const seen = new Map(), conflicts = new Set();
+      for (const b of books) for (const r of b.issues || []) {
+        const keys = [];
+        if (r.issue_id != null) keys.push("id:"+r.issue_id);
+        if (r.comicvine_id != null) keys.push("cv:"+r.comicvine_id);
+        if (r.number != null && r.series_id != null) keys.push("series:"+r.series_id+":"+r.number);
+        if (r.series_name) keys.push("name:"+r.series_name.toLowerCase()+":"+r.number);
+        for (const key of keys) {
+          const other = seen.get(key);
+          if (other != null && other !== b.volume && (staged.has(other) || staged.has(b.volume)))
+            conflicts.add("TPB "+other+" and TPB "+b.volume+": "+this.refLabel(r));
+          seen.set(key,b.volume);
+        }
+      }
+      return [...conflicts];
+    },
     async preview() {
       if (this.editorLocked || !this.editorPage || this.review) return;
       this.error=""; this.editorSaved=""; this.busy=true;
@@ -752,6 +800,8 @@ function tpbShelf(sid) {
       }
       try {
         const data = await tpbRequest(sid+"/boundaries","POST",body);
+        const conflicts = this.discoveryDraftConflicts(data.books);
+        if (conflicts.length) throw Error("Resolve overlapping issues before saving: "+conflicts.join(" · "));
         this.review = {...data,body};
         this.editorScrollTop();
       } catch(e) { this.error=e.message; }
