@@ -2094,6 +2094,46 @@ async def test_auto_discovery_pending_issues_and_preserves_existing(library):
         removed = await discovery.apply(db, 1, series, "DC Comics",
             src.SearchResult([product], True, [], True), {1}, report, settings.data_dir)
         assert removed["added"] == 0
+        # Explicitly clicking Discover TPBs now is a request to reconstruct
+        # missing boundaries, unlike the automatic discovery above.
+        await put(db, discovery.key(1), removed)
+        queued = await discovery.enqueue(db, 1)
+        restored = await discovery.apply(db, 1, series, "DC Comics",
+            src.SearchResult([product], True, [], True), {1}, queued, settings.data_dir)
+        assert restored["added"] == 1
+        assert restored["seen"] == [1, 2]
+        assert product.isbn in restored["known_isbns"]
+        await db.commit()
+        data = await shelf(1, None, db)
+        assert data["books"][0] == original
+        assert len(data["books"]) == 2
+        # A manual rescan must not resurrect a boundary deleted *during*
+        # the scan (initial contains volume 2, but the current map does not).
+        plan.books = [original]
+        await db.commit()
+        concurrent = await discovery.apply(db, 1, series, "DC Comics",
+            src.SearchResult([product], True, [], True), {1, 2},
+            {**restored, "manual": True}, settings.data_dir)
+        assert concurrent["added"] == 0
+
+
+async def test_discovery_remembers_isbns_when_boundaries_are_cleared(library):
+    from pullbox.services.tpb import discovery
+
+    factory, settings = library
+    async with factory() as db:
+        original = Book(volume=1, title="First", isbn="9781799505556",
+                        issues=[{"issue_id": 1}])
+        preview = await boundaries(1, Draft(books=[original]), None, db, settings, REQUEST)
+        await boundaries(1, Draft(books=[original], token=preview["token"]), None, db, settings, REQUEST)
+        plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == 1))
+        revision = plan.revision
+        preview = await boundaries(1, Draft(revision=revision, books=[]), None, db, settings, REQUEST)
+        await boundaries(1, Draft(revision=revision, books=[], token=preview["token"]), None, db, settings, REQUEST)
+        queued = await discovery.enqueue(db, 1)
+        assert queued["seen"] == [1]
+        assert discovery.known_isbns([], queued) == ["9781799505556"]
+        assert not plan.books
 
 
 async def test_discovery_green_lantern_without_imported_map(monkeypatch):
@@ -2635,3 +2675,38 @@ async def test_discovery_printed_superman_errata_are_review_only(library):
         assert any("Knight Terrors" in n for n in data["discovery"]["notices"])
     assert not src.apply_printed_errata([], "Superman", "DC Comics", 2016)
     assert not src.apply_printed_errata([], "Absolute Superman", "DC Comics", 2023)
+
+
+async def test_discovery_prioritizes_known_isbns_over_related_noise(monkeypatch):
+    import json
+    from pullbox.services.tpb import discovery_sources as src
+
+    series = "Absolute Green Lantern"
+    known = ["9781799505556", "9781799508410", "9781799509967"]
+    noisy = "9781799515982"
+    checked = []
+    pages = {
+        code: f"<h1>{series} Vol. {i}</h1><div>Paperback DC Comics</div>"
+              f"<div>On sale Jun 01, 2026 | 176 Pages | {code}</div>"
+              f"<p>Collects {series} #{i}.</p>"
+              f"<a href='/book/?isbn={noisy}'>{series} Vol. 4</a>"
+        for i, code in enumerate(known, 1)
+    }
+
+    async def read(_client, url):
+        if "/w/api.php" in url:
+            return json.dumps({"parse": {"title": series, "text":
+                "<p>Comic book. Publication date April 2025</p>"}})
+        if "openlibrary.org" in url:
+            return '{"docs":[]}'
+        if "isbn=" in url:
+            code = url.split("isbn=")[-1]
+            checked.append(code)
+            return pages[code]
+        raise AssertionError(url)
+
+    monkeypatch.setattr(src, "read", read)
+    monkeypatch.setattr(src, "MAX_PRODUCTS", len(known))
+    result = await src.search(series, "DC Comics", 2025, known)
+    assert {p.volume for p in result.products} == {1, 2, 3}
+    assert noisy not in checked

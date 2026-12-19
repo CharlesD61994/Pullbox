@@ -35,6 +35,24 @@ def key(sid: int) -> str:
     return PREFIX + str(sid)
 
 
+def known_isbns(books: list[dict], previous: dict) -> list[str]:
+    """Keep exact paperback ISBN hints even when the operator clears the map."""
+    codes = [b.get("isbn", "") for b in reversed(books) if b.get("edition", "paperback") == "paperback"]
+    codes.extend(previous.get("known_isbns", []))
+    return list(dict.fromkeys(code for code in codes if code in sources.isbn_codes(code)))[:sources.MAX_HINTS]
+
+
+async def remember_boundaries(db, sid: int, old_books: list[dict], new_books: list[dict]) -> None:
+    # An automatic scan must continue to respect deliberate deletions. A manual
+    # scan may restore them, using the previous ISBNs only as searchable hints.
+    if not old_books and not new_books:
+        return
+    old = await state(db, key(sid))
+    seen = set(old.get("seen", [])) | {b["volume"] for b in old_books + new_books}
+    history = known_isbns(new_books, {"known_isbns": known_isbns(old_books, old)})
+    await put(db, key(sid), {**old, "seen": sorted(seen), "known_isbns": history})
+
+
 async def enqueue(db, sid: int) -> dict:
     old = await state(db, key(sid))
     if old.get("phase") in {"queued", "running"}:
@@ -207,13 +225,15 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
                 initial: set[int], previous: dict, data_dir) -> dict:
     """Append only new authoritative candidates. Existing books are immutable here.
 
-    ``seen`` also prevents silently resurrecting a previously removed volume.
-    Conflicts are surfaced in the shelf for operator review.
+    Background discovery respects previously removed volumes. A deliberate
+    manual rescan may restore them, but must still respect deletions made
+    while the scan was running. Conflicts remain review-only.
     """
     plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
     existing = list(plan.books) if plan else []
     by_volume = {b["volume"]: b for b in existing}
     seen = set(previous.get("seen", [])) | initial | set(by_volume)
+    suppressed = initial if previous.get("manual") else seen
     notices = list(result.notices)
     proposals = []
     additions = []
@@ -291,7 +311,7 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
                 if p.printed_index and old.get("isbn", "") in {"", book["isbn"]} and old.get("edition") == "paperback":
                     proposals.append({"book": book, "message": message})
             continue
-        if volume in seen:
+        if volume in suppressed:
             continue
         if len(existing) + len(additions) >= 500 or total + len(book["issues"]) > 5000:
             notices.append("Series map limit reached")
@@ -334,7 +354,9 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
                "No new verified TPB editions found" if result.succeeded else
                "Catalog discovery unavailable; will retry")
     return dict(phase=phase, status=message, notices=list(dict.fromkeys(notices))[:50], proposals=proposals,
-                added=len(additions), seen=sorted(seen), checked=now,
+                added=len(additions), seen=sorted(seen),
+                known_isbns=known_isbns(sorted(existing + additions, key=lambda b: b["volume"]), previous),
+                checked=now,
                 next=now + (DAY if result.succeeded else RETRY))
 
 
@@ -353,7 +375,7 @@ async def one(factory, settings, sid: int, signals) -> None:
         books = list(plan.books) if plan else []
         initial = {b["volume"] for b in books}
         identity_before = (series.title, series.year_start, series.publisher_id, series.series_type)
-        known = [b["isbn"] for b in reversed(books) if b.get("isbn")]
+        known = known_isbns(books, old) if requested else known_isbns(books, {})
         # Match the writer of the first issue (or earliest catalogued issue)
         # using already stored metadata, with no external credentials.
         writer_rows = (await db.execute(select(Creator.name, Issue.issue_number)

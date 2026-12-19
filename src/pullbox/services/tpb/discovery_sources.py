@@ -671,7 +671,9 @@ async def search(series: str, publisher: str, year: int | None,
         except (ValueError, httpx.HTTPError, KeyError, TypeError):
             notices.append("Open Library unavailable")
         # Prioritize established editions and new related links over stale ISBNs.
-        pending = list(dict.fromkeys(known[:2] + direct + [p.isbn for p in reversed(fallback)] + known[2:] + hints + loose_hints))[:MAX_HINTS]
+        primary = list(dict.fromkeys(known[:2] + direct + [p.isbn for p in reversed(fallback)] + known[2:]))
+        pending = list(dict.fromkeys(primary + hints + loose_hints))[:MAX_HINTS]
+        primary_set = set(primary)
         visited: set[str] = set()
         dc_checked: set[tuple] = set()
         while pending and len(visited) < MAX_PRODUCTS and time.monotonic() < deadline:
@@ -700,9 +702,10 @@ async def search(series: str, publisher: str, year: int | None,
                     if heading:
                         siblings = [c for c in related_isbns(page, series, heading) if c not in visited]
                         more = [c for c in related_isbns(page, series) if c not in visited]
-                        targeted = [c for c in pending if c in direct]
-                        # Sibling editions are highest priority, then the direct
-                        # result set, then author recommendations and generic ISBNs.
+                        targeted = [c for c in pending if c in primary_set]
+                        # Sibling formats and explicit edition seeds come before
+                        # incidental recommendations, which can otherwise exhaust
+                        # the bounded scan after an operator clears a large map.
                         pending = list(dict.fromkeys(siblings + targeted + more + pending))[:MAX_HINTS]
                     # Avoid querying every mirror of a definite hardcover when
                     # its sibling format is already queued. A broken paperback

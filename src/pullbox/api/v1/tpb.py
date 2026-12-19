@@ -320,6 +320,8 @@ async def boundaries(
             old_by_volume.get(review["volume"]) != new_by_volume.get(review["volume"])
         ):
             raise HTTPException(409, "Restore the transferred TPB before changing its boundaries.")
+    if plan.books != books:
+        await discovery.remember_boundaries(db, sid, list(plan.books), books)
     plan.books = books
     plan.mode = body.mode
     db.add(plan)
