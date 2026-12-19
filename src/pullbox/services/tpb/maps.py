@@ -132,19 +132,29 @@ def name_key(value: str) -> str:
     return " ".join(re.findall(r"\w+", value.casefold()))
 
 
+def external_name_parts(name: str) -> tuple[str, int | None]:
+    """Extract a publisher-supplied year from an annual/special title."""
+    name = name_key(name)
+    before = re.fullmatch(r"(.+) ((?:19|20)\d{2}) (annual|special|one shot)", name)
+    if before:
+        return f"{before[1]} {before[3]}", int(before[2])
+    after = re.fullmatch(r"(.+ (?:annual|special|one shot)) ((?:19|20)\d{2})", name)
+    if after:
+        return after[1], int(after[2])
+    return name, None
+
+
 def external_name_matches(expected: str, title: str, year: int | None) -> bool:
     """Only exact titles, or exact special/annual titles with a verified year."""
     name, actual = name_key(expected), name_key(title)
     if name in {"annual", "special", "one shot"}:
         return False  # Not a unique series title.
-    if name == actual:
-        return True
-    # Publishers may include the annual's year in the title while the metadata
-    # provider stores it in the series year. Never match a different year's run.
-    match = re.fullmatch(r"(.+) ((?:19|20)\d{2}) (annual|special|one shot)", name)
-    if match and year == int(match[2]):
-        return actual in {f"{match[1]} {match[3]}", f"{match[1]} {match[3]} {match[2]}"}
-    return False
+    base, expected_year = external_name_parts(name)
+    if expected_year is None:
+        return name == actual
+    actual_base, actual_year = external_name_parts(actual)
+    return (base == actual_base and year == expected_year
+            and (actual_year is None or actual_year == expected_year))
 
 
 def dump_ref(ref: Ref) -> Record:

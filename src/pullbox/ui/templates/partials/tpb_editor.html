@@ -66,7 +66,7 @@
                 <strong x-text="'TPB '+b.volume+' · '+(b.title || 'Untitled')"></strong>
                 <small><span x-text="draftRange(b)"></span><span x-show="b.confidence" x-text="' · '+b.confidence"></span></small>
                 <small x-show="!editorDirty && groups.find(g=>g.volume===b.volume)?.cover.queued" x-text="'Finding cover…'"></small>
-                <small class="warn" x-show="!editorDirty && groups.find(g=>g.volume===b.volume) && !groups.find(g=>g.volume===b.volume)?.cover.queued && !groups.find(g=>g.volume===b.volume)?.approved"
+                <small class="warn" x-show="!editorDirty && groups.find(g=>g.volume===b.volume) && !groups.find(g=>g.volume===b.volume)?.cover.queued && !groups.find(g=>g.volume===b.volume)?.approved && groups.find(g=>g.volume===b.volume)?.cover.status!=='Low resolution'"
                   x-text="groups.find(g=>g.volume===b.volume)?.cover.status || 'Cover missing'"></small>
               </span>
               <span aria-hidden="true">›</span>
@@ -209,3 +209,4 @@
     <p role="alert" class="warn" x-show="error" x-text="error"></p>
   </div>
 </section>
+

@@ -178,7 +178,7 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
         try:
             refs = await references(db, sid, series.title, p)
             author_tied = author_anchor and sources.author_matches(p.author, result.writers)
-            verified = p.official and (author_tied or anchored)
+            verified = p.official and (author_tied or anchored or p.run_confirmed)
             source_type = "Publisher/distributor paperback catalog" if p.official else "Community collected-edition table"
             b = Book(volume=volume, title=p.title, isbn=p.isbn, publisher=publisher,
                      published=p.published, publisher_cover=p.cover,

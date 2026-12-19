@@ -42,7 +42,7 @@ from pullbox.services.cover_cache_service import purge_series_cover_cache
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
-    from pullbox.providers.base import IssueMetadata, IssueSummary
+    from pullbox.providers.base import IssueMetadata, IssueSummary, SeriesSearchResult
     from pullbox.providers.metadata.comicvine import ComicVineProvider
     from pullbox.services.catalog.reader import CatalogReader
 
@@ -252,6 +252,18 @@ class MetadataService:
 
         await self.classify_and_link_series(session, series)
         return series
+
+    async def search_external_series(self, title: str) -> list[SeriesSearchResult]:
+        """Fetch a bounded live candidate set for an explicitly named TPB extra."""
+        try:
+            results, total = await self._provider.search_series_globally(
+                title, max_results=100, suppress_errors=False
+            )
+        except ComicVineError as exc:
+            raise _provider_error_from_comicvine(exc) from exc
+        if total > len(results) or len(results) >= 100:
+            raise ValueError("Too many Comic Vine matches; assign the exact issue ID in Boundaries")
+        return results
 
     async def get_series_metadata(
         self,

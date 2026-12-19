@@ -146,7 +146,7 @@ test("compact cards retain actionable cover, mapping, file and publication warni
     approved:false,published:false,status:"Awaiting publication",publicationReason:"Needs verification",
     blockers:["Mapping needs review"],missing_extras:"Annual",transfers:[{phase:"retired",manifest:"old"}]};
   assert.deepEqual(Array.from(warnings(g,{in_place:true,mode:"latest"})),[
-    "Mapping needs review","Missing extras: Annual","Low resolution","Needs verification",
+    "Mapping needs review","Missing extras: Annual","Needs verification",
     "Published · rebuild not yet applied",
   ]);
   assert.deepEqual(Array.from(warnings({cover:{status:"Existing cover manually approved"},approved:true,
@@ -551,4 +551,46 @@ test("Boundaries cover actions are accessible from the list toolbar and individu
   assert.match(editorTemplate,/@click="boundaryCoverAction\(\)"/);
   assert.match(editorTemplate,/@click="boundaryCoverAction\('approve'\)"/);
   assert.match(editorTemplate,/@click="boundaryCoverAction\('restore'\)"/);
+});
+
+test("low resolution alone never triggers a TPB warning but invalid covers still do",()=>{
+  const context=vm.createContext({});
+  vm.runInContext(source,context);
+  const warnings=context.tpbCardWarnings;
+  const group={cover:{status:"Low resolution",file:"cover.jpg"},approved:false,build:{}};
+  assert.deepEqual(Array.from(warnings(group,{})),[]);
+  for(const status of ["Cover missing","Wrong edition","Provider unavailable"])
+    assert.ok(warnings({...group,cover:{status}},{}).includes(status));
+  assert.ok(warnings({...group,blockers:["Annual missing"]},{}).includes("Annual missing"));
+});
+
+test("single annual search uses the external issue ID and retains a useful failure",async()=>{
+  const context=vm.createContext({confirm:()=>true});
+  vm.runInContext(source,context);
+  const calls=[];
+  const c=context.tpbShelf(42);
+  c.shelf.revision=3;
+  c.reload=async()=>{};
+  const annual={issue_id:92,series:"Series Annual",number:"1",review:true};
+  context.tpbRequest=async(path,method,body)=>{
+    calls.push([path,method,JSON.parse(JSON.stringify(body))]);
+    return {targets:[annual],notices:[]};
+  };
+  context.tpbApi=async(path,method)=>{
+    calls.push([path,method]);return {status:"no_results"};
+  };
+  await c.searchIssues({volume:5},[2]);
+  assert.deepEqual(calls,[
+    ["42/prepare-issues","POST",{volume:5,positions:[2],revision:3}],
+    ["issues/92/download","POST"],
+  ]);
+  assert.equal(c.manualTarget,annual);
+  assert.equal(c.toast.kind,"warning");
+  assert.match(c.toast.text,/Series Annual #1: No release matched/);
+  assert.equal(c.searchBusy,false);
+  context.tpbRequest=async()=>({targets:[],notices:["Annual: no exact match"]});
+  await c.searchIssues({volume:5},[2]);
+  assert.equal(c.toast.kind,"warning");
+  assert.match(c.toast.text,/no exact match/);
+  assert.equal(c.searchBusy,false);
 });

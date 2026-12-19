@@ -45,6 +45,87 @@ async def acquisition_blocker(db, issue_id: int, *titles: str) -> str | None:
 INDIVIDUAL_TYPES = {IssueType.ISSUE, IssueType.ANNUAL, IssueType.SPECIAL, IssueType.ONE_SHOT}
 
 
+async def resolve_named_external(db, sid, ref):
+    """Look up a missing, explicitly named related issue without guessing its ID."""
+    from pullbox.composition.services import build_metadata_service
+    from pullbox.core.issue_numbers import format_issue_number, normalize_issue_number_text
+    from pullbox.models.series import Series
+
+    from .maps import (
+        Ref, catalog, external_name_matches, external_name_parts, pending_match,
+        reference_indexes,
+    )
+
+    name = ref["series_name"]
+    number = ref["number"]
+    items = await catalog(db, sid, [Ref(**ref)])
+    cvs, numbers = reference_indexes(sid, items)
+    found = pending_match(ref, sid, cvs, numbers, items)
+    if found:
+        return await db.get(Issue, found["issue_id"])
+
+    local = [
+        series for series in (await db.scalars(select(Series))).all()
+        if series.id != sid and external_name_matches(name, series.title, series.year_start)
+    ]
+    if len(local) > 1:
+        raise ValueError("Multiple local series match; assign the exact issue ID in Boundaries")
+    if local and not local[0].comicvine_id:
+        raise ValueError("Matching local series has no Comic Vine ID; link it in Boundaries")
+
+    service = await build_metadata_service(db)
+    parent = await db.get(Series, sid)
+    if local:
+        series_cv = local[0].comicvine_id
+    else:
+        base, _ = external_name_parts(name)
+        if base in {"annual", "special", "one shot"}:
+            raise ValueError("Specify the full external series name in Boundaries")
+        candidates = {}
+        for query in dict.fromkeys((base, name)):
+            for result in await service.search_external_series(query):
+                if (external_name_matches(name, result.title, result.year_start)
+                        and (not parent or int(result.provider_id) != parent.comicvine_id)):
+                    candidates[int(result.provider_id)] = result
+        if len(candidates) != 1:
+            reason = "Multiple matching series" if candidates else "No exact series found"
+            raise ValueError(f"{reason} in Comic Vine; assign the exact issue ID in Boundaries")
+        series_cv = next(iter(candidates))
+
+    profile = await service.get_series_metadata(series_cv, use_catalog=False)
+    if (int(profile.provider_id) != series_cv
+            or not external_name_matches(name, profile.title, profile.year_start)
+            or (parent and series_cv == parent.comicvine_id)):
+        raise ValueError("Comic Vine did not confirm the external series identity")
+    series = await db.scalar(select(Series).where(Series.comicvine_id == series_cv))
+    if series is not None and (series.id == sid or not external_name_matches(
+        name, series.title, series.year_start
+    )):
+        raise ValueError("External series conflicts with the local catalogue; review Boundaries")
+
+    summaries = await service.get_issue_summaries_for_series(series_cv, use_catalog=False)
+    matching = [
+        summary for summary in summaries
+        if normalize_issue_number_text(summary.issue_number_text or format_issue_number(
+            summary.issue_number
+        )) == number and IssueType(summary.issue_type) in INDIVIDUAL_TYPES
+    ]
+    if len(matching) != 1:
+        raise ValueError("Exact individual issue not found or ambiguous in Comic Vine")
+    cv = int(matching[0].provider_id)
+    if series is None:
+        series = await service.upsert_series_metadata(db, series_cv, profile)
+        series.monitored = False
+    await service.upsert_issue_summaries(db, series, matching)
+    await db.flush()
+    issue = await db.scalar(select(Issue).where(Issue.comicvine_id == cv))
+    if (not issue or issue.series_id != series.id or issue.series_id == sid
+            or issue.issue_type not in INDIVIDUAL_TYPES
+            or issue.effective_issue_number_text != number):
+        raise ValueError("External issue identity conflicts with the local catalogue")
+    return issue
+
+
 async def resolve_pending(db, sid, ref):
     """Resolve exactly one missing mapped issue, never invent a provider ID.
 
@@ -57,15 +138,7 @@ async def resolve_pending(db, sid, ref):
     from .covers import norm
 
     if ref.get("series_name"):
-        from .maps import Ref, catalog, pending_match, reference_indexes, ref_label
-
-        items = await catalog(db, sid, [Ref(**ref)])
-        cvs, numbers = reference_indexes(sid, items)
-        found = pending_match(ref, sid, cvs, numbers, items)
-        if not found:
-            raise ValueError(f"{ref_label(ref)}: add the exact series to the catalogue or "
-                             "assign its Comic Vine issue ID in Boundaries")
-        return await db.get(Issue, found["issue_id"])
+        return await resolve_named_external(db, sid, ref)
 
     parent = await db.get(Series, sid)
     if not parent or not parent.comicvine_id:

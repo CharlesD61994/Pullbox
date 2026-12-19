@@ -11,7 +11,7 @@ import asyncio
 import json
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
@@ -20,7 +20,7 @@ import httpx
 
 
 HOSTS = {"en.wikipedia.org", "openlibrary.org", "prhcomics.com",
-         "www.penguinrandomhouseretail.com", "prhinternationalsales.com"}
+         "www.penguinrandomhouseretail.com", "prhinternationalsales.com", "www.dc.com", "dc.com"}
 MAX_PAGE = 5 * 1024 * 1024
 MAX_PRODUCTS = 24
 MAX_HINTS = 80
@@ -129,6 +129,7 @@ class Product:
     source: str
     official: bool = True
     author: str = ""
+    run_confirmed: bool = False
 
     @property
     def cover(self) -> str:
@@ -192,6 +193,89 @@ def publisher_match(a: str, b: str) -> bool:
     return bool(a and b and key(a) == key(b))
 
 
+def collected_lines(body: list[str]) -> list[str]:
+    # Preserve HTML paragraph boundaries and deduplicate responsive layouts.
+    lines_text = "\n".join(" ".join(line.split()) for line in
+                           " ".join(body).split("\n"))
+    matches = re.findall(r"\bCollects[ \t]+([^.!?\n]{1,700})(?=[.!?\n]|$)",
+                         lines_text, re.I)
+    return list(dict.fromkeys(" ".join(m.split()) for m in matches))
+
+
+def dc_product_url(series: str, year: int | None, product: Product) -> str | None:
+    # A deterministic URL is only a lookup hint. The page itself must confirm
+    # the series run, title, volume and paperback publication date.
+    if not year or not product.official or not publisher_match(product.publisher, "DC Comics"):
+        return None
+    slug = "-".join(norm(series).split())
+    title = "-".join(norm(product.title).split())
+    if not slug or not title:
+        return None
+    suffix = title if trade_title(series, product.title) else f"{slug}-vol-{product.volume}-{title}"
+    return f"https://www.dc.com/graphic-novels/{slug}-{year}/{suffix}"
+
+
+def parse_dc_contents(page: Page, series: str, year: int, product: Product,
+                      source: str) -> Product | None:
+    """Supplement an ISBN-verified DC paperback with the publisher's contents.
+
+    Never overwrite an existing distributor contents statement. Neither the
+    guessed URL nor a similar title independently proves the edition.
+    """
+    if product.content or product.segments or not dc_product_url(series, year, product):
+        return None
+    heading = next(((h, i) for h, i in page.heading_offsets
+                    if (parsed := trade_title(series, h))
+                    and parsed[0] == product.volume
+                    and norm(parsed[1]) == norm(product.title)), None)
+    if heading is None:
+        return None
+    body = page.parts[heading[1]:]
+    # Exclude recommendations from the page's evidence.
+    end = next((i for i, part in enumerate(body)
+                if norm(part) == "more from this series"), len(body))
+    body = body[:end]
+    header = " ".join(" ".join(body).split())
+    run = re.search(r"\bSeries:\s*(.+?)\s+(?:U\.S\. Price:|On Sale Date:|Page Count:)",
+                    header, re.I)
+    if not run or norm(run[1]) != norm(f"{series} {year}"):
+        return None
+    stamp = re.search(r"\bOn Sale Date:\s*(?:[A-Za-z]+,\s*)?"
+                      r"([A-Za-z]+\s+\d{1,2})(?:st|nd|rd|th)?,\s*(\d{4})",
+                      header, re.I)
+    if not stamp:
+        return None
+    matched_date = False
+    for fmt in ("%B %d, %Y", "%b %d, %Y"):
+        try:
+            matched_date = datetime.strptime(f"{stamp[1]}, {stamp[2]}", fmt).date() == product.published
+            break
+        except ValueError:
+            pass
+    if not matched_date:
+        return None
+    lines = collected_lines(body)
+    if len(lines) != 1:
+        return None
+    segments = parse_contents(series, lines[0])
+    if not segments or not any(norm(seg.series) == norm(series) for seg in segments):
+        return None
+    return replace(product, content=lines[0], segments=segments, run_confirmed=True,
+                   source=f"{product.source}; contents: {source}")
+
+
+def edition_key(product: Product):
+    return (product.isbn, product.volume, norm(product.title), norm(product.publisher),
+            product.published)
+
+
+def prefer_complete(products: list[Product]) -> list[Product]:
+    # A mirror with no description is not a contradictory issue list. Keep
+    # explicitly conflicting or partially parsed statements for manual review.
+    complete = {edition_key(p) for p in products if p.segments}
+    return [p for p in products if p.content or p.segments or edition_key(p) not in complete]
+
+
 def parse_product(page: Page, series: str, publisher: str, isbn: str,
                   source: str) -> Product | None:
     heading = next(((h, i) for h, i in page.heading_offsets if trade_title(series, h)), None)
@@ -232,11 +316,7 @@ def parse_product(page: Page, series: str, publisher: str, isbn: str,
     # Preserve structural boundaries (including <br>) when a solicitation
     # omits its final period. A flattened description would consume the
     # following author bio and make the explicit issue list unparseable.
-    lines_text = "\n".join(" ".join(line.split()) for line in
-                           " ".join(body).split("\n"))
-    matches = re.findall(r"\bCollects[ \t]+([^.!?\n]{1,700})(?=[.!?\n]|$)",
-                         lines_text, re.I)
-    lines = list(dict.fromkeys(" ".join(m.split()) for m in matches))
+    lines = collected_lines(body)
     # Related recommendations generally have no descriptive text. If they do, do
     # not silently select a possibly unrelated contents statement.
     if len(lines) != 1:
@@ -561,11 +641,13 @@ async def search(series: str, publisher: str, year: int | None,
         # Prioritize established editions and new related links over stale ISBNs.
         pending = list(dict.fromkeys(direct + [p.isbn for p in reversed(fallback)] + hints + known[2:] + loose_hints))[:MAX_HINTS]
         visited: set[str] = set()
+        dc_checked: set[tuple] = set()
         while pending and len(visited) < MAX_PRODUCTS and time.monotonic() < deadline:
             code = pending.pop(0)
             if code in visited:
                 continue
             visited.add(code)
+            first_product = len(products)
             for host in ("prhcomics.com", "www.penguinrandomhouseretail.com", "prhinternationalsales.com"):
                 if host == "prhinternationalsales.com" and any(p.isbn == code and p.segments for p in products):
                     continue
@@ -603,6 +685,28 @@ async def search(series: str, publisher: str, year: int | None,
                     # outage. A real 403/429 or connection error remains visible.
                     if not (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404):
                         notices.append(f"{host}: {reason[:100]}")
+            # Check the original publisher for incomplete distributor
+            # descriptions while this ISBN is still in scope, within the same
+            # deadline and throttled allowlist as the other catalogs.
+            candidates = prefer_complete(products[first_product:])
+            for product in tuple(candidates):
+                if product.content or product.segments or not year:
+                    continue
+                key = edition_key(product)
+                url = dc_product_url(series, year, product)
+                if not url or key in dc_checked or time.monotonic() >= deadline:
+                    continue
+                dc_checked.add(key)
+                try:
+                    supplement = parse_dc_contents(Page(await read(client, url)),
+                                                   series, year, product, url)
+                    if supplement:
+                        candidates = [p for p in candidates if edition_key(p) != key or p.content or p.segments]
+                        candidates.append(supplement)
+                except (ValueError, httpx.HTTPError, KeyError, TypeError) as exc:
+                    if not (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404):
+                        notices.append("DC publisher contents unavailable")
+            products[first_product:] = candidates
         if pending:
             notices.append("Catalog search limit reached; additional editions may require review")
         if not hints and not direct and not loose_hints:

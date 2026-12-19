@@ -2449,3 +2449,128 @@ async def test_discovered_annual_is_retained_until_exact_catalogue_match(library
         await db.commit()
         data = await shelf(1, None, db)
         assert data["details"][3]["eligible"]
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_prepare_named_annual_from_live_catalogue(library, monkeypatch, ambiguous):
+    from pullbox.api.v1.tpb import SearchSelection, prepare_issues
+    from pullbox.providers.base import IssueSummary, SeriesMetadata, SeriesSearchResult
+    from pullbox.services.metadata_service import MetadataService
+
+    factory, settings = library
+    candidates = [
+        SeriesSearchResult("501", "Series 1 Annual", 2025, None, 1, None, None, None),
+        SeriesSearchResult("502", "Series 1 Annual", 2026, None, 1, None, None, None),
+        SeriesSearchResult("503", "Series 1", 2026, None, 1, None, None, None),
+    ]
+    if ambiguous:
+        candidates.append(
+            SeriesSearchResult("504", "Series 1 Annual", 2026, None, 1, None, None, None)
+        )
+
+    class Provider:
+        async def search_series_globally(self, title, **kwargs):
+            assert "annual" in title.lower()
+            assert kwargs["suppress_errors"] is False
+            return candidates, len(candidates)
+
+        async def get_series(self, cv):
+            assert cv == "502"
+            return SeriesMetadata(cv, "Series 1 Annual", None, 2026, None, None,
+                                  None, None, None, 1, None)
+
+        async def get_issues_for_series(self, cv):
+            assert cv == "502"
+            return [IssueSummary("702", 1.0, "Annual", "2026-01-01", None, "annual", "1")]
+
+    async def build(_db):
+        return MetadataService(Provider(), settings.data_dir / "covers")
+
+    monkeypatch.setattr("pullbox.composition.services.build_metadata_service", build)
+    async with factory() as db:
+        b = Book(volume=3, title="Season", issues=[
+            {"comicvine_id": 101}, {"series_name": "Series 1 2026 Annual", "number": "1"},
+        ])
+        await save(db, settings, b)
+        result = await prepare_issues(
+            1, SearchSelection(revision=1, volume=3, positions=[1]), None, db, REQUEST
+        )
+        plan = await db.get(TPBPlan, 1)
+        if ambiguous:
+            assert not result["targets"]
+            assert "Multiple matching series" in result["notices"][0]
+            assert plan.books[0]["issues"][1]["issue_id"] is None
+        else:
+            assert not result["notices"], result["notices"]
+            target, = result["targets"]
+            assert target["review"] and target["number"] == "1" and target["issue_id"] != 1
+            issue = await db.get(Issue, target["issue_id"])
+            assert issue.comicvine_id == 702 and issue.issue_type == IssueType.ANNUAL
+            series = await db.get(Series, issue.series_id)
+            assert series.comicvine_id == 502 and not series.monitored
+            assert plan.books[0]["issues"][1]["issue_id"] == issue.id
+            assert plan.books[0]["issues"][0]["issue_id"] == 1
+
+
+async def test_discovery_dc_fallback_for_incomplete_superman_catalog(monkeypatch):
+    """The ISBN and paperback are verified by PRH; DC supplies the missing issues."""
+    import json
+    from pullbox.services.tpb import discovery_sources as src
+
+    isbn = "9781799501817"
+    title = "Superman Vol. 4: Rise of the Superwoman"
+    prh_url = f"https://prhcomics.com/book/?isbn={isbn}"
+    dc_url = "https://www.dc.com/graphic-novels/superman-2023/superman-vol-4-rise-of-the-superwoman"
+    prh = f"""<h1>{title}</h1><div>Author Joshua Williamson</div>
+        <div>Illustrated by Dan Mora</div><div>Paperback $19.99 DC Comics</div>
+        <div>On sale May 27, 2025 | 192 Pages | {isbn}</div>
+        <p>A synopsis without any explicit issue numbers.</p>"""
+    dc = f"""<h1>{title.upper()}</h1><p>Collects Superman #19-24 and Superwoman Special #1.</p>
+        <h3>SPECS</h3><div>Series:</div><div>SUPERMAN 2023</div>
+        <div>U.S. Price:</div><div>19.99</div>
+        <div>On Sale Date:</div><div>Tuesday, May 27th, 2025</div>
+        <div>Page Count:</div><div>179</div>
+        <h2>MORE FROM THIS SERIES</h2><p>Collects Superman #101-150.</p>"""
+
+    candidate = src.parse_product(src.Page(prh), "Superman", "DC Comics", isbn, prh_url)
+    assert candidate and not candidate.content and not candidate.segments
+    assert src.dc_product_url("Superman", 2023, candidate) == dc_url
+    verified = src.parse_dc_contents(src.Page(dc), "Superman", 2023, candidate, dc_url)
+    assert verified and verified.run_confirmed and verified.official
+    assert verified.segments == (src.Segment("Superman", tuple(range(19, 25))),
+                                 src.Segment("Superwoman Special", (1,)))
+    assert prh_url in verified.source and dc_url in verified.source
+    for wrong_html in [dc.replace("SUPERMAN 2023", "SUPERMAN 2016"),
+                       dc.replace("27th", "20th"),
+                       dc.replace("RISE OF THE SUPERWOMAN", "OTHER TITLE"),
+                       dc.replace("and Superwoman Special #1", "and bonus material")]:
+        assert src.parse_dc_contents(src.Page(wrong_html), "Superman", 2023,
+                                     candidate, dc_url) is None
+
+    calls = []
+    async def read(_client, url):
+        calls.append(url)
+        if "en.wikipedia.org" in url:
+            raise ValueError("Unavailable")
+        if "openlibrary.org" in url:
+            return json.dumps({"docs": []})
+        if url == "https://prhcomics.com/":
+            return ""
+        if url.startswith("https://prhcomics.com/?"):
+            return f"<a href='/book/?isbn={isbn}'>{title}</a>"
+        if url == dc_url:
+            return dc
+        if url.endswith("isbn=" + isbn):
+            return prh
+        raise AssertionError(url)
+
+    monkeypatch.setattr(src, "read", read)
+    result = await src.search("Superman", "DC Comics", 2023, [], ("Joshua Williamson",))
+    product, = result.products
+    assert product == verified
+    assert calls.count(dc_url) == 1
+    assert src.prefer_complete([candidate, verified]) == [verified]
+    # An explicit but partial statement must still reach the conflict review.
+    from dataclasses import replace
+    partial = replace(candidate, content="material from Superman #19")
+    assert src.prefer_complete([partial, verified]) == [partial, verified]

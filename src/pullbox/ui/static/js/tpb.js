@@ -130,7 +130,8 @@ function tpbIssueRange(rows, sid) {
 function tpbCardWarnings(g, data) {
   const notes = [...(g.blockers || [])];
   if (g.missing_extras) notes.push("Missing extras: " + g.missing_extras);
-  if (!g.cover.queued && !g.approved) notes.push(g.cover.status || "Cover missing");
+  if (!g.cover.queued && !g.approved && g.cover.status !== "Low resolution")
+    notes.push(g.cover.status || "Cover missing");
   if (g.build.error) notes.push(g.build.status || "Assembly failed");
   if (g.build.file && !g.published && !tpbInPlace(data) && !g.build.error && !g.build.queued && g.progress == null)
     notes.push("Local CBZ only · original issues retained");
@@ -439,25 +440,32 @@ function tpbShelf(sid) {
     },
     async searchIssues(g, positions=null) {
       if (this.searchBusy || g.published) return;
-      this.searchBusy=true; this.reportNotice("Preparing missing issues…","progress"); this.manualTarget=null;
+      this.searchBusy=true; this.error=""; this.manualTarget=null;
+      this.reportNotice("Preparing missing issues…","progress");
       try {
         const data = await tpbRequest(sid+"/prepare-issues","POST",
           {volume:g.volume,positions,revision:this.shelf.revision});
         const reports=[...data.notices];
+        let warning=reports.length>0 || !data.targets.length;
         for (const target of data.targets) {
           const label=target.series+" #"+target.number+(target.title ? " · "+target.title : "");
           if (target.review && !confirm("Catalogue match: "+label+". Search this individual issue?")) {
-            reports.push(label+": catalogue match not confirmed"); continue;
+            reports.push(label+": catalogue match not confirmed"); warning=true; continue;
           }
           this.reportNotice("Searching "+label+"…","progress");
           try {
             const result=await tpbApi("issues/"+target.issue_id+"/download","POST");
-            reports.push(label+": "+(result.message || result.status));
+            const messages={no_results:"No release matched", no_clients:"No search providers configured",
+              source_unavailable:"Matching release could not be queued"};
+            reports.push(label+": "+(result.message || result.error || messages[result.status] || result.status)
+              +(result.notices?.length ? " · "+result.notices.join(" · ") : ""));
+            if (!["downloading","queued","retry_pending","already_downloading","already_owned"].includes(result.status))
+              warning=true;
             if (["no_results","source_unavailable","no_clients"].includes(result.status))
               this.manualTarget=target;
-          } catch(e) { reports.push(label+": "+e.message); }
+          } catch(e) { reports.push(label+": "+e.message); warning=true; this.manualTarget=target; }
         }
-        this.reportNotice(reports.join(" · ") || "No eligible missing issues.",this.manualTarget ? "warning" : "info");
+        this.reportNotice(reports.join(" · ") || "No eligible missing issues.",warning ? "warning" : "info");
         this.selected=[]; this.pendingSelected=[];
         await this.reload();
       } catch(e) { this.reportNotice(e.message,"warning"); }
@@ -472,11 +480,17 @@ function tpbShelf(sid) {
             this.pendingSelected.includes(r.pending_key)) ? [i] : [])
       })).filter(g=>g.positions.length);
       const reports=[];
+      let warning=false, manualTarget=null;
       for (const selection of selections) {
         const g=this.groups.find(item=>item.volume===selection.volume);
-        if (g) { await this.searchIssues(g,selection.positions); reports.push(this.notice); }
+        if (g) {
+          await this.searchIssues(g,selection.positions); reports.push(this.notice);
+          warning ||= this.noticeKind==="warning";
+          manualTarget=this.manualTarget || manualTarget;
+        }
       }
-      this.reportNotice(reports.join(" · ") || "Select missing issues in a TPB.", "info");
+      this.manualTarget=manualTarget;
+      this.reportNotice(reports.join(" · ") || "Select missing issues in a TPB.", warning ? "warning" : "info");
     },
     async execute(action,g=null,url="") {
       if (action === "approve" && !confirm("Approve this artwork for this edition? The existing local TPB may be rebuilt.")) return;
