@@ -467,3 +467,88 @@ test("named external issues retain the series label and manual assignment retain
   assert.equal(c.editorDirty,true);
   c.destroy();
 });
+
+test("Boundaries batch cover search queues missing saved covers without navigating or editing", async()=>{
+  const t=detailNavigation(),c=t.component;
+  const calls=[];
+  t.context.tpbRequest=async(path,method,data)=>{
+    calls.push({path,method,...data});return {queued:2};
+  };
+  c.shelf.batch=true;
+  c.edit();
+  const baseline=JSON.stringify(c.draft);
+  assert.equal(c.editorBatchCoverDisabled,false);
+  c.editorMenu=true;
+  await c.findBoundaryCovers();
+  assert.deepEqual(calls,[{path:"42/actions",method:"POST",action:"find",revision:7,volume:null,url:"",file:""}]);
+  assert.equal(c.editorMenu,false);
+  assert.equal(t.location.hash,"#tpb-boundaries");
+  assert.equal(c.editorPanel,"list");
+  assert.equal(JSON.stringify(c.draft),baseline);
+  c.groups[0].cover.queued=true;
+  assert.equal(c.editorBatchCoverDisabled,true);
+  await c.findBoundaryCovers();
+  assert.equal(calls.length,1);
+  c.groups[0].cover.queued=false;
+  c.openBook(0);c.book.title="Edited";c.doneBook();
+  await c.findBoundaryCovers();
+  assert.equal(calls.length,1);
+  assert.equal(c.editorDirty,true);
+  c.discardEditorDraft();
+  c.groups.forEach(g=>{g.cover.file="cover.jpg";g.isbn="9781799505556";});
+  assert.equal(c.editorMissingCovers,0);
+  assert.equal(c.editorBatchCoverDisabled,true);
+  c.shelf.batch=false;
+  c.groups[0].cover.file="";
+  assert.equal(c.editorBatchCoverDisabled,true);
+  c.destroy();
+});
+
+test("Boundaries individual cover actions use the saved edition and preserve an unsaved issue order",async()=>{
+  const t=detailNavigation(),c=t.component;
+  const calls=[];
+  t.context.tpbRequest=async(path,method,data)=>{
+    calls.push({path,method,...data});return {queued:1};
+  };
+  c.shelf.books[1].isbn="9781799505556";
+  c.edit();c.openBook(1);
+  c.book.issues.push({issue_id:12});
+  assert.equal(c.editorDirty,true);
+  assert.equal(c.editorBookCoverDisabled,false);
+  const draft=JSON.stringify(c.draft);
+  await c.boundaryCoverAction();
+  assert.deepEqual(calls,[{path:"42/actions",method:"POST",action:"find",revision:7,volume:2,url:"",file:""}]);
+  assert.equal(t.location.hash,"#tpb-boundaries");
+  assert.equal(c.editorPanel,"book");
+  assert.equal(JSON.stringify(c.draft),draft);
+  c.groups[1].cover.queued=true;
+  await c.boundaryCoverAction();
+  assert.equal(calls.length,1);
+  c.groups[1].cover.queued=false;
+  c.groups[1].cover.file="preview.jpg";
+  await c.boundaryCoverAction("approve");
+  assert.equal(calls[1].action,"approve");
+  assert.equal(calls[1].volume,2);
+  assert.equal(calls[1].file,"preview.jpg");
+  await c.boundaryCoverAction("restore");
+  assert.equal(calls.length,2);
+  c.groups[1].can_restore=true;
+  await c.boundaryCoverAction("restore");
+  assert.equal(calls[2].action,"restore");
+  c.book.isbn="9781799508410";
+  assert.equal(c.editorBookCoverDisabled,true);
+  await c.boundaryCoverAction();
+  assert.equal(calls.length,3);
+  c.doneBook();c.addBook();
+  assert.equal(c.editorCoverGroup,null);
+  await c.boundaryCoverAction();
+  assert.equal(calls.length,3);
+  c.destroy();
+});
+
+test("Boundaries cover actions are accessible from the list toolbar and individual book panel",()=>{
+  assert.match(editorTemplate,/@click="findBoundaryCovers\(\)"/);
+  assert.match(editorTemplate,/@click="boundaryCoverAction\(\)"/);
+  assert.match(editorTemplate,/@click="boundaryCoverAction\('approve'\)"/);
+  assert.match(editorTemplate,/@click="boundaryCoverAction\('restore'\)"/);
+});

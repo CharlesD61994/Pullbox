@@ -12,6 +12,13 @@
       </div>
     </div>
     <small x-show="editorDirty" class="warn">Unsaved changes</small>
+    <div class="tp-feedback-line" role="status" x-show="editorPage==='boundaries' && editorCoverSearching">
+      <span class="tp-spinner" aria-hidden="true"></span><span x-text="'Finding covers · '+editorCoverSearching+' TPB(s)'"></span>
+    </div>
+    <div class="tp-feedback-line" :class="{ok:toast?.kind==='success',warn:toast?.kind==='warning'}" role="status" x-show="editorPage==='boundaries' && toast && !error">
+      <span class="tp-toast-message" x-text="toast?.text"></span>
+      <button type="button" class="tp-text-button" @click="dismissToast()" aria-label="Dismiss notification">×</button>
+    </div>
     <p role="status" class="ok" x-show="editorSaved && !editorDirty" x-text="editorSaved"></p>
   </header>
 
@@ -30,8 +37,9 @@
         <div class="tp-editor-toolbar">
           <button type="button" :disabled="editorLocked || editorDirty" @click="discoverFromBoundaries()" x-text="discoveryRunning ? 'Discovering TPBs…' : 'Discover TPBs now'"></button>
           <button type="button" class="tp-main" :disabled="editorLocked" @click="preview()">Preview changes</button>
+          <button type="button" x-show="shelf.batch && draft.length" :disabled="editorBatchCoverDisabled" @click="findBoundaryCovers()" x-text="!editorMissingCovers && !editorDirty ? 'Covers complete' : 'Find missing covers'"></button>
         </div>
-        <small x-show="editorDirty && !editorStale">Save or discard your draft before discovering more TPBs.</small>
+        <small x-show="editorDirty && !editorStale">Save or discard your draft before discovering TPBs or searching for covers in bulk.</small>
         <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length" class="tp-editor-discovery">
           <p role="status" :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
           <details x-show="shelf.discovery?.notices?.length">
@@ -57,6 +65,9 @@
               <span class="tp-editor-book-text">
                 <strong x-text="'TPB '+b.volume+' · '+(b.title || 'Untitled')"></strong>
                 <small><span x-text="draftRange(b)"></span><span x-show="b.confidence" x-text="' · '+b.confidence"></span></small>
+                <small x-show="!editorDirty && groups.find(g=>g.volume===b.volume)?.cover.queued" x-text="'Finding cover…'"></small>
+                <small class="warn" x-show="!editorDirty && groups.find(g=>g.volume===b.volume) && !groups.find(g=>g.volume===b.volume)?.cover.queued && !groups.find(g=>g.volume===b.volume)?.approved"
+                  x-text="groups.find(g=>g.volume===b.volume)?.cover.status || 'Cover missing'"></small>
               </span>
               <span aria-hidden="true">›</span>
             </button>
@@ -81,6 +92,21 @@
     <template x-if="editorPage==='boundaries' && !review && editorPanel==='book' && book">
       <div class="tp-stack">
         <button type="button" class="tp-detail-back-button" @click="doneBook()">← All TPBs</button>
+        <div class="tp-editor-cover">
+          <div class="tp-editor-cover-art">
+            <template x-if="editorCoverGroup?.cover.file">
+              <img :src="media(editorCoverGroup,'cover')" alt="TPB cover" loading="lazy">
+            </template>
+            <span x-show="!editorCoverGroup?.cover.file" aria-hidden="true">▤</span>
+          </div>
+          <div class="tp-editor-cover-info">
+            <strong>Official cover</strong>
+            <small role="status" x-text="editorCoverGroup ? (editorCoverGroup.cover.queued ? 'Finding cover…' : [editorCoverGroup.cover.status || 'Cover missing',editorCoverGroup.cover.dimensions].filter(Boolean).join(' · ')) : 'Save this edition before searching for its cover.'"></small>
+            <button type="button" :disabled="editorBookCoverDisabled" @click="boundaryCoverAction()">Find official cover</button>
+            <button type="button" x-show="editorCoverGroup?.cover.file && !editorCoverGroup?.approved" :disabled="editorBookCoverDisabled" @click="boundaryCoverAction('approve')">Keep and approve cover</button>
+            <button type="button" x-show="editorCoverGroup?.can_restore" :disabled="editorBookCoverDisabled" @click="boundaryCoverAction('restore')">Restore previous cover</button>
+          </div>
+        </div>
         <fieldset class="tp-editor-fields tp-stack" :disabled="editorLocked">
             <div class="tp-pair">
               <label>Volume<input type="number" min="1" x-model.number="draft[index].volume"></label>

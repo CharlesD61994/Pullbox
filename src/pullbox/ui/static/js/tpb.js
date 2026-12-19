@@ -492,7 +492,9 @@ function tpbShelf(sid) {
         const resp = await tpbRequest(sid + "/actions","POST",{action,revision:this.shelf.revision,
           volume:g?.volume || null,url,file:g?.cover.file || ""});
         this.reportNotice(action === "approve" ? "Cover approved." :
-          action === "assemble" && g ? "TPB " + g.volume + " queued for assembly." : resp.queued + " queued","success");
+          action === "assemble" && g ? "TPB " + g.volume + " queued for assembly." :
+          action === "find" ? (g ? "Cover search queued for TPB " + g.volume + "." : "Cover search queued for " + resp.queued + " TPB(s).") :
+          action === "restore" ? "Previous cover restored." : resp.queued + " queued","success");
         await this.reload();
         // Keep the dedicated page open after approval or restoring a cover.
       } catch(e) { this.error=e.message; this.reportNotice(e.message,"warning"); }
@@ -635,6 +637,45 @@ function tpbShelf(sid) {
     async discoverFromBoundaries() {
       if (this.editorPage !== "boundaries" || this.editorLocked || this.editorDirty || this.review) return;
       this.error=""; this.editorSaved=""; await this.discoverTPBs();
+    },
+    get editorCoverGroup() {
+      // Cover jobs belong to the saved edition, never to an unsaved ISBN/title
+      // or to a different TPB that happens to have the same draft volume number.
+      const b = this.book;
+      if (!b) return null;
+      const saved = this.shelf.books.find(item => item.volume === b.volume);
+      const editionFields = ["volume","title","isbn","collection_cv","publisher","published",
+        "language","edition","publisher_cover"];
+      if (!saved || editionFields.some(k => String(saved[k] ?? "") !== String(b[k] ?? ""))) return null;
+      return this.groups.find(g => g.volume === saved.volume) || null;
+    },
+    get editorCoverSearching() {
+      return this.groups.filter(g => g.cover.queued).length;
+    },
+    get editorMissingCovers() {
+      // Same eligibility as the existing batch find endpoint.
+      return this.groups.filter(g => !g.cover.file || !(g.isbn || g.isbn_info?.isbn)).length;
+    },
+    get editorBatchCoverDisabled() {
+      return !!(this.editorLocked || this.editorDirty || this.review || this.actionBusy ||
+        !this.shelf.batch || this.editorCoverSearching || !this.editorMissingCovers);
+    },
+    get editorBookCoverDisabled() {
+      return !!(this.editorLocked || this.review || this.actionBusy ||
+        !this.editorCoverGroup || this.editorCoverGroup?.cover.queued);
+    },
+    async findBoundaryCovers() {
+      if (this.editorPage !== "boundaries" || this.editorPanel !== "list" || this.editorBatchCoverDisabled) return;
+      this.editorMenu=false;
+      await this.execute("find");
+    },
+    async boundaryCoverAction(action="find") {
+      if (this.editorPage !== "boundaries" || this.editorPanel !== "book" ||
+          this.editorBookCoverDisabled || !["find","approve","restore"].includes(action)) return;
+      const g = this.editorCoverGroup;
+      if (action === "approve" && (!g.cover.file || g.approved)) return;
+      if (action === "restore" && !g.can_restore) return;
+      await this.execute(action,g);
     },
     addBook() {
       if (this.editorLocked || this.editorPage !== "boundaries") return;
