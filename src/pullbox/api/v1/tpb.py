@@ -15,11 +15,13 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from pullbox.api.deps import DbSession, InteractiveOperatorUser, Settings
 from pullbox.models.series import Series, SeriesType
+from pullbox.models.publisher import Publisher
 from pullbox.models.tpb import TPBPlan, TPBState
 from pullbox.services.tpb import covers, discovery, komga_metadata
 from pullbox.services.tpb.archive import safe
 from pullbox.services.tpb.covers import VERIFIED
 from pullbox.services.tpb.maps import (
+    Book,
     Draft,
     Preferences,
     Ref,
@@ -37,6 +39,7 @@ from pullbox.services.tpb.maps import (
     preferences,
     put,
     reconcile_map,
+    reading_order,
     ref_label,
     resolve,
     slot,
@@ -208,7 +211,11 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         return {"enabled": False}
     plan = await series_plan(db, sid)
     discovery_report = await state(db, discovery.key(sid))
-    proposed_refs = [Ref(**r) for entry in discovery_report.get("proposals", []) for r in entry["book"]["issues"]]
+    proposed_refs = [
+        Ref(**r) for entry in discovery_report.get("proposals", [])
+        if not discovery.rejected_candidate(entry["book"], discovery_report)
+        for r in entry["book"]["issues"]
+    ]
     if proposed_refs:
         items = await catalog(db, sid, [Ref(**r) for b in plan.books for r in b["issues"]] + proposed_refs)
     else:
@@ -284,6 +291,103 @@ async def discover_boundaries(
     return result
 
 
+class RejectProposal(Strict):
+    revision: int
+    proposal_id: str
+
+
+@router.post("/{sid}/discovery/reject")
+async def reject_discovery_proposal(
+    sid: int, body: RejectProposal, _user: InteractiveOperatorUser, db: DbSession, request: Request
+) -> dict[str, Any]:
+    await enabled(db)
+    plan = await series_plan(db, sid)
+    report = await state(db, discovery.key(sid))
+    if body.revision != plan.revision or report.get("phase") in {"queued", "running"}:
+        raise HTTPException(409, "Discovery changed. Reload before reviewing.")
+    entry = next(
+        (p for p in report.get("proposals", []) if discovery.proposal_id(p["book"]) == body.proposal_id),
+        None,
+    )
+    if not entry:
+        raise HTTPException(404, "Suggestion no longer available.")
+    book = entry["book"]
+    rejected = set(report.get("rejected", []))
+    rejected.add(body.proposal_id)
+    # Rejecting an unrelated edition is durable. Keeping an existing book
+    # dismisses only the proposed replacement contents, not the edition itself.
+    if not any(slot(b) == slot(book) for b in plan.books) and book.get("isbn"):
+        rejected.add("isbn:" + book["isbn"])
+    await put(db, discovery.key(sid), {**report, "rejected": sorted(rejected)})
+    await commit(db, request)
+    return {"rejected": True}
+
+
+class ISBNLookup(Strict):
+    isbn: str
+
+
+@router.post("/{sid}/boundaries/isbn")
+async def lookup_boundary_isbn(
+    sid: int, body: ISBNLookup, _user: InteractiveOperatorUser, db: DbSession, settings: Settings
+) -> dict[str, Any]:
+    """Read-only, exact-ISBN lookup for a manual boundary draft."""
+    from pullbox.services.tpb import catalog_scan, discovery_sources as src
+    from pullbox.services.tpb.series_identity import is_parent, split_title
+
+    await enabled(db)
+    series = await db.get(Series, sid)
+    if not series or series.series_type != SeriesType.STANDARD:
+        raise HTTPException(404, "Standard series not found.")
+    try:
+        code = Book(title="ISBN lookup", isbn=body.isbn).isbn
+        if not code:
+            raise ValueError("Enter an ISBN.")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    publisher = await db.scalar(select(Publisher.name).where(Publisher.id == series.publisher_id))
+    if not publisher:
+        raise HTTPException(422, "Set the series publisher before looking up an ISBN.")
+    title, year = series.title, series.year_start or split_title(series.title).year
+    # Do not keep a database read transaction open during the catalogue calls.
+    await db.rollback()
+    products, diagnostics = await catalog_scan.lookup_isbn(title, publisher, year, code)
+    series = await db.get(Series, sid)
+    if not series or series.title != title or (series.year_start or split_title(series.title).year) != year:
+        raise HTTPException(409, "Series changed during lookup.")
+    plan = await series_plan(db, sid)
+    options = []
+    for product in products:
+        if any(
+            src.primary_segment(title, seg.series) and year and split_title(seg.series).year
+            and split_title(seg.series).year != year for seg in product.segments
+        ) or (year and product.published.year < year):
+            diagnostics.append("ISBN belongs to a different series run.")
+            continue
+        try:
+            refs = await discovery.references(db, sid, title, product)
+            items = await catalog(db, sid, refs, data_dir=settings.data_dir)
+            confirmed = product.run_confirmed or any(
+                is_parent(seg.series, series) and year and split_title(seg.series).year == year
+                for seg in product.segments
+            )
+            book = resolve(Draft(books=[Book(
+                volume=product.volume, title=product.title, isbn=code, publisher=publisher,
+                published=product.published, publisher_cover=product.cover,
+                confidence="estimated", evidence=f"ISBN lookup: {product.source}; contents: {product.content}",
+                issues=refs,
+            )]), sid, items)[0]
+            others = [b for b in plan.books if b.get("isbn") != code]
+            options.append({
+                "book": book, "run_confirmed": bool(confirmed),
+                "position": 1 + sum(reading_order(b, sid, items) < reading_order(book, sid, items) for b in others),
+                "conflicts": discovery.overlap_details(book, others),
+            })
+        except (ValueError, TypeError) as exc:
+            diagnostics.append(str(exc)[:180])
+    return {"isbn": code, "options": options, "diagnostics": list(dict.fromkeys(diagnostics))[:12]}
+
+
 @router.post("/{sid}/boundaries")
 async def boundaries(
     sid: int,
@@ -310,7 +414,7 @@ async def boundaries(
                 covers.allowed(b["publisher_cover"])
     except (ValueError, httpx.InvalidURL) as exc:
         raise HTTPException(422, str(exc)) from exc
-    token = digest([sid, body.revision, body.mode, books])
+    token = digest([sid, body.revision, body.mode, books, *body.reviewed_proposals])
     if not body.token:
         return dict(books=books, token=token, items=items)
     if token != body.token:
@@ -327,6 +431,21 @@ async def boundaries(
             raise HTTPException(409, "Restore the transferred TPB before changing its boundaries.")
     if plan.books != books:
         await discovery.remember_boundaries(db, sid, list(plan.books), books)
+    if body.reviewed_proposals:
+        report = await state(db, discovery.key(sid))
+        rejected = set(report.get("rejected", []))
+        for entry in report.get("proposals", []):
+            proposed = entry["book"]
+            decision = discovery.proposal_id(proposed)
+            if decision not in body.reviewed_proposals:
+                continue
+            saved = next((b for b in books if slot(b) == slot(proposed)), None)
+            if saved and not discovery.compatible_existing(saved, proposed):
+                # The user explicitly reviewed and edited these contents.
+                # Dismiss only this version, never suppress a whole ISBN.
+                rejected.add(decision)
+        if rejected != set(report.get("rejected", [])):
+            await put(db, discovery.key(sid), {**report, "rejected": sorted(rejected)})
     plan.books = books
     plan.mode = body.mode
     db.add(plan)

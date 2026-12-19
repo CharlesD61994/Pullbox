@@ -328,7 +328,7 @@ test("boundaries has one direct discovery action, a single JSON entry and indepe
   assert.match(editorTemplate,/editorPanel==='list'/);
   assert.match(editorTemplate,/@click="discoverFromBoundaries\(\)"[^>]*Discover TPBs now/);
   assert.match(editorTemplate,/@click="preview\(\)">Preview changes/);
-  assert.match(editorTemplate,/@click="showEditorJSON\(\)">Import \/ export series JSON/);
+  assert.match(editorTemplate,/@click="showEditorJSON\(\)">Import \/ export JSON/);
   assert.match(editorTemplate,/editorPage==='publication' && !review/);
   for (const handler of ["addBook()","removeBook()","addRef({issue_id:+issueLocal})","addRef({comicvine_id:issueCV})",
     "move(i,i-1)","move(i,i+1)","importJSON()","exportJSON()","saveMap()","doneBook()"])
@@ -609,12 +609,15 @@ test("suggested corrections stage a draft without saving existing books", () => 
   c.editorPage="boundaries"; c.editorPanel="list";
   c.editorScrollTop=()=>{};
   c.resetEditorDraft();
-  c.stageDiscoveryCorrections();
-  assert.equal(c.draft.length,2);
+  c.stageDiscoveryProposal(c.shelf.discovery.proposals[0]);
+  assert.equal(c.draft.length,1);
   assert.equal(c.draft[0].issues[0].number,"16");
   assert.equal(c.draft[0].publisher_cover,"old-cover");
   assert.equal(c.shelf.books[0].issues[0].number,"19");
   assert.equal(c.editorDirty,true);
+  c.stageDiscoveryProposal(c.shelf.discovery.proposals[1]);
+  assert.equal(c.draft.length,2);
+  assert.equal(c.draft[1].confidence,"manual");
 });
 
 test("suggested corrections detect residual overlaps before save", () => {
@@ -675,4 +678,31 @@ test("standalone collections use persistent IDs for navigation, editing and acti
   await c.execute("find",second);
   assert.equal(calls[1].volume,key);
   c.destroy();
+});
+
+test("manual ISBN contents insert between books without renumbering", () => {
+  const context=vm.createContext({});
+  vm.runInContext(source,context);
+  const c=context.tpbShelf(42);
+  const before={volume:2,title:"Before",issues:[{series_id:42,number:"6"}]};
+  const after={volume:3,title:"After",issues:[{series_id:42,number:"16"}]};
+  c.shelf={revision:7,books:[before,after],items:{}};
+  c.editorPage="boundaries"; c.editorScrollTop=()=>{};
+  c.resetEditorDraft();
+  c.addBook(); c.book.isbn="9781779527561";
+  c.isbnLookup={isbn:c.book.isbn,options:[]};
+  c.useISBNContents({book:{volume:null,book_id:1234567,title:"Event",isbn:c.book.isbn,
+    issues:[{series_id:99,number:"1064"},{series_id:42,number:"13"}],evidence:"ISBN source"}});
+  assert.deepEqual(Array.from(c.draft,b=>b.title),["Before","Event","After"]);
+  assert.deepEqual(Array.from(c.draft,b=>b.volume),[2,null,3]);
+  c.moveBook(1,0);
+  assert.deepEqual(Array.from(c.draft,b=>b.title),["Event","Before","After"]);
+  assert.equal(c.draft[0].book_id,1234567);
+  assert.equal(c.shelf.books.length,2);
+});
+
+test("ISBN, file import and mobile order controls are direct editor actions",()=>{
+  for(const action of ["findBoundaryISBN()","useISBNContents(option)","loadJSONFile($event)",
+      "moveBook(i,i-1)","moveBook(i,i+1)","rejectDiscoveryProposal(proposal)"])
+    assert.ok(editorTemplate.includes(action),action);
 });

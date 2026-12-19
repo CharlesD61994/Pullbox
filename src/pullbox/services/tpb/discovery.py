@@ -43,7 +43,6 @@ from .maps import (
     stable_id,
     state,
 )
-from .scan_guard import active_transfers
 from .series_identity import is_parent, split_title
 
 log = structlog.get_logger(__name__)
@@ -252,6 +251,8 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
         old = by_volume.get(slot(entry["book"]))
         candidate = hydrate_pending([entry["book"]], sid, items)[0]
         candidate_messages.add(entry["message"])
+        if rejected_candidate(entry["book"], report):
+            continue
         if (
             old
             and compatible_existing(old, candidate)
@@ -260,9 +261,9 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
         ):
             continue
         proposals.append(
-            {**entry, "book": candidate, "conflicts": overlap_details(candidate, books)}
+            {**entry, "id": proposal_id(entry["book"]), "book": candidate,
+             "existing": bool(old), "conflicts": overlap_details(candidate, books)}
         )
-        notices.append(entry["message"])
     for message in report.get("notices", []):
         if message in candidate_messages:
             continue
@@ -318,8 +319,12 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
     ):
         phase = "partial"
         status = "Earlier search reached a limit. Run discovery again to continue."
-    if report.get("proposals") and not proposals and phase != "failed":
-        status = "Suggested boundary corrections reviewed"
+    if proposals and phase != "failed":
+        status = f"{report.get('added', 0)} new TPB(s) · {len(proposals)} suggestion(s) to review"
+        if report.get("incomplete"):
+            status += " · partial scan"
+    elif report.get("proposals") and phase != "failed":
+        status = "Suggested boundaries reviewed"
     unmapped = [u for u in report.get("unmapped", []) if slot(u) not in by_volume]
     if phase == "partial" and notices:
         phase = "attention"
@@ -391,30 +396,31 @@ def edition_fingerprint(book):
     return digest({**book, "issues": [r["number"] for r in book["issues"]]})
 
 
-def safe_correction(old, new, sid, product, items):
-    """Do not change contents. Only fix an incorrect *run* of an explicit number."""
-    if old["isbn"] != new["isbn"] or old["title"] != new["title"]:
-        return False
-    if len(old["issues"]) != len(new["issues"]):
-        return False
-    for a, b in zip(old["issues"], new["issues"], strict=True):
-        if a == b:
-            continue
-        if (
-            a.get("number") != b["number"]
-            or b.get("series_id") != sid
-            or not b.get("comicvine_id")
-            or not b.get("issue_id")
-            or a.get("series_id") in {None, sid}
-            or items.get(a.get("issue_id"), {}).get("kind") != IssueType.ISSUE
-        ):
-            return False
-        if not any(
-            split_title(segment.series).year and str(b["number"]) in map(str, segment.numbers)
-            for segment in product.segments
-        ):
-            return False
-    return True
+def proposal_id(book: dict) -> str:
+    """A decision is about the edition's stated contents, not hydrated local IDs."""
+    evidence = book.get("evidence", "")
+    contents = evidence.split("; contents: ", 1)[-1].split(". Series run matched", 1)[0]
+    contents = contents.split(". Review before assembly", 1)[0]
+    return digest([book.get("isbn"), book.get("volume"), sources.norm(book["title"]), sources.norm(contents)])
+
+
+def rejected_candidate(book: dict, report: dict) -> bool:
+    rejected = report.get("rejected", [])
+    return proposal_id(book) in rejected or (
+        bool(book.get("isbn")) and "isbn:" + book["isbn"] in rejected
+    )
+
+
+def merge_reading_order(existing: list[dict], additions: list[dict], sid: int, items: dict) -> list[dict]:
+    """The saved array is the reading order. Never reorder existing books.
+
+    Insert new trades chronologically when the existing order is chronological;
+    otherwise append in chronological order so a custom order stays intact.
+    """
+    order = lambda b: reading_order(b, sid, items)
+    if existing != sorted(existing, key=order):
+        return existing + sorted(additions, key=order)
+    return sorted(existing + additions, key=order)
 
 
 async def apply(
@@ -427,7 +433,7 @@ async def apply(
     previous: dict,
     data_dir,
 ) -> dict:
-    """Add new candidates and repair only independently confirmed issue identities.
+    """Add verified editions and hydrate exact pending references only.
 
     Background discovery respects previously removed volumes. A deliberate
     manual rescan may restore them, but must still respect deletions made
@@ -435,11 +441,6 @@ async def apply(
     """
     plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
     existing = list(plan.books) if plan else []
-    protected = {
-        row["review"]["volume"]
-        for row in await active_transfers(db, sid)
-        if row["review"]["series_id"] == sid
-    }
     managed = dict(previous.get("managed", {}))
     products = [p for p in result.products if sources.publisher_match(p.publisher, publisher)]
     # Resolve the entire candidate set against one catalogue snapshot. Never
@@ -542,6 +543,7 @@ async def apply(
         p
         for p in products
         if not contradicts(p)
+        and "isbn:" + p.isbn not in previous.get("rejected", [])
         and (not series.year_start or p.published.year >= series.year_start)
         and (not series.year_end or p.published.year <= series.year_end + 3)
     ]
@@ -565,7 +567,7 @@ async def apply(
         ordinals.setdefault(p.isbn, set()).add(p.volume)
     conflicts = {code for code, numbers in ordinals.items() if len(numbers) > 1}
     for code in sorted(conflicts):
-        notices.append(f"ISBN {code}: conflicting volume statements; manual review required")
+        diagnostics.append(f"ISBN {code}: conflicting volume statements; look up exact ISBN or add manually")
     eligible = [
         p
         for p in eligible
@@ -659,16 +661,23 @@ async def apply(
             for p in options
         }
         if len(distinct) != 1:
-            notices.append(f"{label}: conflicting editions; manual review required")
+            diagnostics.append(f"{label}: conflicting editions; look up exact ISBN or add manually")
             continue
         p = options[0]
+        if p.volume is None and not tied(p) and re.search(
+            r"\b(?:dc finest|epic collection|complete collection|book (?:one|two|three)|"
+            r"\d{4} edition|by .+ book)\b", p.title, re.I
+        ):
+            diagnostics.append(f"{label}: archival collection without exact run evidence")
+            continue
         if series.year_start and p.published.year < series.year_start:
             continue
         if series.year_end and p.published.year > series.year_end + 3:
             # Reprints of older runs cannot establish the numbering of this run.
             continue
         if not p.segments:
-            if p.official and p.volume is not None and volume not in by_volume:
+            if (p.official and p.volume is not None and volume not in by_volume
+                and (tied(p) or anchored or (author_anchor and sources.author_matches(p.author, result.writers)))):
                 unmapped.append(
                     {
                         "volume": volume,
@@ -683,17 +692,21 @@ async def apply(
         try:
             refs = await references(db, sid, series.title, p)
             author_tied = author_anchor and sources.author_matches(p.author, result.writers)
+            run_tied = tied(p)
+            # For standalone trades a generic author/title match or another
+            # book's run anchor is insufficient. A recent reprint can cite
+            # the same issue numbers from a completely different series.
+            if p.volume is None and not run_tied:
+                if not (author_tied or sources.author_matches(p.author, result.writers)):
+                    diagnostics.append(f"{label}: no edition-specific run evidence")
+                    continue
             verified = (p.official or p.printed_index) and (
-                tied(p)
-                or author_tied
-                or (
-                    anchored
-                    and (
-                        not result.writers
-                        or not p.author
-                        or sources.author_matches(p.author, result.writers)
+                run_tied or (p.volume is not None and (
+                    author_tied or (
+                        anchored and (not result.writers or not p.author
+                                      or sources.author_matches(p.author, result.writers))
                     )
-                )
+                ))
             )
             source_type = (
                 "Published edition index (ISBN-checked)"
@@ -726,9 +739,9 @@ async def apply(
             )
             book = resolve(Draft(books=[b]), sid, items)[0]
         except (ValueError, TypeError) as exc:
-            (notices if tied(p) or author_options else diagnostics).append(
-                f"{label}: {str(exc)[:180]}; {p.content[:200]} ({p.source})"
-            )
+            diagnostics.append(f"{label}: {str(exc)[:180]}; {p.content[:200]} ({p.source})")
+            continue
+        if rejected_candidate(book, previous):
             continue
         if volume in by_volume:
             old = by_volume[volume]
@@ -737,24 +750,6 @@ async def apply(
                     f"{label}: existing ISBN already mapped under another title or ordinal"
                 )
                 continue
-            if (
-                old != book
-                and verified
-                and not p.printed_index
-                and book_key(old) not in protected
-                and managed.get(str(volume)) == edition_fingerprint(old)
-                and (old["confidence"] == "estimated" or old["issues"] != book["issues"])
-                and safe_correction(old, book, sid, p, items)
-                and not overlap_details(book, existing + additions)
-            ):
-                build = await state(db, build_key(sid, old))
-                if not (build.get("file") or build.get("manifest") or build.get("queued")):
-                    existing[existing.index(old)] = book
-                    by_volume[volume] = book
-                    occupied = set().union(*(ref_keys(b) for b in existing + additions))
-                    managed[str(volume)] = edition_fingerprint(book)
-                    changed = True
-                    continue
             if not compatible_existing(old, book) or (
                 p.printed_index and old.get("confidence") == "estimated"
             ):
@@ -762,25 +757,24 @@ async def apply(
                     f"{label}: {'published edition' if p.printed_index else 'official catalog'} "
                     f"differs from existing boundaries ({p.content[:160]}). Review suggested boundaries."
                 )
-                notices.append(message)
                 if (
                     (p.printed_index or verified)
                     and old.get("isbn", "") in {"", book["isbn"]}
                     and old.get("edition") == "paperback"
                 ):
                     proposals.append({"book": book, "message": message})
+                else:
+                    diagnostics.append(message)
             continue
         if volume in suppressed:
             continue
         if any(book_key(other) == book_key(book) for other in existing + additions):
             notices.append(f"{label}: collection identity already in use; review boundaries")
             continue
-        if p.volume is None and not verified:
-            # Without a run anchor a title or character mention alone cannot
-            # reserve issue positions or remove issues from the loose shelf.
+        if not verified:
+            # Unverified editions are suggestions only, including numbered books.
             message = f"{label}: confirm the series run and collected issues before assembly"
             proposals.append({"book": book, "message": message})
-            notices.append(message)
             continue
         if len(existing) + len(additions) >= 500 or total + len(book["issues"]) > 5000:
             notices.append("Series map limit reached")
@@ -803,10 +797,11 @@ async def apply(
                         contested.add(slot(other))
             conflicts = overlap_details(book, existing + additions)
             message = f"{label}: overlaps an existing TPB ({'; '.join(conflicts)}); manual review required"
-            notices.append(message)
             if p.printed_index or verified:
                 proposals.append({"book": book, "message": message})
                 occupied.update(ref_keys(book))
+            else:
+                diagnostics.append(message)
             continue
         if p.printed_index:
             # The actual printed edition has known catalog errata. Require
@@ -814,7 +809,6 @@ async def apply(
             message = (
                 f"{label}: published edition correction available; review suggested boundaries"
             )
-            notices.append(message)
             proposals.append({"book": book, "message": message})
             continue
         additions.append(book)
@@ -837,11 +831,10 @@ async def apply(
             if volume in contested:
                 message = f"{label}: conflicting collection contents; review both volumes"
                 proposals.append({"book": candidate, "message": message})
-                notices.append(message)
                 managed.pop(str(volume), None)
                 seen.discard(volume)
         additions = [b for b in additions if slot(b) not in contested]
-    mapped = sorted(existing + additions, key=lambda b: reading_order(b, sid, items))
+    mapped = merge_reading_order(existing, additions, sid, items)
     if any(r["issue_id"] is None for b in mapped for r in b["issues"]):
         refreshed = await match_local_snapshot(db, sid, mapped, items, data_dir)
         changed |= refreshed != mapped
@@ -881,6 +874,7 @@ async def apply(
         seen=sorted(seen),
         seen_ids=sorted(seen_ids | {stable_id(b["isbn"]) for b in additions}),
         known_isbns=known_isbns(mapped, previous),
+        rejected=list(previous.get("rejected", [])),
         checked=now,
         next=now + (DAY if result.succeeded and not result.incomplete else RETRY),
     )

@@ -662,3 +662,55 @@ async def scan(series, publisher, year, known, writers, *, continuation, local, 
     return await Scan(series, publisher, year, known, writers, continuation, local, cache).run(
         checkpoint
     )
+
+
+async def lookup_isbn(series: str, publisher: str, year: int | None, code: str):
+    """Look up one explicit ISBN, without expanding to related books or search pages."""
+    if code not in src.isbn_codes(code):
+        raise ValueError("Invalid ISBN")
+    diagnostics = []
+    async with httpx.AsyncClient(
+        timeout=7, trust_env=False, follow_redirects=False,
+        headers={"User-Agent": "Pullbox/1.3 TPB ISBN lookup"},
+    ) as client:
+        async def fetch(url):
+            try:
+                return await src.read(client, url)
+            except (ValueError, httpx.HTTPError) as exc:
+                diagnostics.append(f"{urlsplit(url).hostname}: {str(exc)[:120]}")
+                return ""
+
+        urls = [f"https://{host}/book/?isbn={code}" for host in MIRRORS]
+        open_url = f"https://openlibrary.org/isbn/{code}.json"
+        pages = await asyncio.gather(*(fetch(url) for url in [*urls, open_url]))
+        products = [
+            p for url, page in zip(urls, pages[:len(urls)], strict=True)
+            if (p := src.parse_product(src.Page(page), series, publisher, code, url))
+        ]
+        if pages[-1]:
+            try:
+                edition = open_edition(pages[-1], series, publisher, code, open_url)
+                if edition:
+                    products.append(edition)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass
+        official = next((p for p in products if p.official), None)
+        if official:
+            gcd_url = f"https://www.comics.org/isbn/{code}/"
+            dc_url = src.dc_product_url(series, year, official)
+            urls = [gcd_url] + ([dc_url] if dc_url else [])
+            pages = await asyncio.gather(*(fetch(url) for url in urls))
+            printed = read_index(src.Page(pages[0]), official, series, year, gcd_url)
+            if printed:
+                products.append(printed)
+            if dc_url:
+                dc = src.parse_dc_contents(src.Page(pages[1]), series, year, official, dc_url)
+                if dc:
+                    products.append(dc)
+    # Retain genuinely different contents so the operator, not a guessed
+    # preference, chooses which list to use. Prefer the corroborated copy.
+    distinct = {}
+    for p in sorted(products, key=lambda p: (not p.printed_index, not p.run_confirmed, not p.official)):
+        if p.segments:
+            distinct.setdefault((p.volume, statement(p, series, year)), p)
+    return list(distinct.values()), diagnostics

@@ -176,7 +176,7 @@ function tpbShelf(sid) {
     detailTab:"issues", detailMenu:false, detailLoaded:false, detailLoadError:"",
     transferReview:null, transferBusy:false,
     seriesTransferReview:null, seriesTransferMode:"latest", seriesTransferBusy:false,
-    managementPanel:"menu", toast:null, activity:[], noticeKind:"", stagedDiscoveryVolumes:[],
+    managementPanel:"menu", toast:null, activity:[], noticeKind:"", stagedDiscoveryVolumes:[], stagedDiscoveryIds:[], reorderMode:false, draggedBook:null, isbnLookup:null, isbnLookupBusy:false, proposalBusy:false,
     get metadataRunning() {
       return ["queued", "running"].includes(this.metadataState.manual?.phase);
     },
@@ -577,7 +577,9 @@ function tpbShelf(sid) {
       this.editorModeBaseline = this.override;
       this.editorReady = this.shelf.enabled !== false && this.shelf.revision != null;
       this.editorStale = false; this.review = null;
-      this.stagedDiscoveryVolumes = [];
+      this.stagedDiscoveryVolumes = []; this.stagedDiscoveryIds = [];
+      this.reorderMode = false; this.draggedBook = null;
+      this.isbnLookup = null;
       this.index = 0;
     },
     syncEditor() {
@@ -652,6 +654,7 @@ function tpbShelf(sid) {
     openBook(index) {
       if (this.editorLocked || !this.draft[index] || this.editorPage !== "boundaries") return;
       this.index=index; this.editorPanel="book"; this.editorMenu=false;
+      this.isbnLookup=null; this.externalSeries=""; this.externalNumber="";
       this.first=""; this.last=""; this.issueLocal=""; this.issueCV=""; this.filterText=""; this.error="";
       this.editorScrollTop();
     },
@@ -673,32 +676,106 @@ function tpbShelf(sid) {
       if (this.editorPage !== "boundaries" || this.editorLocked || this.editorDirty || this.review) return;
       this.error=""; this.editorSaved=""; await this.discoverTPBs();
     },
-    stageDiscoveryCorrections() {
+    firstPrimary(b) {
+      if (b.issue_range?.length) return Number(b.issue_range[0]);
+      return Math.min(...(b.issues || []).filter(r=>{
+        const local=this.shelf.items?.[r.issue_id];
+        return (r.series_id ?? local?.series_id)===sid && (!local?.kind || local.kind==="issue") &&
+          (r.number ?? local?.number)!=null;
+      }).map(r=>Number(r.number ?? this.shelf.items?.[r.issue_id]?.number)).filter(Number.isFinite));
+    },
+    insertInReadingOrder(book) {
+      // Respect a custom existing sequence instead of sorting the entire map.
+      const first = b => this.firstPrimary(b);
+      const ordered = this.draft.every((b,i)=>!i || first(this.draft[i-1]) <= first(b));
+      const i = ordered ? this.draft.findIndex(b=>first(b)>first(book)) : -1;
+      const at = i < 0 ? this.draft.length : i;
+      this.draft.splice(at,0,book);
+      return at;
+    },
+    moveBook(i,j) {
+      if (this.editorLocked || i===j || i<0 || j<0 || i>=this.draft.length || j>=this.draft.length) return;
+      this.draft.splice(j,0,this.draft.splice(i,1)[0]);
+    },
+    stageDiscoveryProposal(proposal, editing=false) {
       if (this.editorPage !== "boundaries" || this.editorPanel !== "list" ||
-          this.editorLocked || this.editorDirty || this.review) return;
-      const proposals = this.shelf.discovery?.proposals || [];
-      if (!proposals.length) return;
-      const draft = copy(this.draft);
-      for (const proposal of proposals) {
-        const book = copy(proposal.book);
-        const i = draft.findIndex(b => keyOf(b) === keyOf(book));
-        if (i < 0) draft.push(book);
-        else {
-          const old = draft[i];
-          // Preserve the existing edition's metadata/cover identity where
-          // possible. Applying the draft still uses the standard token and
-          // immutable published-transfer checks.
-          draft[i] = {...book, ...old, isbn:old.isbn || book.isbn,
-            issues:book.issues, confidence:book.confidence, evidence:book.evidence};
-          delete draft[i].issue_range;
-        }
+          this.editorLocked || this.review || this.proposalBusy || this.discoveryRunning) return;
+      const book = copy(proposal.book);
+      if (this.stagedDiscoveryVolumes.includes(keyOf(book))) return;
+      // Explicit user approval is manual confirmation, not new catalogue evidence.
+      book.confidence = "manual";
+      let i = this.draft.findIndex(b => keyOf(b) === keyOf(book) ||
+        (book.volume != null && b.volume === book.volume) || (book.isbn && b.isbn === book.isbn));
+      if (i < 0) i=this.insertInReadingOrder(book);
+      else {
+        const old = this.draft[i];
+        this.draft[i] = {...book, ...old, isbn:old.isbn || book.isbn,
+          issues:book.issues, confidence:"manual", evidence:book.evidence};
+        delete this.draft[i].issue_range;
       }
-      const first = b => Math.min(...(b.issues || []).filter(r=>r.series_id===sid && r.number!=null)
-        .map(r=>Number(r.number)).filter(Number.isFinite));
-      this.draft = draft.sort((a,b) => first(a)-first(b) || (a.volume??Infinity)-(b.volume??Infinity));
-      this.stagedDiscoveryVolumes = proposals.map(p=>keyOf(p.book));
-      this.importNotice = "Suggested boundaries loaded. Check collected issues and reading order, then preview changes.";
-      this.error=""; this.editorScrollTop();
+      this.stagedDiscoveryVolumes.push(keyOf(this.draft[i]));
+      if (proposal.id) this.stagedDiscoveryIds.push(proposal.id);
+      this.importNotice = "Suggestion added to draft. Preview and confirm to save.";
+      this.error="";
+      if (editing) this.openBook(i);
+    },
+    async rejectDiscoveryProposal(proposal) {
+      if (this.editorLocked || this.editorDirty || this.discoveryRunning || this.proposalBusy) return;
+      this.proposalBusy=true; this.error="";
+      try {
+        await tpbRequest(sid+"/discovery/reject","POST",{revision:this.editingRevision,proposal_id:proposal.id});
+        await this.reload();
+        this.importNotice=proposal.existing ? "Existing boundaries kept." : "Suggestion dismissed.";
+      } catch(e) { this.error=e.message; }
+      finally { this.proposalBusy=false; }
+    },
+    async findBoundaryISBN() {
+      if (this.editorLocked || this.isbnLookupBusy || !this.book?.isbn?.trim()) return;
+      const book=this.book, code=book.isbn;
+      this.isbnLookupBusy=true; this.isbnLookup=null; this.error="";
+      try {
+        const result=await tpbRequest(sid+"/boundaries/isbn","POST",{isbn:code});
+        if (this.book===book && this.book.isbn===code) this.isbnLookup=result;
+      } catch(e) { this.error=e.message; }
+      finally { this.isbnLookupBusy=false; }
+    },
+    useISBNContents(option) {
+      if (this.editorLocked || !this.isbnLookup || !this.book) return;
+      if (this.book.isbn.replace(/[-\s]/g,"")!==this.isbnLookup.isbn &&
+          this.book.isbn.replace(/[-\s]/g,"").length!==10) return;
+      const found=copy(option.book), old=this.book;
+      if (this.draft.some((b,i)=>i!==this.index && (b.isbn===found.isbn ||
+          (found.volume!=null && b.volume===found.volume)))) {
+        this.error="This ISBN or volume is already in the draft. Edit that TPB instead."; return;
+      }
+      if ((old.issues?.length || old.issue_range) && !confirm("Replace this draft's collected issues with the ISBN result?")) return;
+      const wasSaved=this.shelf.books.some(b=>keyOf(b)!=null && keyOf(b)===keyOf(old));
+      const merged={...found,...old,title:old.title || found.title,isbn:found.isbn,
+        volume:old.volume ?? found.volume, issues:found.issues,
+        publisher:old.publisher || found.publisher, published:old.published || found.published,
+        publisher_cover:old.publisher_cover || found.publisher_cover,
+        confidence:"manual",evidence:found.evidence};
+      if (old.book_id==null) {
+        if (wasSaved && old.volume!=null) delete merged.book_id;
+        else merged.book_id=found.book_id;
+      }
+      delete merged.issue_range;
+      this.draft.splice(this.index,1);
+      if (wasSaved) this.draft.splice(this.index,0,merged);
+      else this.index=this.insertInReadingOrder(merged);
+      this.stagedDiscoveryVolumes.push(keyOf(merged));
+      this.isbnLookup=null; this.error="";
+      this.importNotice="ISBN contents loaded. Check series identity, issues and position before saving.";
+    },
+    async loadJSONFile(event) {
+      const file=event.target.files?.[0];
+      if (!file || this.editorLocked) return;
+      try {
+        if (file.size>2*1024*1024) throw Error("JSON file is too large (maximum 2 MB).");
+        this.raw=await file.text();
+        this.importJSON();
+      } catch(e) { this.error=e.message; }
+      finally { event.target.value=""; }
     },
     get editorCoverGroup() {
       // Cover jobs belong to the saved edition, never to an unsaved ISBN/title
@@ -749,6 +826,11 @@ function tpbShelf(sid) {
       this.book.issues ||= [];
       this.book.issues.push(ref);
     },
+    addExternalRef() {
+      if (this.editorLocked || !this.externalSeries?.trim() || !/^\d+$/.test(this.externalNumber?.trim())) return;
+      this.addRef({series_name:this.externalSeries.trim(),number:this.externalNumber.trim()});
+      this.externalSeries=""; this.externalNumber="";
+    },
     replaceExternal(i, cv) {
       if (this.editorLocked || !this.book?.issues?.[i]?.series_name ||
           !Number.isSafeInteger(Number(cv)) || Number(cv) <= 0) return;
@@ -756,7 +838,7 @@ function tpbShelf(sid) {
       this.book.confidence="manual";
     },
     removeBook() {
-      if (confirm("Remove this TPB from the map? Its managed reader copy will be retired after saving.")) {
+      if (confirm("Remove this TPB from the draft? Published TPBs must be restored before their boundaries can change.")) {
         this.draft.splice(this.index,1); this.index = 0; this.doneBook();
       }
     },
@@ -770,7 +852,7 @@ function tpbShelf(sid) {
         const data = JSON.parse(this.raw);
         const books = Array.isArray(data) ? data : data.books;
         if (!Array.isArray(books) || books.some(b => !b || typeof b !== "object" || (b.issues && !Array.isArray(b.issues)))) throw Error("Expected a list of TPBs.");
-        this.index=0; this.draft=books; this.error="";
+        this.index=0; this.draft=books; this.stagedDiscoveryVolumes=[]; this.stagedDiscoveryIds=[]; this.error="";
         this.importNotice=books.length+" TPBs loaded into the draft. Preview changes before saving.";
         this.editorPanel="list"; this.editorScrollTop();
       } catch(e) { this.error=e.message; }
@@ -812,6 +894,7 @@ function tpbShelf(sid) {
       if (this.editorLocked || !this.editorPage || this.review) return;
       this.error=""; this.editorSaved=""; this.busy=true;
       const body={books:copy(this.draft),mode:this.override || null,revision:this.editingRevision};
+      if (this.stagedDiscoveryIds.length) body.reviewed_proposals=[...this.stagedDiscoveryIds];
       for (const b of body.books) {
         if (b.volume === "") b.volume=null;
         if (!b.published) delete b.published;

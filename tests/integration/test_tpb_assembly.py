@@ -2069,7 +2069,7 @@ async def test_auto_discovery_pending_issues_and_preserves_existing(library):
                               "Series 1 #2–5", (src.Segment("Series 1", (2, 3, 4, 5)),), product.source)
         report2 = await discovery.apply(db, 1, series, "DC Comics",
             src.SearchResult([changed], True, [], True), {1, 2}, report, settings.data_dir)
-        assert report2["added"] == 0 and "differs" in " ".join(report2["notices"])
+        assert report2["added"] == 0 and "differs" in report2["proposals"][0]["message"]
         await db.commit()
         for number, issue_id in [(3, 6), (4, 7)]:
             db.add(Issue(id=issue_id, series_id=1, issue_type=IssueType.ISSUE,
@@ -2291,12 +2291,13 @@ async def test_discovery_community_fallback_cannot_assemble_without_review(libra
         report = await discovery.apply(db, 1, series, "DC Comics",
             src.SearchResult([p], True, [], True), set(), {}, settings.data_dir)
         await db.commit()
-        assert report["added"] == 1
+        assert report["added"] == 0
+        assert report["proposals"][0]["book"]["confidence"] == "estimated"
+        await put(db, discovery.key(1), report)
+        await db.commit()
         data = await shelf(1, None, db)
-        assert data["books"][0]["confidence"] == "estimated"
-        assert not data["details"][1]["eligible"]
-        assert any("Boundaries require confirmation" in reason
-                   for reason in data["details"][1]["blockers"])
+        assert not data["books"]
+        assert len(data["discovery"]["proposals"]) == 1
 
 
 async def test_discovery_generic_batman_title_prioritizes_publisher_search(monkeypatch):
@@ -2756,7 +2757,7 @@ async def test_discovery_printed_superman_errata_are_review_only(library):
         await put(db, discovery.key(1), report)
         await db.commit()
         data = await shelf(1, None, db)
-        assert data["discovery"]["phase"] == "attention"
+        assert data["discovery"]["phase"] == "completed"
         proposals = data["discovery"]["proposals"]
         assert proposals[1]["conflicts"] == ["TPB 3: Issue #19, Issue #20, Issue #21"]
         assert [r["number"] for r in proposals[1]["book"]["issues"] if r.get("series_id") == 1] == [
@@ -3394,7 +3395,7 @@ async def test_discovery_cached_catalogue_multiseries_issue_without_provider(lib
         assert [t["issue_id"] for t in individual["targets"]] == [target["issue_id"]]
 
 
-async def test_discovery_corrects_only_engine_owned_wrong_run(library):
+async def test_discovery_proposes_even_engine_owned_wrong_run(library):
     from pullbox.services.tpb import discovery
     from pullbox.services.tpb import discovery_sources as src
 
@@ -3440,8 +3441,9 @@ async def test_discovery_corrects_only_engine_owned_wrong_run(library):
         repaired = await discovery.apply(
             db, 1, series, "DC Comics", result, {1}, previous, settings.data_dir
         )
-        assert repaired["repaired"] and plan.books[0]["issues"][0]["issue_id"] == 1
-        assert plan.books[0]["confidence"] == "verified"
+        assert not repaired["repaired"] and plan.books == [book_record]
+        assert repaired["proposals"][0]["book"]["issues"][0]["issue_id"] == 1
+        assert repaired["proposals"][0]["book"]["confidence"] == "verified"
         await db.commit()
         assert (await db.get(Issue, 3)).series_id == 2 and (
             settings.library_root / "3.cbz"
@@ -3592,7 +3594,7 @@ async def test_discovery_overlapping_new_solicitations_hold_both_volumes(library
             settings.data_dir,
         )
         await db.commit()
-        assert not report["added"] and report["phase"] == "attention"
+        assert not report["added"] and report["phase"] == "completed"
         assert sorted(entry["book"]["volume"] for entry in report["proposals"]) == [1, 2]
         assert not (await shelf(1, None, db))["books"]
 
@@ -4103,9 +4105,10 @@ async def test_event_alternate_isbn_duplicate_run_conflict_and_cross_plan(librar
 
         ambiguous = replace(p, segments=(src.Segment("Signal", (1,)),))
         report = await apply([ambiguous])
-        assert not report["added"] and report["proposals"][0]["book"]["confidence"] == "estimated"
+        assert not report["added"] and not report["proposals"]
+        assert any("no edition-specific run evidence" in n for n in report["diagnostics"])
         report = await apply([p, replace(p, volume=4)])
-        assert not report["added"] and "conflicting volume" in report["notices"][0]
+        assert not report["added"] and any("conflicting volume" in n for n in report["diagnostics"])
         overlapping = replace(
             p,
             isbn=EVENTS[1][0],
@@ -4174,3 +4177,101 @@ def test_reading_order_uses_regular_primary_issues_only():
         ],
     }
     assert reading_order(entry, 1, {21: {"kind": "annual"}, 31: {"kind": "issue"}})[0] == 15
+
+
+async def test_isbn_lookup_is_read_only_and_inserts_unnumbered_candidate(library, monkeypatch):
+    from pullbox.api.v1.tpb import ISBNLookup, lookup_boundary_isbn
+    from pullbox.models.publisher import Publisher
+    from pullbox.services.tpb import catalog_scan
+    from pullbox.services.tpb import discovery_sources as src
+
+    factory, settings = library
+    async with factory() as db:
+        db.add(Publisher(id=99, name="DC Comics"))
+        await db.flush()
+        parent = await db.get(Series, 1)
+        parent.publisher_id, parent.year_start = 99, 2023
+        await db.commit()
+        await save(db, settings, Book(volume=1, title="Before", issues=[{"series_id":1,"number":"1"}]))
+        await db.commit()
+
+        async def lookup(series, publisher, year, code):
+            assert code == "9781779527561" and publisher == "DC Comics" and year == 2023
+            return [src.Product(None, "Event", code, publisher, datetime(2025,1,1).date(),
+                "Series 1 (2023) #2 and Series 2 #1",
+                (src.Segment("Series 1 (2023)",(2,)),src.Segment("Series 2",(1,))),
+                "https://prhcomics.com/", run_confirmed=True)], []
+
+        monkeypatch.setattr(catalog_scan, "lookup_isbn", lookup)
+        result = await lookup_boundary_isbn(1, ISBNLookup(isbn="978-1779527561"), None, db, settings)
+        candidate = result["options"][0]
+        assert candidate["book"]["volume"] is None
+        assert candidate["position"] == 2
+        assert candidate["run_confirmed"]
+        assert candidate["book"]["issues"][0]["issue_id"] == 2
+        assert len((await shelf(1, None, db))["books"]) == 1
+
+
+async def test_discovery_rejected_isbn_does_not_return_on_manual_scan(library):
+    from pullbox.api.v1.tpb import RejectProposal, reject_discovery_proposal
+    from pullbox.services.tpb import discovery
+    from pullbox.services.tpb import discovery_sources as src
+
+    factory, settings = library
+    async with factory() as db:
+        series = await db.get(Series, 1)
+        product = src.Product(1, "Candidate", "9781779527561", "DC Comics",
+            datetime(2026,1,1).date(), "Series 1 #1",
+            (src.Segment("Series 1",(1,)),), "https://en.wikipedia.org/", official=False)
+        result = src.SearchResult([product], True, [], True)
+        report = await discovery.apply(db, 1, series, "DC Comics", result, set(), {}, settings.data_dir)
+        await put(db, discovery.key(1), report)
+        await db.commit()
+        data = await shelf(1, None, db)
+        proposal = data["discovery"]["proposals"][0]
+        await reject_discovery_proposal(1, RejectProposal(revision=data["revision"], proposal_id=proposal["id"]),
+            None, db, REQUEST)
+        current = await state(db, discovery.key(1))
+        assert not (await shelf(1, None, db))["discovery"]["proposals"]
+        repeat = await discovery.apply(db, 1, series, "DC Comics", result, set(),
+            {**current, "manual":True}, settings.data_dir)
+        assert not repeat["added"] and not repeat["proposals"]
+
+
+def test_discovery_custom_order_does_not_change_book_identity():
+    from pullbox.services.tpb.discovery import merge_reading_order
+    from pullbox.services.tpb.maps import build_key
+
+    def entry(n, ordinal):
+        return {"volume":ordinal, "title":str(n), "issues":[{"series_id":1,"number":str(n)}]}
+    a,b,c = entry(1,1),entry(10,2),entry(5,3)
+    assert merge_reading_order([a,b],[c],1,{}) == [a,c,b]
+    reordered = merge_reading_order([b,a],[c],1,{})
+    assert reordered == [b,a,c]
+    assert build_key(1,reordered[0]) == build_key(1,b)
+
+
+async def test_exact_isbn_provider_only_checks_one_edition(monkeypatch):
+    from pullbox.services.tpb import catalog_scan
+    from pullbox.services.tpb import discovery_sources as src
+
+    code, title, stamp, contents, _ = EVENTS[0]
+    calls = []
+
+    async def read(client, url):
+        calls.append(url)
+        if "book/?isbn=" in url:
+            return event_page(code, title, stamp, contents)
+        if "dc.com/graphic-novels/" in url:
+            return (
+                f"<h1>{title}</h1><p>{contents}</p>"
+                "<p>Series: SUPERMAN 2023</p><p>U.S. Price: 17.99</p>"
+                "<p>On Sale Date: October 22, 2024</p>"
+            )
+        return ""
+
+    monkeypatch.setattr(src, "read", read)
+    products, diagnostics = await catalog_scan.lookup_isbn("Superman", "DC Comics", 2023, code)
+    assert len(products) == 1 and products[0].volume is None
+    assert products[0].isbn == code and products[0].segments
+    assert len(calls) <= 6 and not any("search" in url for url in calls)

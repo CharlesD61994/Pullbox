@@ -105,6 +105,7 @@ class Draft(Strict):
     mode: Mode | None = None
     books: list[Book] = Field(max_length=500)
     token: str = ""
+    reviewed_proposals: list[str] = Field(default_factory=list, max_length=500)
 
 
 def digest(value: Any) -> str:

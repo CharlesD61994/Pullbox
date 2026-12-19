@@ -4,7 +4,7 @@
 
 1. Activer **TPB Assembly** dans les paramètres. Pour examiner une seule série, ouvrir sa fiche puis **Boundaries → Discover TPBs now**. Aucun JSON ni ISBN initial n’est requis. Pour le suivi des séries standard surveillées, activer **Automatically discover TPB boundaries**.
 2. Laisser la recherche travailler en arrière-plan. Le compteur indique les ISBN vérifiés et les recherches restantes. Le total peut augmenter à mesure que de nouveaux ISBN apparaissent. On peut quitter la fiche, la rouvrir ou continuer à sélectionner des issues.
-3. Ouvrir **Discovery details** pour distinguer un désaccord sur les limites d’un incident chez un fournisseur. Vérifier les propositions avant de les enregistrer. Une limite estimée exige une confirmation avant assemblage. Un livre marqué **Awaiting explicit contents** a une fiche bibliographique mais pas encore de sommaire exploitable.
+3. Ouvrir **Suggestions to review** pour examiner les éditions non confirmées et les corrections, une à la fois. **Approve** charge uniquement cette proposition dans le brouillon, **Edit** permet de modifier ses issues et **Reject / Keep current** mémorise le refus. Une proposition ne réserve pas les issues et ne modifie pas la bibliothèque. **Preview changes → Confirm and save boundaries** enregistre les choix. Les avertissements techniques restent sous **Discovery details**. Un livre marqué **Awaiting explicit contents** a une fiche bibliographique mais pas encore de sommaire exploitable.
 4. Pour rechercher une issue manquante, utiliser sa loupe ou celle du groupe. Une correspondance nouvellement trouvée par la loupe demande confirmation. Le résultat indique aussi les refus, par exemple un saut manuel, une date future, plusieurs séries homonymes ou l’absence de fournisseur. En cas d’ambiguïté, renseigner l’identifiant exact de l’issue dans **Boundaries**.
 5. Pour récupérer des limites supprimées, relancer explicitement **Discover TPBs now**. Les ISBN antérieurs servent de pistes. La reconstruction dépend toujours des données disponibles. Une suppression survenue pendant la recherche reste prioritaire.
 
@@ -31,9 +31,17 @@ Une fiche déjà affectée par de fausses mentions **Pending Catalogue** peut ê
 
 ## Recueils sans numéro et événements
 
+### Recherche ciblée par ISBN
+
+Dans **Boundaries → Add TPB**, saisir l’ISBN-10 ou ISBN-13 de l’édition puis **Find contents by ISBN**. La recherche examine uniquement cette édition (distributeur PRH et ses miroirs, Open Library, puis DC et Grand Comics Database lorsque la fiche correspondante le permet). Elle n’ouvre pas de liste d’éditions apparentées et ne modifie pas la base. Si plusieurs sommaires diffèrent, ils restent distincts et peuvent être comparés. Un ISBN valide n’est pas en soi une preuve du contenu ou du bon lancement de série : une année contradictoire est écartée, et l’absence de confirmation du lancement est signalée. **Use these issues** remplit le brouillon ; si le recueil est nouveau, il est inséré en fonction des numéros de la série principale lorsque l’ordre existant est chronologique. Un sommaire incomplet ou inaccessible impose une saisie manuelle. Aucune API payante n’est nécessaire.
+
+**Import / export JSON** est visible directement dans Boundaries et accepte un fichier JSON ou le texte collé. L’import remplace le brouillon, jamais les données enregistrées sans confirmation. Les anciennes listes et les objets `{"books": [...]} ` restent acceptés.
+
+**Reorder TPBs** permet de déplacer les livres avec les flèches (mobile) ou le glisser-déposer (ordinateur). L’ordre de la liste enregistrée est utilisé par Pullbox et exporté dans le JSON. Les nouveaux recueils s’insèrent chronologiquement si cet ordre l’est déjà ; sinon ils sont ajoutés en fin de liste pour ne pas modifier un classement personnalisé.
+
 La recherche utilise le nom de la série sans exiger la mention « Vol. ». Les liens renvoyés par une recherche chez le distributeur peuvent désigner un événement dont le titre ne mentionne même pas la série. Le moteur examine alors le sommaire explicite du livre. Une simple mention du personnage ou une liste telle que « Collects #1–5 » sans série identifiée ne suffit pas pour un événement.
 
-Le classement sur la fiche Pullbox dépend du plus petit numéro ordinaire de la série principale présent dans le sommaire. Un recueil débutant par un autre titre conserve sa place dans la série consultée. À l’intérieur du TPB, la liste reste dans l’ordre fourni par la source. Quand l’éditeur regroupe les numéros par série, cet ordre peut différer de l’ordre des chapitres du livre imprimé. Pullbox ne tente pas de reconstituer une alternance non documentée.
+Pour un nouvel ajout automatique, le classement initial sur la fiche Pullbox dépend du plus petit numéro ordinaire de la série principale présent dans le sommaire. Un recueil débutant par un autre titre conserve sa place dans la série consultée. À l’intérieur du TPB, la liste reste dans l’ordre fourni par la source. Quand l’éditeur regroupe les numéros par série, cet ordre peut différer de l’ordre des chapitres du livre imprimé. Pullbox ne tente pas de reconstituer une alternance non documentée.
 
 | Cas vérifié | Éléments relevés dans les catalogues | Position dans Superman (2023) |
 | --- | --- | --- |
@@ -48,7 +56,7 @@ Les tests rejouent des champs bibliographiques retranscrits dans du HTML synthé
 - Les nouveaux recueils découverts reçoivent un `book_id` numérique stable, dérivé de leur ISBN validé. Les actions, les liens directs et les transferts le réutilisent indépendamment de la position du livre. Les anciennes limites gardent leur adresse et leurs empreintes de construction. Les champs historiques `volume` des routes et journaux acceptent la clé interne. Le champ `volume` du livre représente uniquement un numéro dans la série.
 - Le champ **Volume (optional)** peut rester vide. Dans le JSON, on peut omettre `volume` ou lui donner la valeur `null`. Pour un recueil sans numéro importé manuellement, la clé initiale provient de l’ISBN, à défaut de l’identifiant Comic Vine du recueil, puis du titre normalisé. Conserver le `book_id` exporté lors des corrections.
 - Les fichiers non numérotés utilisent le titre et un suffixe de distinction. Le champ `Number` est omis de leur `ComicInfo.xml`. Le tri décrit ci-dessus concerne Pullbox. Komga et les autres lecteurs peuvent appliquer leur propre classement.
-- Un même ISBN trouvé dans une autre série est signalé dans les diagnostics. La découverte ne crée pas de deuxième copie du crossover. Un événement dont le rattachement au bon lancement de série reste incertain est proposé pour examen. Un conflit de contenu ne remplace pas un livre existant.
+- Un même ISBN trouvé dans une autre série est signalé dans les diagnostics. La découverte ne crée pas de deuxième copie du crossover. Un événement dont le rattachement au bon lancement de série reste incertain est proposé pour examen seulement si un indice positif propre à la série subsiste ; les simples homonymes et recueils d’archives sans preuve restent dans les diagnostics. Les éditions estimées ne sont plus ajoutées automatiquement, numérotées ou non. Un conflit de contenu ne remplace pas un livre existant.
 
 Exemple d’import d’un recueil sans numéro dans la série ouverte, avec deux numéros de la série et une issue externe identifiée par son ID Comic Vine fictif.
 
