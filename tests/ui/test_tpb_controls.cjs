@@ -189,3 +189,127 @@ test("management dialog retains existing actions and read-only publication previ
   assert.match(template,/Preview only\. Use this token for offline recovery\./);
   assert.match(template,/group\.warnings/);
 });
+
+function detailNavigation(initialHash = "", initialState = {htmx:true}) {
+  const listeners = new Map();
+  let focusRestored = false;
+  const content = {scrollTop: 620};
+  const focus = {isConnected:true,focus:() => { focusRestored=true; }};
+  const document = {getElementById:id=>id==="content" ? content : null,activeElement:focus};
+  const location = {pathname:"/series/42",search:"?issue_sort=number",hash:initialHash};
+  const originalURL = location.pathname+location.search;
+  let index = 0;
+  const stack = [{url:originalURL+initialHash,state:initialState}];
+  const activate = i => {
+    index=i;
+    location.hash = new URL(stack[i].url,"https://example.test").hash;
+  };
+  const dispatch = () => {
+    let stopped = false;
+    listeners.get("popstate")?.({stopImmediatePropagation:()=>{stopped=true;}});
+    return stopped;
+  };
+  const history = {
+    get state() {return stack[index].state;},
+    pushState(state,unused,url) {stack.splice(index+1); stack.push({state,url}); activate(index+1);},
+    replaceState(state,unused,url) {stack[index]={state,url}; activate(index);},
+    back() {if(index>0) {activate(index-1); return dispatch();}},
+    forward() {if(index+1<stack.length) {activate(index+1); return dispatch();}},
+  };
+  const window = {location,history,addEventListener:(name,fn,capture)=>{assert.equal(capture,true);listeners.set(name,fn);},
+    removeEventListener:(name,fn,capture)=>{assert.equal(capture,true);assert.equal(listeners.get(name),fn);listeners.delete(name);}};
+  const context = vm.createContext({window,document,setTimeout:()=>1,clearTimeout:()=>{},confirm:()=>true});
+  vm.runInContext(source,context);
+  context.tpbRequest=async()=>({configured:true});
+  const component=context.tpbShelf(42);
+  component.reload=async()=>{};
+  component.$nextTick=fn=>fn();
+  component.$refs={management:{open:false},editor:{open:false,showModal(){this.open=true;},close(){this.open=false;},scrollTo(){}},
+    detailHeading:{focus(){}},detailTabs:{querySelector:()=>({focus(){}})}};
+  component.groups=[{volume:1,eligible:true,build:{file:"t.cbz"},cover:{}},{volume:2,eligible:true,build:{},cover:{}}];
+  component.shelf.books=[{volume:1,title:"One",issues:[]},{volume:2,title:"Two",issues:[]}];
+  component.init();
+  return {component, context, history, location, content, listeners, focusRestored:()=>focusRestored};
+}
+
+test("TPB navigation uses same-series history and restores the exact shelf scroll and focus", () => {
+  const t=detailNavigation();
+  const c=t.component;
+  c.expanded[2]=true;
+  c.actions(c.groups[0],"cover");
+  assert.equal(c.current,1);
+  assert.equal(c.detailTab,"cover");
+  assert.equal(t.location.hash,"#tpb-1");
+  assert.equal(t.location.search,"?issue_sort=number");
+  assert.equal(t.content.scrollTop,0);
+  assert.equal(t.history.state.pullboxTpbDetail,42);
+  assert.equal(t.history.state.htmx,true);
+  c.selectDetailTab("details");
+  c.closeDetail();
+  assert.equal(c.current,null);
+  assert.equal(t.content.scrollTop,620);
+  assert.equal(t.focusRestored(),true);
+  assert.equal(c.expanded[2],true);
+  assert.equal(t.location.hash,"");
+  assert.equal(t.history.forward(),true);
+  assert.equal(c.current,1);
+  assert.equal(c.detailTab,"issues");
+  assert.equal(t.content.scrollTop,0);
+  c.destroy();
+  assert.equal(t.listeners.has("popstate"),false);
+});
+
+test("a refreshed bookmarked TPB opens directly and its return button stays in the series", () => {
+  const t=detailNavigation("#tpb-2",null);
+  assert.equal(t.component.current,2);
+  t.component.closeDetail();
+  assert.equal(t.component.current,null);
+  assert.equal(t.location.hash,"");
+  assert.equal(t.location.pathname,"/series/42");
+  assert.equal(t.location.search,"?issue_sort=number");
+  t.component.destroy();
+});
+
+test("editing boundaries and approving covers preserve the dedicated TPB page", async () => {
+  const t=detailNavigation();
+  const c=t.component;
+  c.actions(c.groups[0],"cover");
+  c.edit(1);
+  assert.equal(c.current,1);
+  assert.equal(c.detailTab,"cover");
+  assert.equal(c.$refs.editor.open,true);
+  assert.equal(c.draft[c.index].volume,1);
+  c.$refs.editor.close();
+  const calls=[];
+  t.context.tpbRequest=async(path,method,data)=>{calls.push({path,method,...data});return {queued:1};};
+  await c.execute("approve",c.groups[0]);
+  assert.equal(c.current,1);
+  assert.equal(c.detailTab,"cover");
+  assert.equal(calls[0].volume,1);
+  assert.equal(calls[0].action,"approve");
+  assert.equal(c.notice,"Cover approved.");
+  c.selectDetailTab("issues");
+  c.moveDetailTab("ArrowRight");
+  assert.equal(c.detailTab,"cover");
+  c.moveDetailTab("End");
+  assert.equal(c.detailTab,"details");
+  c.destroy();
+});
+
+test("dedicated detail panels preserve download, boundaries, cover and recovery controls",()=>{
+  const css = readFileSync(resolve(root,"src/pullbox/ui/static/css/tpb-shelf.css"),"utf8");
+  const seriesPage = readFileSync(resolve(root,"src/pullbox/ui/templates/pages/series_detail.html"),"utf8");
+  assert.match(template,/<section class="tp-detail-page"/);
+  assert.doesNotMatch(template,/<dialog x-ref="actions"/);
+  assert.match(template,/role="tablist"/);
+  for (const tab of ["issues","cover","details"])
+    assert.match(template,new RegExp('id="tp-panel-{{ series.id }}-'+tab+'"'));
+  for (const handler of ["assembleVolume()","edit(group.volume)","execute('find',group)","execute('find_isbn',group)","execute('approve',group)","execute('restore',group)","execute('find',group,link)","previewTransfer(group)","searchIssues(group,[i])"])
+    assert.ok(template.includes(handler),handler);
+  assert.match(template,/:href="media\(group,'cbz'\)" hx-boost="false"/);
+  assert.match(template,/Recovery token<input readonly :value="tr.token"/);
+  assert.match(template,/Confirmation token<input readonly :value="transferReview.token"/);
+  assert.match(template,/Preview only\. No file has been removed\./);
+  assert.match(css,/\.series-domain-page:has\(> \.tp-shelf\[data-detail-open="true"\]\)/);
+  assert.match(seriesPage,/class="series-domain-page/);
+});

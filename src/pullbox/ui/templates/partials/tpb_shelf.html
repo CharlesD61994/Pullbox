@@ -18,7 +18,8 @@
   </div>
 </template>
 {% endmacro %}
-<div class="tp tp-shelf" x-data="tpbShelf({{ series.id }})" x-cloak x-show="shelf.enabled" :class="{grouped:shelf.enabled && !classic}">
+<div class="tp tp-shelf" x-data="tpbShelf({{ series.id }})" x-cloak x-show="shelf.enabled || current!==null" :class="{grouped:shelf.enabled && !classic && current===null}" :data-detail-open="current!==null ? 'true' : 'false'">
+  <div x-show="current===null" class="tp-shelf-list">
   <div class="tp-bar tp-shelf-heading">
     <h2 x-text="'TPBs · '+groups.length"></h2>
     <button class="tp-boundaries" @click="edit()" x-text="selected.length ? 'Create from '+selected.length+' selected' : 'Boundaries'"></button>
@@ -130,11 +131,11 @@
     <template x-for="g in groups" :key="g.volume">
       <article class="tp-card tp-volume-card">
         <div class="tp-line">
-          <button class="tp-cover" @click="actions(g)" :aria-label="'Cover for TPB '+g.volume">
+          <button class="tp-cover" @click="actions(g,'cover')" :aria-label="'Cover for TPB '+g.volume">
             <template x-if="g.cover.thumb"><img :src="media(g,'thumb')" alt="" loading="lazy"></template>
             <span x-show="!g.cover.thumb">{{ icon('M3 3h7a2 2 0 0 1 2 2v16a2 2 0 0 0-2-2H3zM21 3h-7a2 2 0 0 0-2 2v16a2 2 0 0 1 2-2h7z') }}</span>
           </button>
-          <button class="tp-title" type="button" @click="g.published ? actions(g) : expanded[g.volume]=!expanded[g.volume]" :aria-expanded="!g.published && !!expanded[g.volume]">
+          <button class="tp-title" type="button" @click="actions(g)">
             <strong><span x-text="'TPB '+g.volume"></span> · <span x-text="g.title"></span></strong>
             <small class="tp-range" :title="g.range"><span class="tp-range-label" x-text="g.shortRange"></span><span class="tp-count" :class="{ok:g.owned===g.rows.length && g.rows.length>0}" x-text="g.owned+'/'+g.rows.length+' issues'"></span></small>
           </button>
@@ -151,7 +152,7 @@
                 x-text="g.build.queued || g.progress != null ? 'Assembling…' : g.build.file ? 'Rebuild' : 'Assemble'"></button>
               <button type="button" class="tp-review" x-show="g.confidence === 'estimated'" @click="edit(g.volume)">Review boundaries</button>
               <div class="tp-inline-actions">
-                <button class="tp-icon warn" x-show="g.warnings.length" :title="g.warnings.join(' · ')" :aria-label="'Review TPB '+g.volume+': '+g.warnings.join(' · ')" @click="actions(g)">{{ icon('M12 3 2 21h20L12 3zm0 6v5m0 3h.01') }}</button>
+                <button class="tp-icon warn" x-show="g.warnings.length" :title="g.warnings.join(' · ')" :aria-label="'Review TPB '+g.volume+': '+g.warnings.join(' · ')" @click="actions(g,'details')">{{ icon('M12 3 2 21h20L12 3zm0 6v5m0 3h.01') }}</button>
                 <button type="button" class="tp-icon" x-show="!g.published && g.owned < g.rows.length" :disabled="searchBusy" :aria-label="'Download missing issues for TPB '+g.volume" @click="searchIssues(g)">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
                 <button class="tp-icon" x-show="!g.published" :aria-label="'Toggle TPB '+g.volume" :aria-expanded="!!expanded[g.volume]" @click="expanded[g.volume]=!expanded[g.volume]" :class="{rotated:expanded[g.volume]}">{{ icon('M5 9l7 7 7-7') }}</button>
               </div>
@@ -172,88 +173,178 @@
     </article>
   </div>
 
-  <dialog x-ref="actions" aria-label="TPB actions">
-    <template x-if="group">
-      <div class="tp-stack">
-        <div class="tp-bar"><h2 x-text="'TPB '+group.volume+' · '+group.title"></h2><button @click="$refs.actions.close()">Close</button></div>
-        <small x-text="group.owned+'/'+group.rows.length+' issues · '+group.confidence"></small>
-        <details>
-          <summary x-text="'Collected issues · '+group.rows.length"></summary>
-          <small x-text="group.range"></small>
-          <ol class="tp-reading-order">
-            <template x-for="(row,i) in group.rows" :key="i"><li x-text="label(row)"></li></template>
-          </ol>
-        </details>
-        <div class="tp-bar">
-          <button type="button" class="tp-main" :disabled="!!(actionBusy || !group.eligible || group.build.queued || group.progress != null)" @click="assembleVolume()" x-text="group.build.queued || group.progress != null ? 'Assembling…' : group.build.file ? 'Rebuild' : 'Assemble'"></button>
-          <button type="button" x-show="!group.published && group.owned < group.rows.length" :disabled="searchBusy" @click="searchIssues(group)">Download missing issues</button>
-          <a x-show="group.build.file" :href="media(group,'cbz')" hx-boost="false">Download CBZ</a>
-          <button @click="edit(group.volume)">Edit boundaries</button>
-        </div>
-        <div class="tp-stack">
-          <strong role="status" :class="{ok:group.published && !group.build.error,warn:group.build.error}" x-text="group.status"></strong>
-          <progress class="w-full" aria-label="Issue assembly progress" x-show="group.progress != null" :max="group.rows.length || 1" :value="group.progress ?? 0"></progress>
-          <small x-show="group.progress != null" x-text="group.progress+' / '+group.rows.length+' issues processed'"></small>
-          <template x-for="(reason,i) in group.warnings" :key="i"><p class="warn" x-text="reason"></p></template>
-          <small x-show="group.status === 'Awaiting publication' && !group.publicationReason && shelf.publication?.status" x-text="shelf.publication?.status"></small>
-        </div>
-        <p class="warn" role="alert" x-show="error" x-text="error"></p>
-        <p role="status" x-show="notice && !error" x-text="notice"></p>
-        <small x-show="group.published">Published in the library. Switch to Issues Only to reconstruct the individual archives.</small>
-        <small x-show="!group.published && group.status === 'Awaiting publication'">Assembly verified locally; the original issues remain until publication has been verified.</small>
-        <div class="tp-stack" x-show="!group.published && group.build.file && !managedPublication">
-          <small class="warn" x-text="'Local CBZ only. Original issues are retained. Current publication mode: '+publicationMode+'.'"></small>
-          <a x-show="!shelf.in_place" href="/settings?tab=media#tpb">Enable in-place publication in Settings</a>
-          <button x-show="shelf.in_place" @click="edit(group.volume)">Change publication mode for this series</button>
-        </div>
-        <small x-show="!group.published">Assembled from individual issues. Collection extras may be absent.</small>
-        <details>
-          <summary>Library publication and recovery</summary>
-          <template x-for="tr in group.transfers || []" :key="tr.token">
-            <div class="tp-stack">
-              <strong x-text="tr.phase==='retired' ? 'In-place transfer recorded' : 'Transfer · '+tr.phase"></strong>
-              <small x-text="tr.destination"></small>
-              <small x-text="tr.issue_count+(tr.single_copy ? ' issues indexed in this TPB · no separate issue copies' : ' issues with separate recovery copies')"></small>
-              <label>Recovery token<input readonly :value="tr.token" @focus="$el.select()"></label>
-              <small x-show="tr.manifest!==group.build.manifest" class="warn">Published file is from an earlier assembly. Background publication requires an identical issue sequence and verified content.</small>
-              <small x-text="tr.single_copy ? 'Issues Only or Legacy will reconstruct CBZs from this TPB. Keep an external backup.' : 'Select Issues Only or Legacy to restore originals with in-place publication enabled.'"></small>
-            </div>
-          </template>
-          <button x-show="group.build.file && !(group.transfers || []).length"
-            :disabled="transferBusy" @click="previewTransfer(group)"
-            x-text="transferBusy ? 'Verifying files…' : 'Preview in-place conversion'"></button>
-          <template x-if="transferReview">
-            <div class="tp-stack">
-              <strong>Verified conversion preview</strong>
-              <small x-text="transferReview.destination"></small>
-              <small x-text="transferReview.sources.length+(transferReview.single_copy ? ' original issue archives will be deleted after page verification. Only the TPB will remain.' : ' individual files would be backed up and retired.')"></small>
-              <template x-for="file in transferReview.sources" :key="file.file_id">
-                <small x-text="file.path"></small>
-              </template>
-              <label>Confirmation token<input readonly :value="transferReview.token" @focus="$el.select()"></label>
-              <p>Preview only. No file has been removed. This token is for offline conversion.</p>
-            </div>
-          </template>
-        </details>
-        <h3>Official TPB cover</h3>
-        <template x-if="group.cover.file"><img class="tp-preview" :src="media(group,'cover')" alt="Cover preview"></template>
-        <small x-text="[group.publisher,group.publicationDate,group.language,group.edition].filter(Boolean).join(' · ')"></small>
-        <div class="tp-stack">
-          <label>ISBN-13<input readonly :value="group.isbn || group.isbn_info?.isbn || ''" placeholder="Not found yet"></label>
-          <small x-text="group.isbn_info?.status || 'ISBN not supplied'"></small>
-          <button x-show="!group.isbn && !group.isbn_info?.isbn" :disabled="!!group.cover.queued" @click="execute('find_isbn',group)">Find ISBN only</button>
-        </div>
-        <p x-text="[group.cover.queued?'Searching…':group.cover.status || 'Cover missing',group.cover.provider,group.cover.dimensions,group.cover.quality,group.cover.last_search].filter(Boolean).join(' · ')"></p>
-        <button x-show="group.cover.file && !group.approved" @click="execute('approve',group)">Keep and approve existing cover</button>
-        <button x-show="group.can_restore" @click="execute('restore',group)">Discard preview and restore approved cover</button>
-        <div class="tp-bar">
-          <button :disabled="!!group.cover.queued" @click="execute('find',group)">Find official cover</button>
-          <label class="tp-upload">Upload cover<input class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" @change="upload($el)"></label>
-        </div>
-        <label>Cover URL<input type="url" x-model="link" placeholder="https://…"></label>
-        <button :disabled="!link" @click="execute('find',group,link)">Preview URL</button>
+  </div>
+  <section class="tp-detail-page" x-show="current!==null" aria-label="TPB detail">
+    <div class="tp-detail-back">
+      <button type="button" class="tp-detail-back-button" @click="closeDetail()" aria-label="Back to series">{{ icon('M19 12H5m7-7-7 7 7 7') }} {{ series.title }}</button>
+    </div>
+    <template x-if="!group">
+      <div class="tp-stack tp-detail-empty">
+        <h2 x-text="'TPB '+current"></h2>
+        <p role="status" x-text="detailLoadError || (detailLoaded ? 'This TPB is no longer available.' : 'Loading TPB…')"></p>
+        <button x-show="detailLoadError" @click="reload()">Retry</button>
       </div>
     </template>
-  </dialog>
+    <template x-if="group">
+      <div class="tp-detail-content">
+        <header class="tp-detail-hero">
+          <button type="button" class="tp-detail-art" aria-label="View and manage cover" @click="selectDetailTab('cover')">
+            <template x-if="group.cover.file || group.cover.thumb">
+              <img :src="media(group,group.cover.thumb ? 'thumb' : 'cover')" alt="TPB cover">
+            </template>
+            <span x-show="!group.cover.file && !group.cover.thumb" aria-hidden="true">{{ icon('M3 3h7a2 2 0 0 1 2 2v16a2 2 0 0 0-2-2H3zM21 3h-7a2 2 0 0 0-2 2v16a2 2 0 0 1 2-2h7z') }}</span>
+          </button>
+          <div class="tp-detail-main">
+            <small class="tp-detail-volume" x-text="'TPB '+group.volume"></small>
+            <h1 x-ref="detailHeading" tabindex="-1" x-text="group.title || 'Untitled'"></h1>
+            <small x-text="[group.publisher,group.publicationDate ? String(group.publicationDate).slice(0,4) : ''].filter(Boolean).join(' · ')"></small>
+            <small x-text="(group.shortRange ? group.shortRange+' · ' : '')+group.owned+'/'+group.rows.length+' issues'"></small>
+            <strong class="tp-detail-status" role="status" :class="{ok:group.published && !group.build.error,warn:group.build.error || group.status==='Awaiting publication'}">
+              <template x-if="group.status==='Published · CBZ'">{{ icon('M22 11.1V12a10 10 0 1 1-5.9-9.1M22 4 12 14l-3-3') }}</template>
+              <span x-text="group.status"></span>
+            </strong>
+            <progress class="tp-progress" aria-label="Issue assembly progress" x-show="group.progress != null" :max="group.rows.length || 1" :value="group.progress ?? 0"></progress>
+            <progress class="tp-progress tp-ownership" aria-label="Owned issues" x-show="!group.published && group.progress == null && group.rows.length && group.owned<group.rows.length" :max="group.rows.length || 1" :value="group.owned"></progress>
+          </div>
+        </header>
+        <div class="tp-detail-controls">
+          <a class="tp-main tp-detail-primary" x-show="group.build.file" :href="media(group,'cbz')" hx-boost="false">{{ icon('M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4') }} Download CBZ</a>
+          <button type="button" class="tp-main tp-detail-primary" x-show="!group.build.file" :disabled="!!(actionBusy || !group.eligible || group.build.queued || group.progress != null)" @click="assembleVolume()" x-text="group.build.queued || group.progress != null ? 'Assembling…' : 'Assemble'"></button>
+          <div class="tp-detail-menu-wrap" @click.outside="detailMenu=false" @keydown.escape.stop="detailMenu=false">
+            <button type="button" class="tp-icon tp-detail-menu-trigger" aria-label="More TPB actions" :aria-expanded="detailMenu" @click="detailMenu=!detailMenu">{{ icon('M4 12h1m6 0h1m6 0h1') }}</button>
+            <div class="tp-detail-menu" x-show="detailMenu">
+              <button type="button" x-show="group.build.file" :disabled="!!(actionBusy || !group.eligible || group.build.queued || group.progress != null)" @click="detailMenu=false; assembleVolume()">Rebuild</button>
+              <button type="button" @click="edit(group.volume)">Edit boundaries</button>
+              <button type="button" x-show="!group.published && group.owned < group.rows.length" :disabled="searchBusy" @click="detailMenu=false; searchIssues(group)">Download missing issues</button>
+              <button type="button" @click="selectDetailTab('cover')">Manage cover</button>
+              <button type="button" @click="selectDetailTab('details')">Publication &amp; recovery</button>
+            </div>
+          </div>
+        </div>
+        <div class="tp-detail-alert warn" x-show="group.warnings.length && detailTab!=='details'">
+          {{ icon('M12 3 2 21h20L12 3zm0 6v5m0 3h.01') }}
+          <span x-text="group.warnings[0]+(group.warnings.length>1 ? ' · +'+(group.warnings.length-1) : '')"></span>
+          <button class="tp-text-button" @click="selectDetailTab('details')">Review</button>
+        </div>
+        <p class="warn" role="alert" x-show="error" x-text="error"></p>
+        <div class="tp-feedback-line" role="status" x-show="!error && (noticeKind==='progress' && notice || toast)">
+          <span x-text="noticeKind==='progress' ? notice : toast?.text"></span>
+          <button class="tp-text-button" x-show="toast && noticeKind!=='progress'" @click="dismissToast()" aria-label="Dismiss notification">×</button>
+        </div>
+        <div class="tp-bar" x-show="manualTarget"><button @click="openIssueManualSearch({issueId:manualTarget.issue_id,issueNum:manualTarget.number,seriesTitle:manualTarget.series,seriesYear:''})">Review manual search results</button></div>
+
+        <div x-ref="detailTabs" class="tp-detail-tabs" role="tablist" aria-label="TPB information"
+          @keydown.arrow-left.prevent="moveDetailTab('ArrowLeft')" @keydown.arrow-right.prevent="moveDetailTab('ArrowRight')" @keydown.home.prevent="moveDetailTab('Home')" @keydown.end.prevent="moveDetailTab('End')">
+          {% for tab, label in [('issues','Issues'),('cover','Cover'),('details','Details')] %}
+          <button type="button" role="tab" id="tp-tab-{{ series.id }}-{{ tab }}" aria-controls="tp-panel-{{ series.id }}-{{ tab }}" :aria-selected="detailTab==='{{ tab }}'" :tabindex="detailTab==='{{ tab }}' ? 0 : -1" @click="selectDetailTab('{{ tab }}')">{{ label }}</button>
+          {% endfor %}
+        </div>
+
+        <section class="tp-detail-panel" id="tp-panel-{{ series.id }}-issues" role="tabpanel" aria-labelledby="tp-tab-{{ series.id }}-issues" x-show="detailTab==='issues'">
+          <div class="tp-bar tp-detail-panel-heading">
+            <h2 x-text="'Collected issues · '+group.rows.length"></h2>
+            <button class="tp-text-button" @click="edit(group.volume)">Edit</button>
+          </div>
+          <small x-text="group.confidence"></small>
+          <button x-show="!group.published && group.owned < group.rows.length" :disabled="searchBusy" @click="searchIssues(group)">Download missing issues</button>
+          <ol class="tp-detail-issues">
+            <template x-for="(row,i) in group.rows" :key="i">
+              <li class="tp-detail-issue">
+                <span class="tp-issue-position" x-text="i+1"></span>
+                <img width="36" height="54" loading="lazy" :src="row.issue_id ? '/api/v1/issues/'+row.issue_id+'/cover' : null" :style="!row.issue_id ? 'visibility:hidden' : ''" alt="" @error="$el.style.visibility='hidden'">
+                <div class="tp-detail-issue-info">
+                  <small x-text="(row.series_id===sid ? '' : (row.series || 'Series '+row.series_id)+' · ')+'#'+row.number+(row.kind && row.kind!=='issue' ? ' · '+row.kind.replace('_',' ') : '')"></small>
+                  <strong x-text="row.title || 'Untitled'"></strong>
+                  <small class="warn" x-show="!row.owned" x-text="row.ambiguous ? 'Multiple files' : row.status==='owned' ? 'Check file' : row.status || 'Missing'"></small>
+                </div>
+                <span class="ok tp-detail-issue-owned" x-show="row.owned" aria-label="Owned" title="Owned">{{ icon('M22 11.1V12a10 10 0 1 1-5.9-9.1M22 4 12 14l-3-3') }}</span>
+                <button class="tp-icon" x-show="!row.owned && !group.published" :disabled="searchBusy || !['issue','annual','special','one_shot'].includes(row.kind)" :aria-label="'Search issue '+row.number" @click="searchIssues(group,[i])">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0') }}</button>
+              </li>
+            </template>
+          </ol>
+          <small x-show="!group.rows.length">No issues have been mapped yet.</small>
+        </section>
+        <section class="tp-detail-panel tp-stack" id="tp-panel-{{ series.id }}-cover" role="tabpanel" aria-labelledby="tp-tab-{{ series.id }}-cover" x-show="detailTab==='cover'">
+          <h2>Official TPB cover</h2>
+          <template x-if="group.cover.file"><img class="tp-preview tp-detail-cover-preview" :src="media(group,'cover')" alt="Cover preview"></template>
+          <p x-text="[group.cover.queued?'Searching…':group.cover.status || 'Cover missing',group.cover.provider,group.cover.dimensions,group.cover.quality,group.cover.last_search].filter(Boolean).join(' · ')"></p>
+          <button x-show="group.cover.file && !group.approved" @click="execute('approve',group)">Keep and approve existing cover</button>
+          <button x-show="group.can_restore" @click="execute('restore',group)">Discard preview and restore approved cover</button>
+          <div class="tp-bar">
+            <button :disabled="!!group.cover.queued" @click="execute('find',group)">Find official cover</button>
+            <label class="tp-upload">Upload cover<input class="sr-only" type="file" accept="image/png,image/jpeg,image/webp" @change="upload($el)"></label>
+          </div>
+          <details class="tp-detail-url">
+            <summary>Import cover from URL</summary>
+            <div class="tp-stack">
+              <label>Cover URL<input type="url" x-model="link" placeholder="https://…"></label>
+              <button :disabled="!link" @click="execute('find',group,link)">Preview URL</button>
+            </div>
+          </details>
+
+        </section>
+        <section class="tp-detail-panel tp-stack" id="tp-panel-{{ series.id }}-details" role="tabpanel" aria-labelledby="tp-tab-{{ series.id }}-details" x-show="detailTab==='details'">
+          <h2>Edition</h2>
+          <dl class="tp-detail-metadata">
+            <div x-show="group.publisher"><dt>Publisher</dt><dd x-text="group.publisher"></dd></div>
+            <div x-show="group.publicationDate"><dt>Release date</dt><dd x-text="group.publicationDate"></dd></div>
+            <div x-show="group.language"><dt>Language</dt><dd x-text="group.language"></dd></div>
+            <div x-show="group.edition"><dt>Edition</dt><dd x-text="group.edition"></dd></div>
+          </dl>
+          <div class="tp-stack">
+            <label>ISBN-13<input readonly :value="group.isbn || group.isbn_info?.isbn || ''" placeholder="Not found yet"></label>
+            <small x-text="group.isbn_info?.status || 'ISBN not supplied'"></small>
+            <button x-show="!group.isbn && !group.isbn_info?.isbn" :disabled="!!group.cover.queued" @click="execute('find_isbn',group)">Find ISBN only</button>
+          </div>
+
+          <div class="tp-stack tp-detail-diagnostics" x-show="group.warnings.length">
+            <h2>Needs review</h2>
+            <template x-for="(reason,i) in group.warnings" :key="i"><p class="warn" x-text="reason"></p></template>
+            <button x-show="group.confidence==='estimated' || group.blockers?.length" @click="edit(group.volume)">Review boundaries</button>
+            <button x-show="!group.approved" @click="selectDetailTab('cover')">Review cover</button>
+          </div>
+          <h2>Library publication</h2>
+          <small x-show="group.status === 'Awaiting publication' && !group.publicationReason && shelf.publication?.status" x-text="shelf.publication?.status"></small>
+          <small x-show="group.published">Published in the library. Switch to Issues Only to reconstruct the individual archives.</small>
+          <small x-show="!group.published && group.status === 'Awaiting publication'">Assembly verified locally; the original issues remain until publication has been verified.</small>
+          <div class="tp-stack" x-show="!group.published && group.build.file && !managedPublication">
+            <small class="warn" x-text="'Local CBZ only. Original issues are retained. Current publication mode: '+publicationMode+'.'"></small>
+            <a x-show="!shelf.in_place" href="/settings?tab=media#tpb">Enable in-place publication in Settings</a>
+            <button x-show="shelf.in_place" @click="edit(group.volume,false,true)">Change publication mode for this series</button>
+          </div>
+          <small x-show="!group.published">Assembled from individual issues. Collection extras may be absent.</small>
+          <details>
+            <summary>Library publication and recovery</summary>
+            <template x-for="tr in group.transfers || []" :key="tr.token">
+              <div class="tp-stack">
+                <strong x-text="tr.phase==='retired' ? 'In-place transfer recorded' : 'Transfer · '+tr.phase"></strong>
+                <small x-text="tr.destination"></small>
+                <small x-text="tr.issue_count+(tr.single_copy ? ' issues indexed in this TPB · no separate issue copies' : ' issues with separate recovery copies')"></small>
+                <label>Recovery token<input readonly :value="tr.token" @focus="$el.select()"></label>
+                <small x-show="tr.manifest!==group.build.manifest" class="warn">Published file is from an earlier assembly. Background publication requires an identical issue sequence and verified content.</small>
+                <small x-text="tr.single_copy ? 'Issues Only or Legacy will reconstruct CBZs from this TPB. Keep an external backup.' : 'Select Issues Only or Legacy to restore originals with in-place publication enabled.'"></small>
+              </div>
+            </template>
+            <button x-show="group.build.file && !(group.transfers || []).length"
+              :disabled="transferBusy" @click="previewTransfer(group)"
+              x-text="transferBusy ? 'Verifying files…' : 'Preview in-place conversion'"></button>
+            <template x-if="transferReview">
+              <div class="tp-stack">
+                <strong>Verified conversion preview</strong>
+                <small x-text="transferReview.destination"></small>
+                <small x-text="transferReview.sources.length+(transferReview.single_copy ? ' original issue archives will be deleted after page verification. Only the TPB will remain.' : ' individual files would be backed up and retired.')"></small>
+                <template x-for="file in transferReview.sources" :key="file.file_id">
+                  <small x-text="file.path"></small>
+                </template>
+                <label>Confirmation token<input readonly :value="transferReview.token" @focus="$el.select()"></label>
+                <p>Preview only. No file has been removed. This token is for offline conversion.</p>
+              </div>
+            </template>
+          </details>
+
+        </section>
+      </div>
+    </template>
+  </section>
   {% include "partials/tpb_editor.html" %}
 </div>

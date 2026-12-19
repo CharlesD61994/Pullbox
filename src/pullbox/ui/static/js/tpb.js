@@ -146,6 +146,13 @@ function tpbShelf(sid) {
   const copy = obj => JSON.parse(JSON.stringify(obj));
   const empty = () => ({volume:1,title:"",issues:[],confidence:"manual",language:"en",edition:"paperback"});
   let generation = 0, timer, active = true, toastTimer, activityId = 0;
+  let pageURL = "", previousHash = "", previousScroll = 0, previousFocus = null, historyListener;
+  const detailVolume = (hash) => {
+    const match = /^#tpb-([1-9][0-9]*)$/.exec(hash || "");
+    const volume = match ? Number(match[1]) : null;
+    return Number.isSafeInteger(volume) ? volume : null;
+  };
+  const content = () => typeof document !== "undefined" ? document.getElementById("content") : null;
   const metadata = tpbMetadataRepair(sid);
   return {
     ...metadata,
@@ -154,16 +161,37 @@ function tpbShelf(sid) {
     searchBusy:false, actionBusy:false, discoveryBusy:false, manualTarget:null,
     raw:"", review:null, importOpen:false, importNotice:"", issueCV:"", issueLocal:"", first:"", last:"", link:"",
     editingRevision:0, override:"", current:null, filterText:"",
+    detailTab:"issues", detailMenu:false, detailLoaded:false, detailLoadError:"",
     transferReview:null, transferBusy:false,
     seriesTransferReview:null, seriesTransferMode:"latest", seriesTransferBusy:false,
     managementPanel:"menu", toast:null, activity:[], noticeKind:"",
     get metadataRunning() {
       return ["queued", "running"].includes(this.metadataState.manual?.phase);
     },
-    init() { metadata.init.call(this); this.reload(); },
+    init() {
+      if (typeof window !== "undefined") {
+        pageURL = window.location.pathname + window.location.search;
+        this.current = detailVolume(window.location.hash);
+        if (this.current === null) previousHash = window.location.hash;
+        historyListener = event => {
+          if (pageURL !== window.location.pathname + window.location.search) return;
+          const next = detailVolume(window.location.hash);
+          if (next === null && this.current === null) return;
+          // HTMX restores whole pages on popstate; this is navigation within the
+          // mounted series page. Do not replace its DOM or lose scroll/drafts.
+          event.stopImmediatePropagation();
+          if (next === null) this.leaveDetail();
+          else this.enterDetail(next, "issues");
+        };
+        window.addEventListener("popstate", historyListener, true);
+      }
+      metadata.init.call(this); this.reload();
+    },
     destroy() {
       active = false; clearTimeout(timer); clearTimeout(toastTimer);
       metadata.destroy.call(this);
+      if (historyListener && typeof window !== "undefined")
+        window.removeEventListener("popstate", historyListener, true);
     },
     dismissToast() {
       if (toastTimer != null) clearTimeout(toastTimer);
@@ -234,7 +262,7 @@ function tpbShelf(sid) {
       try {
         const data = await tpbRequest(sid);
         if (ticket !== generation || !active) return;
-        if (!data.enabled) { this.shelf.enabled=false; return; }
+        if (!data.enabled) { this.shelf.enabled=false; this.detailLoaded=true; return; }
         const assigned = new Set();
         this.groups = data.books.map(b => {
           const info = data.details[b.volume];
@@ -259,7 +287,7 @@ function tpbShelf(sid) {
         if (["queued","running"].includes(oldDiscovery?.phase) &&
             !["queued","running"].includes(data.discovery?.phase) && data.discovery?.status)
           this.reportNotice(data.discovery.status, data.discovery.phase === "completed" ? "success" : "warning");
-        if (this.current && !this.group) this.$refs.actions.close();
+        this.detailLoaded = true; this.detailLoadError = "";
         const assembling = this.groups.some(g => g.build.queued || g.progress != null);
         const publishing = ["queued","running","review","deferred","waiting"].includes(data.publication?.phase)
           || this.groups.some(g => g.status === "Awaiting publication");
@@ -268,6 +296,7 @@ function tpbShelf(sid) {
         timer = setTimeout(() => this.reload(), assembling ? 1000 : (publishing || covers || discovering) ? 5000 : 45000);
       } catch(e) {
         if (ticket !== generation || !active) return;
+        this.detailLoadError = e.message;
         if (this.activity[0]?.text !== e.message) this.reportNotice(e.message,"warning");
         // A temporary admission pause during publication must not stop live progress.
         timer = setTimeout(() => this.reload(), 5000);
@@ -295,10 +324,61 @@ function tpbShelf(sid) {
       const file = kind === "cbz" ? g.build.file : kind === "thumb" ? g.cover.thumb : g.cover.file;
       return file ? "/api/v1/tpb/" + sid + "/file/" + g.volume + "/" + kind + "?v=" + file : null;
     },
-    actions(g) {
+    actions(g, tab="issues") {
+      if (!g) return;
       this.closeManagement();
-      this.current = g.volume; this.error = ""; this.notice = ""; this.link = ""; this.transferReview=null;
-      this.$refs.actions.showModal();
+      if (this.current === null && typeof window !== "undefined") {
+        previousHash = window.location.hash;
+        const state = {...window.history.state, pullboxTpbDetail: sid};
+        window.history.pushState(state, "", pageURL + "#tpb-" + g.volume);
+      } else if (typeof window !== "undefined" && this.current !== g.volume) {
+        window.history.replaceState(window.history.state, "", pageURL + "#tpb-" + g.volume);
+      }
+      this.enterDetail(g.volume, tab);
+    },
+    enterDetail(volume, tab="issues") {
+      if (this.current === null) {
+        previousScroll = content()?.scrollTop || 0;
+        previousFocus = typeof document !== "undefined" ? document.activeElement : null;
+      }
+      this.current = volume;
+      this.detailTab = tab; this.detailMenu = false;
+      this.error = ""; this.notice = ""; this.noticeKind = ""; this.link = ""; this.transferReview=null;
+      this.$nextTick(() => {
+        this.$refs.detailHeading?.focus({preventScroll:true});
+        if (content()) content().scrollTop = 0;
+      });
+    },
+    closeDetail() {
+      if (typeof window !== "undefined") {
+        if (window.history.state?.pullboxTpbDetail === sid) {
+          window.history.back();
+          return;
+        }
+        window.history.replaceState(window.history.state, "", pageURL + previousHash);
+      }
+      this.leaveDetail();
+    },
+    leaveDetail() {
+      if (this.$refs.editor?.open) this.$refs.editor.close();
+      this.current = null; this.detailMenu = false;
+      this.error = ""; this.notice = ""; this.noticeKind = ""; this.link = ""; this.transferReview = null;
+      this.$nextTick(() => {
+        if (content()) content().scrollTop = previousScroll;
+        if (previousFocus?.isConnected) previousFocus.focus({preventScroll:true});
+      });
+    },
+    selectDetailTab(tab) {
+      if (!["issues","cover","details"].includes(tab)) return;
+      this.detailTab = tab; this.detailMenu = false;
+    },
+    moveDetailTab(key) {
+      const tabs = ["issues","cover","details"];
+      const index = tabs.indexOf(this.detailTab);
+      const next = key === "Home" ? tabs[0] : key === "End" ? tabs.at(-1) :
+        tabs[(index + (key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length];
+      this.selectDetailTab(next);
+      this.$nextTick(() => this.$refs.detailTabs?.querySelector('[aria-selected="true"]')?.focus());
     },
     async discoverTPBs() {
       if (this.discoveryBusy || ["queued","running"].includes(this.shelf.discovery?.phase)) return;
@@ -392,7 +472,7 @@ function tpbShelf(sid) {
         this.reportNotice(action === "approve" ? "Cover approved." :
           action === "assemble" && g ? "TPB " + g.volume + " queued for assembly." : resp.queued + " queued","success");
         await this.reload();
-        if (!["find","find_isbn","assemble"].includes(action)) this.$refs.actions.close();
+        // Keep the dedicated page open after approval or restoring a cover.
       } catch(e) { this.error=e.message; this.reportNotice(e.message,"warning"); }
       finally { this.actionBusy=false; }
     },
@@ -405,12 +485,13 @@ function tpbShelf(sid) {
       try {
         await tpbRequest(sid+"/cover/"+this.current+"?revision="+this.shelf.revision,"POST",body);
         await this.reload();
+        this.reportNotice("Cover preview uploaded.", "success");
       } catch(e) { this.error = e.message; }
       input.value = "";
     },
     edit(volume, importing=false, publicationOnly=false) {
       this.closeManagement();
-      this.$refs.actions.close();
+      this.detailMenu = false;
       this.error = ""; this.raw = ""; this.review = null;
       this.importOpen = importing; this.importNotice = "";
       this.editingRevision = this.shelf.revision;
