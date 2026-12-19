@@ -32,6 +32,7 @@ from pullbox.services.tpb.maps import (
     eligible,
     isbn_key,
     hydrate_pending,
+    ref_label,
     matches,
     preferences,
     put,
@@ -380,7 +381,7 @@ async def prepare_issues(
     targets, notices = [], []
     for n in positions:
         ref = refs[n]
-        label = ref.get("number") or f"CV {ref.get('comicvine_id')}"
+        label = ref_label(ref)
         item = items.get(ref["issue_id"])
         pending = ref["issue_id"] is None
         if item and item["owned"]:

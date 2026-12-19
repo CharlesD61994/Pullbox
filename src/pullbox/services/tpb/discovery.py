@@ -64,6 +64,8 @@ def select_target(rows, records, automatic: bool, now: float) -> int | None:
 
 
 def identity(ref: dict) -> tuple:
+    if ref.get("series_name"):
+        return ("external", sources.norm(ref["series_name"]), str(ref["number"]))
     if ref.get("series_id") is not None and ref.get("number") is not None:
         return ("number", ref["series_id"], str(ref["number"]))
     if ref.get("comicvine_id") is not None:
@@ -98,31 +100,17 @@ def compatible_existing(old: dict, new: dict) -> bool:
 
 
 async def references(db, sid: int, series: str, product: sources.Product) -> list[Ref]:
-    """Resolve only exact known crossover identities. Pending main-series numbers
-    are supported by maps.resolve and hydrated as issues reach the catalogue.
+    """Retain explicit external issue identities even before catalogue matching.
+
+    The map resolver binds only a unique local series/issue; otherwise the
+    named reference remains pending and cannot be assembled.
     """
     result = []
     for segment in product.segments:
         if sources.norm(segment.series) == sources.norm(series):
             result.extend(Ref(series_id=sid, number=str(n)) for n in segment.numbers)
-            continue
-        # Use an exact normalized name. Never silently choose a different run or
-        # fabricate a cross-series reference when its issue is not yet catalogued.
-        rows = (await db.execute(select(Series.id, Series.title))).all()
-        matches = [i for i, name in rows if sources.norm(name) == sources.norm(segment.series)]
-        if len(matches) != 1:
-            raise ValueError(f"Crossover series {segment.series!r} is missing or ambiguous")
-        for n in segment.numbers:
-            items = (await db.scalars(select(Issue).where(
-                Issue.series_id == matches[0], Issue.issue_number_text == str(n),
-                Issue.issue_type.in_([IssueType.ISSUE, IssueType.ANNUAL,
-                                     IssueType.SPECIAL, IssueType.ONE_SHOT]),
-            ))).all()
-            if len(items) != 1:
-                raise ValueError(f"Crossover {segment.series} #{n} needs an exact catalogue match")
-            i = items[0]
-            result.append(Ref(issue_id=i.id, comicvine_id=i.comicvine_id,
-                              series_id=i.series_id, number=i.issue_number_text))
+        else:
+            result.extend(Ref(series_name=segment.series, number=str(n)) for n in segment.numbers)
     if not result:
         raise ValueError("Contents are not an explicit complete issue list")
     return result
@@ -221,6 +209,10 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
         occupied.update(ref_keys(book))
         seen.add(volume)
         total += len(book["issues"])
+        for ref in book["issues"]:
+            if ref.get("series_name"):
+                notices.append(f"TPB {volume}: {ref['series_name']} #{ref['number']} "
+                               "awaiting exact catalogue match; add the series or assign the issue in Boundaries")
         if book["confidence"] == "estimated":
             notices.append(f"TPB {volume}: confirm the collected issues before assembly")
     if additions:

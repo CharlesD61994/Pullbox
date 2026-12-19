@@ -107,11 +107,21 @@
             <h3>Reading order</h3>
             <small x-show="book.issue_range" x-text="'Range: '+book.issue_range?.join(' – ')"></small>
             <template x-for="(r,i) in book.issues || []" :key="i">
-              <div class="tp-bar tp-editor-order">
-                <span x-text="(i+1)+'. '+refLabel(r)"></span>
-                <button aria-label="Move up" @click="move(i,i-1)">↑</button>
-                <button aria-label="Move down" @click="move(i,i+1)">↓</button>
-                <button aria-label="Remove issue" @click="book.issues.splice(i,1)">×</button>
+              <div>
+                <div class="tp-bar tp-editor-order">
+                  <span x-text="(i+1)+'. '+refLabel(r)"></span>
+                  <button aria-label="Move up" @click="move(i,i-1)">↑</button>
+                  <button aria-label="Move down" @click="move(i,i+1)">↓</button>
+                  <button aria-label="Remove issue" @click="book.issues.splice(i,1)">×</button>
+                </div>
+                <template x-if="r.series_name">
+                  <details x-data="{replacementCV:''}">
+                    <summary>Assign missing issue</summary>
+                    <small>Add the exact series to Pullbox for automatic matching, or enter the confirmed Comic Vine issue ID below.</small>
+                    <label>Comic Vine issue ID<input type="number" min="1" step="1" x-model="replacementCV"></label>
+                    <button type="button" :disabled="!replacementCV || +replacementCV<=0" @click="replaceExternal(i,replacementCV)">Assign issue</button>
+                  </details>
+                </template>
               </div>
             </template>
             <div class="tp-pair">

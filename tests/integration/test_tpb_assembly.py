@@ -2390,3 +2390,62 @@ async def test_komga_repair_rechecks_file_and_updates_only_metadata(tmp_path):
         assert await repair.apply_action(client, settings, Path("/data"), actions[0], item) == "skipped"
     assert [method for method, _ in calls].count("PATCH") == 1
     assert path.read_bytes() == b"unchanged"
+
+
+
+async def test_discovered_annual_is_retained_until_exact_catalogue_match(library):
+    from datetime import date
+
+    from pullbox.services.tpb import discovery, discovery_sources as src
+    from pullbox.services.tpb.maps import Ref, catalog, hydrate_pending, resolve
+
+    factory, settings = library
+    annual = "Series 1 2026 Annual"
+    contents = f"Series 1 #1–2 and {annual} #1"
+    product = src.Product(3, "Season", "9781799508953", "DC Comics", date(2026, 10, 27),
+                          contents, src.parse_contents("Series 1", contents),
+                          "https://prhcomics.com/book/?isbn=9781799508953")
+    async with factory() as db:
+        report = await discovery.apply(db, 1, await db.get(Series, 1), "DC Comics",
+            src.SearchResult([product], True, [], True), set(), {}, settings.data_dir)
+        assert report["added"] == 1 and annual in " ".join(report["notices"])
+        await db.commit()
+        data = await shelf(1, None, db)
+        plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == 1))
+        b = data["books"][0]
+        assert len(b["issues"]) == 3
+        assert [r["issue_id"] for r in b["issues"]] == [1, 2, None]
+        assert b["issues"][2]["series_name"] == annual
+        assert "series_name" not in b["issues"][0]  # Existing archive hashes unchanged.
+        assert annual in " ".join(data["details"][3]["blockers"])
+        assert not data["details"][3]["eligible"]
+        assert resolve(Draft(books=[Book.model_validate(b)]), 1, data["items"]) == [b]
+        # Same title in the wrong year must not bind; no duplicate #1 from the parent.
+        db.add(Series(id=3, title="Series 1 Annual", sort_title="annual", year_start=2025))
+        db.add(Series(id=4, title="Series 1 Annual", sort_title="annual", year_start=2026))
+        db.add(Series(id=5, title="Series 1 Annual", sort_title="annual", year_start=2026))
+        await db.flush()
+        db.add(Issue(id=6, series_id=4, issue_type=IssueType.ANNUAL,
+                     issue_number=1.0, comicvine_id=106, status=IssueStatus.WANTED))
+        await db.commit()
+        refs = [Ref(**r) for r in b["issues"]]
+        items = await catalog(db, 1, refs, data_dir=settings.data_dir)
+        assert hydrate_pending(plan.books, 1, items) == plan.books
+        # Even the duplicate run without issues must prevent automatic matching.
+        await db.delete(await db.get(Series, 5))
+        await db.commit()
+    await worker.cycle(factory, settings, "build")
+    async with factory() as db:
+        data = await shelf(1, None, db)
+        b = data["books"][0]
+        assert [r["issue_id"] for r in b["issues"]] == [1, 2, 6]
+        assert not data["details"][3]["eligible"]  # Annual is still wanted.
+        path = settings.library_root / "6.cbz"
+        path.write_bytes((settings.library_root / "1.cbz").read_bytes())
+        (await db.get(Issue, 6)).status = IssueStatus.OWNED
+        db.add(LibraryFile(issue_id=6, file_name=path.name, file_path=str(path),
+            file_size=path.stat().st_size, file_modified_at=datetime.now(UTC),
+            file_format=FileFormat.CBZ, library_root_id=1))
+        await db.commit()
+        data = await shelf(1, None, db)
+        assert data["details"][3]["eligible"]

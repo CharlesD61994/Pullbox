@@ -448,3 +448,22 @@ test("JSON import is only a draft, and a failed save retains the exact review fo
   assert.equal(c.error,"Save failed.");assert.equal(c.busy,false);
   c.destroy();
 });
+
+
+test("named external issues retain the series label and manual assignment retains reading order", () => {
+  const t=detailNavigation(), c=t.component;
+  c.shelf.books[0].issues=[{issue_id:11},{series_name:"Series 2026 Annual",number:"1",issue_id:null},{issue_id:12}];
+  c.edit();
+  c.openBook(0);
+  assert.equal(c.refLabel(c.book.issues[1]),"Series 2026 Annual #1 · Pending catalogue");
+  c.replaceExternal(1,0);
+  assert.equal(c.book.issues[1].series_name,"Series 2026 Annual");
+  c.replaceExternal(1,123456);
+  assert.equal(c.book.issues[0].issue_id,11);
+  assert.equal(c.book.issues[1].comicvine_id,123456);
+  assert.equal(c.book.issues[2].issue_id,12);
+  assert.equal(c.book.confidence,"manual");
+  assert.equal(c.shelf.books[0].issues[1].series_name,"Series 2026 Annual");
+  assert.equal(c.editorDirty,true);
+  c.destroy();
+});

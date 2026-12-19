@@ -48,6 +48,8 @@ class Ref(Strict):
     issue_id: PositiveInt | None = None
     series_id: PositiveInt | None = None
     number: str | None = None
+    # A publisher-named external issue whose exact local identity is not yet known.
+    series_name: str | None = Field(None, min_length=1, max_length=230)
 
 
 class Book(Strict):
@@ -122,11 +124,56 @@ async def preferences(db: AsyncSession) -> Preferences:
     return Preferences.model_validate(await state(db, "settings"))
 
 
+INDIVIDUAL_KINDS = {IssueType.ISSUE, IssueType.ANNUAL, IssueType.SPECIAL, IssueType.ONE_SHOT}
+REF_FIELDS = ("comicvine_id", "issue_id", "series_id", "number")
+
+
+def name_key(value: str) -> str:
+    return " ".join(re.findall(r"\w+", value.casefold()))
+
+
+def external_name_matches(expected: str, title: str, year: int | None) -> bool:
+    """Only exact titles, or exact special/annual titles with a verified year."""
+    name, actual = name_key(expected), name_key(title)
+    if name in {"annual", "special", "one shot"}:
+        return False  # Not a unique series title.
+    if name == actual:
+        return True
+    # Publishers may include the annual's year in the title while the metadata
+    # provider stores it in the series year. Never match a different year's run.
+    match = re.fullmatch(r"(.+) ((?:19|20)\d{2}) (annual|special|one shot)", name)
+    if match and year == int(match[2]):
+        return actual in {f"{match[1]} {match[3]}", f"{match[1]} {match[3]} {match[2]}"}
+    return False
+
+
+def dump_ref(ref: Ref) -> Record:
+    # Do not add a null field to old maps: their build/recovery hashes stay stable.
+    return ref.model_dump(exclude={"series_name"} if ref.series_name is None else set())
+
+
+def ref_label(ref: Record) -> str:
+    if ref.get("series_name"):
+        return f"{ref['series_name']} #{ref['number']}"
+    return f"#{ref['number']}" if ref.get("number") else f"CV {ref.get('comicvine_id')}"
+
+
 async def catalog(
     db: AsyncSession, sid: int, refs: list[Ref], *, data_dir: Path | None = None
 ) -> dict[int, Record]:
     ids = {r.issue_id for r in refs if r.issue_id}
     cvs = {r.comicvine_id for r in refs if r.comicvine_id}
+    # Determine uniqueness across series, not just issues. Two same-title runs
+    # must remain ambiguous even when only one has catalogued issue #1.
+    external = {name_key(r.series_name): r.series_name for r in refs if r.series_name}
+    external_ids = {}
+    if external:
+        series_rows = (await db.execute(select(Series.id, Series.title, Series.year_start))).all()
+        for key, name in external.items():
+            candidates = [i for i, title, year in series_rows
+                          if i != sid and external_name_matches(name, title, year)]
+            if len(candidates) == 1:
+                external_ids[key] = candidates[0]
     q = (
         select(
             Issue.id,
@@ -144,7 +191,8 @@ async def catalog(
         .join(Series, Series.id == Issue.series_id)
         .outerjoin(LibraryFile, LibraryFile.issue_id == Issue.id)
         .outerjoin(LibraryRoot, LibraryRoot.id == LibraryFile.library_root_id)
-        .where(or_(Series.id == sid, Issue.id.in_(ids), Issue.comicvine_id.in_(cvs)))
+        .where(or_(Series.id == sid, Issue.id.in_(ids), Issue.comicvine_id.in_(cvs),
+                   Series.id.in_(set(external_ids.values()))))
         .order_by(Issue.issue_number, Issue.id)
     )
     items = {}
@@ -171,6 +219,10 @@ async def catalog(
             root_enabled=bool(enabled),
             tpb_owned=False,
         )
+    for item in items.values():
+        names = [name for name, series in external_ids.items() if series == item["series_id"]]
+        if names:
+            item["external_names"] = names
     candidates = {
         i for i, item in items.items()
         if not item["has_file"] and item["status"] in {"owned", "wanted", "skipped"}
@@ -192,7 +244,7 @@ async def catalog(
 
 
 def matches(ref: Record, item: Record | None) -> bool:
-    return bool(item and all(item[k] == v for k, v in ref.items() if v is not None))
+    return bool(item and all(item.get(k) == v for k, v in ref.items() if v is not None))
 
 
 def reference_indexes(sid: int, items: dict[int, Record]) -> tuple[dict, dict]:
@@ -206,10 +258,12 @@ def reference_indexes(sid: int, items: dict[int, Record]) -> tuple[dict, dict]:
 
 
 def reference(item: Record) -> Record:
-    return {k: item[k] for k in Ref.model_fields}
+    return {k: item[k] for k in REF_FIELDS}
 
 
 def reference_identity(ref: Record) -> tuple:
+    if ref.get("series_name"):
+        return ("external", name_key(ref["series_name"]), ref["number"])
     if ref["issue_id"] is not None:
         return ("local", ref["issue_id"])
     if ref["comicvine_id"] is not None:
@@ -217,7 +271,14 @@ def reference_identity(ref: Record) -> tuple:
     return ("number", ref["series_id"], ref["number"])
 
 
-def pending_match(ref: Record, sid: int, cvs: dict, numbers: dict) -> Record | None:
+def pending_match(ref: Record, sid: int, cvs: dict, numbers: dict,
+                  items: dict[int, Record] | None = None) -> Record | None:
+    if ref.get("series_name"):
+        candidates = [item for item in (items or {}).values()
+                      if name_key(ref["series_name"]) in item.get("external_names", [])
+                      and item["number"] == ref["number"]
+                      and item["kind"] in INDIVIDUAL_KINDS]
+        return reference(candidates[0]) if len(candidates) == 1 else None
     if ref["comicvine_id"] is not None:
         item = cvs.get(ref["comicvine_id"])
     elif ref["series_id"] == sid and ref["number"] is not None:
@@ -231,16 +292,19 @@ def hydrate_pending(books: list[Record], sid: int, items: dict[int, Record]) -> 
     """Bind future references only when their exact catalog identities become available."""
     cvs, numbers = reference_indexes(sid, items)
     result = []
+    assigned = {r["issue_id"] for b in books for r in b["issues"] if r["issue_id"] is not None}
     for book in books:
         refs = book["issues"]
         used = {r["issue_id"] for r in refs if r["issue_id"] is not None}
         updated = []
         for ref in refs:
             found = (
-                pending_match(ref, sid, cvs, numbers) if ref["issue_id"] is None else None
+                pending_match(ref, sid, cvs, numbers, items) if ref["issue_id"] is None else None
             )
-            if found and found["issue_id"] not in used:
+            if (found and found["issue_id"] not in used
+                    and (not ref.get("series_name") or found["issue_id"] not in assigned)):
                 used.add(found["issue_id"])
+                assigned.add(found["issue_id"])
                 updated.append(found)
             else:
                 updated.append(ref)
@@ -271,17 +335,22 @@ def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
                 selected.append(
                     reference(found)
                     if found
-                    else Ref(series_id=sid, number=str(num)).model_dump()
+                    else dump_ref(Ref(series_id=sid, number=str(num)))
                 )
         for r in b.issues:
-            ref = r.model_dump()
+            ref = dump_ref(r)
+            if r.series_name:
+                if r.issue_id or r.comicvine_id or r.series_id or not r.number or not re.fullmatch(r"\d+", r.number):
+                    raise ValueError("Named external references require a series title and issue number only.")
+                selected.append(pending_match(ref, sid, cvs, numbers, items) or ref)
+                continue
             if r.issue_id is not None:
                 found = items.get(r.issue_id)
                 if found and matches(ref, found):
                     selected.append(reference(found))
                     continue
             else:
-                found = pending_match(ref, sid, cvs, numbers)
+                found = pending_match(ref, sid, cvs, numbers, items)
                 if found:
                     selected.append(found)
                     continue
@@ -355,9 +424,7 @@ def assembly_blockers(book: Record, items: dict[int, Record]) -> list[str]:
     if book["confidence"] == "estimated":
         reasons.append("Boundaries require confirmation (Manual or Verified).")
     for ref in book["issues"]:
-        label = (
-            f"#{ref['number']}" if ref["number"] else f"CV {ref['comicvine_id']}"
-        )
+        label = ref_label(ref)
         if ref["issue_id"] is None:
             reasons.append(f"Issue {label}: not yet catalogued or mapping needs review.")
             continue

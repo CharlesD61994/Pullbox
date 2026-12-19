@@ -285,7 +285,8 @@ function tpbShelf(sid) {
           const info = data.details[b.volume];
           const rows = b.issues.map((r,i) => {
             if (r.issue_id == null) return {...r,pending_key:b.volume+"-"+i,number:r.number || "CV "+r.comicvine_id,
-              series_id:r.series_id || sid,title:"Not yet catalogued",status:"Pending catalogue",kind:"issue",owned:false};
+              series_id:r.series_name ? null : (r.series_id || sid),series:r.series_name || null,
+              title:r.series_name ? "Awaiting catalogue match" : "Not yet catalogued",status:"Pending catalogue",kind:"issue",owned:false};
             assigned.add(r.issue_id);
             return info.invalid.includes(r.issue_id) ? {...r,title:"Mapping needs review",status:"missing"} : data.items[r.issue_id];
           });
@@ -336,6 +337,7 @@ function tpbShelf(sid) {
     },
     refLabel(r, items=this.shelf.items) {
       const item = items[r.issue_id] || Object.values(items).find(x => r.comicvine_id && r.comicvine_id === x.comicvine_id);
+      if (r.series_name) return r.series_name+" #"+r.number+" · Pending catalogue";
       return item ? this.label(item) : (r.number ? "Issue #"+r.number : r.comicvine_id ? "Comic Vine "+r.comicvine_id : "Issue ID "+r.issue_id);
     },
     media(g, kind) {
@@ -644,6 +646,12 @@ function tpbShelf(sid) {
       delete this.book.issue_range;
       this.book.issues ||= [];
       this.book.issues.push(ref);
+    },
+    replaceExternal(i, cv) {
+      if (this.editorLocked || !this.book?.issues?.[i]?.series_name ||
+          !Number.isSafeInteger(Number(cv)) || Number(cv) <= 0) return;
+      this.book.issues.splice(i,1,{comicvine_id:Number(cv)});
+      this.book.confidence="manual";
     },
     removeBook() {
       if (confirm("Remove this TPB from the map? Its managed reader copy will be retired after saving.")) {

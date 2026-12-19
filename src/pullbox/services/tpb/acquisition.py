@@ -56,6 +56,17 @@ async def resolve_pending(db, sid, ref):
     from pullbox.models.series import Series
     from .covers import norm
 
+    if ref.get("series_name"):
+        from .maps import Ref, catalog, pending_match, reference_indexes, ref_label
+
+        items = await catalog(db, sid, [Ref(**ref)])
+        cvs, numbers = reference_indexes(sid, items)
+        found = pending_match(ref, sid, cvs, numbers, items)
+        if not found:
+            raise ValueError(f"{ref_label(ref)}: add the exact series to the catalogue or "
+                             "assign its Comic Vine issue ID in Boundaries")
+        return await db.get(Issue, found["issue_id"])
+
     parent = await db.get(Series, sid)
     if not parent or not parent.comicvine_id:
         raise ValueError("Parent series has no Comic Vine identity")
