@@ -35,13 +35,16 @@
     <template x-if="editorPage==='boundaries' && !review && editorPanel==='list'">
       <div class="tp-stack">
         <div class="tp-editor-toolbar">
-          <button type="button" :disabled="editorLocked || editorDirty" @click="discoverFromBoundaries()" x-text="discoveryRunning ? 'Discovering TPBs…' : 'Discover TPBs now'"></button>
+          <button type="button" :disabled="editorLocked || editorDirty || discoveryRunning" @click="discoverFromBoundaries()" x-text="discoveryRunning ? 'Discovering TPBs…' : 'Discover TPBs now'"></button>
           <button type="button" class="tp-main" :disabled="editorLocked" @click="preview()">Preview changes</button>
           <button type="button" x-show="shelf.batch && draft.length" :disabled="editorBatchCoverDisabled" @click="findBoundaryCovers()" x-text="!editorMissingCovers && !editorDirty ? 'Covers complete' : 'Find missing covers'"></button>
         </div>
         <small x-show="editorDirty && !editorStale">Save or discard your draft before discovering TPBs or searching for covers in bulk.</small>
         <div x-show="shelf.discovery?.status || shelf.discovery?.notices?.length || shelf.discovery?.diagnostics?.length" class="tp-editor-discovery">
           <p role="status" :class="{warn:['attention','failed'].includes(shelf.discovery?.phase)}" x-text="shelf.discovery?.status"></p>
+          <template x-for="u in (shelf.discovery?.unmapped || [])" :key="u.isbn">
+            <small x-text="'TPB '+u.volume+' · '+u.title+' · '+u.published+' · ISBN '+u.isbn+' · Awaiting explicit contents'"></small>
+          </template>
           <details x-show="shelf.discovery?.notices?.length || shelf.discovery?.diagnostics?.length">
             <summary>Discovery details</summary>
             <template x-for="(message,i) in (shelf.discovery?.notices || [])" :key="i"><p class="warn" x-text="message"></p></template>

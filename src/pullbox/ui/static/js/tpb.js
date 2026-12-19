@@ -118,7 +118,10 @@ function tpbAssemblyStatus(info, total, data) {
 function tpbIssueRange(rows, sid) {
   const exact = rows.map(r => (r.series_id === sid ? "" : (r.series || "Other series") + " ") + "#" + r.number).join(", ");
   if (!rows.length) return { exact, short: "" };
-  if (rows.some(r => r.series_id !== sid)) return { exact, short: "Multi-series" };
+  const runs = new Set(rows.filter(r=>r.series_id != null).map(r=>r.series_id));
+  if (runs.size > 1) return { exact, short: "Multi-series" };
+  if (rows.some(r=>r.series_id == null)) return {exact, short:"Pending catalogue"};
+  if (!runs.has(sid)) return {exact, short:rows[0].series || "Related series"};
   const numbers = rows.map(r => String(r.number));
   const consecutive = numbers.every((n,i) => /^(0|[1-9][0-9]*)$/.test(n) &&
     Number.isSafeInteger(Number(n)) && (i===0 || Number(n)===Number(numbers[i-1])+1));
@@ -128,13 +131,14 @@ function tpbIssueRange(rows, sid) {
 }
 
 function tpbCardWarnings(g, data) {
-  const notes = [...(g.blockers || [])];
+  const notes = (g.blockers || []).filter(note =>
+    !/^(Issue .*: (wanted|downloading|skipped), not owned\.|Issue .*: not yet catalogued or mapping needs review\.)$/i.test(note));
+  if (g.rows?.some(r=>r.series_name && r.issue_id == null))
+    notes.push("Related issue needs a catalogue match");
   if (g.missing_extras) notes.push("Missing extras: " + g.missing_extras);
-  if (!g.cover.queued && !g.approved && g.cover.status !== "Low resolution")
-    notes.push(g.cover.status || "Cover missing");
+  if (!g.cover.queued && !g.approved && /wrong edition|manual review|invalid|rejected/i.test(g.cover.status || ""))
+    notes.push(g.cover.status);
   if (g.build.error) notes.push(g.build.status || "Assembly failed");
-  if (g.build.file && !g.published && !tpbInPlace(data) && !g.build.error && !g.build.queued && g.progress == null)
-    notes.push("Local CBZ only · original issues retained");
   if (g.status === "Awaiting publication" && g.publicationReason) notes.push(g.publicationReason);
   for (const tr of g.transfers || []) {
     if (tr.phase !== "retired") notes.push("Transfer · " + tr.phase);
@@ -243,7 +247,8 @@ function tpbShelf(sid) {
     },
     get activeSummary() {
       const tasks = [];
-      if (this.discoveryBusy || ["queued","running"].includes(this.shelf.discovery?.phase)) tasks.push("Discovering TPBs");
+      if (this.discoveryBusy || ["queued","running"].includes(this.shelf.discovery?.phase)) tasks.push(this.shelf.discovery?.progress ?
+        "Discovering TPBs · "+this.shelf.discovery.progress.checked+"/"+this.shelf.discovery.progress.isbns+" ISBNs" : "Discovering TPBs");
       if (this.metadataRunning || this.metadataBusy) tasks.push("Komga repair");
       if (this.groups.some(g=>g.cover.queued)) tasks.push("Finding covers");
       if (this.groups.some(g=>g.progress != null || g.build.queued)) tasks.push("Assembling");
@@ -304,12 +309,12 @@ function tpbShelf(sid) {
         const oldDiscovery = this.shelf.discovery;
         this.shelf = data;
         this.syncEditor();
-        if (oldDiscovery?.phase === "attention" && data.discovery?.phase === "completed" &&
+        if (["attention","failed"].includes(oldDiscovery?.phase) && !["attention","failed"].includes(data.discovery?.phase) &&
             this.toast?.kind === "warning" && this.toast.text === oldDiscovery.status)
           this.dismissToast();
         if (["queued","running"].includes(oldDiscovery?.phase) &&
             !["queued","running"].includes(data.discovery?.phase) && data.discovery?.status)
-          this.reportNotice(data.discovery.status, data.discovery.phase === "completed" ? "success" : "warning");
+          this.reportNotice(data.discovery.status, data.discovery.phase === "completed" ? "success" : data.discovery.phase === "partial" ? "info" : "warning");
         this.detailLoaded = true; this.detailLoadError = "";
         const assembling = this.groups.some(g => g.build.queued || g.progress != null);
         const publishing = ["queued","running","review","deferred","waiting"].includes(data.publication?.phase)
@@ -449,7 +454,7 @@ function tpbShelf(sid) {
         const data = await tpbRequest(sid+"/prepare-issues","POST",
           {volume:g.volume,positions,revision:this.shelf.revision});
         const reports=[...data.notices];
-        let warning=reports.length>0 || !data.targets.length;
+        let warning=reports.length>0;
         for (const target of data.targets) {
           const label=target.series+" #"+target.number+(target.title ? " · "+target.title : "");
           if (target.review && !confirm("Catalogue match: "+label+". Search this individual issue?")) {
@@ -537,7 +542,7 @@ function tpbShelf(sid) {
       return this.editorReady && (JSON.stringify(this.draft) !== this.editorBaseline || this.override !== this.editorModeBaseline);
     },
     get editorLocked() {
-      return !this.editorReady || this.busy || this.discoveryRunning || this.editorStale;
+      return !this.editorReady || this.busy || this.editorStale;
     },
     get editorTitle() {
       if (this.editorPage === "publication") return "Publication settings";

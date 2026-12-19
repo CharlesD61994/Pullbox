@@ -31,11 +31,11 @@ from pullbox.services.tpb.maps import (
     edition_key,
     eligible,
     isbn_key,
-    hydrate_pending,
-    ref_label,
     matches,
     preferences,
     put,
+    reconcile_map,
+    ref_label,
     resolve,
     state,
 )
@@ -209,7 +209,8 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         items = await catalog(db, sid, [Ref(**r) for b in plan.books for r in b["issues"]] + proposed_refs)
     else:
         items = await items_for(db, plan)
-    keys = [fn(sid, b) for b in plan.books for fn in (edition_key, build_key, isbn_key)]
+    books = await reconcile_map(db, sid, plan.books, items)
+    keys = [fn(sid, b) for b in books for fn in (edition_key, build_key, isbn_key)]
     records = dict(
         (await db.execute(select(TPBState.key, TPBState.value).where(TPBState.key.in_(keys)))).all()
     )
@@ -228,7 +229,7 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
             issue_count=len(review["sources"]),
         ))
     details = {}
-    for b in plan.books:
+    for b in books:
         key = build_key(sid, b)
         art = records.get(edition_key(sid, b), {})
         build = records.get(key, {})
@@ -252,13 +253,13 @@ async def shelf(sid: int, _user: InteractiveOperatorUser, db: DbSession) -> dict
         enabled=True,
         items=items,
         details=details,
-        books=plan.books,
+        books=books,
         revision=plan.revision,
         mode=plan.mode,
         default_mode=prefs.mode,
         in_place=prefs.in_place,
         batch=prefs.batch,
-        discovery=discovery.public_report(discovery_report, sid, plan.books, items),
+        discovery=discovery.public_report(discovery_report, sid, books, items),
         publication=await publication_status(db, "automatic-transfer" if prefs.in_place else "publication", sid),
     )
 
@@ -371,7 +372,11 @@ async def prepare_issues(
     """Resolve reviewed boundary references and return missing native targets only."""
     from pullbox.models.issue import Issue
     from pullbox.services.search_targets import arc_issue_acquisition_filter
-    from pullbox.services.tpb.acquisition import INDIVIDUAL_TYPES, acquisition_blocker, resolve_pending
+    from pullbox.services.tpb.acquisition import (
+        INDIVIDUAL_TYPES,
+        acquisition_blocker,
+        resolve_pending,
+    )
 
     await enabled(db)
     plan = await series_plan(db, sid)
@@ -385,7 +390,10 @@ async def prepare_issues(
     if not positions or any(n < 0 or n >= len(refs) for n in positions):
         raise HTTPException(422, "Select valid issues from this TPB.")
     items = await items_for(db, plan)
+    mapped = await reconcile_map(db, sid, plan.books, items)
+    refs = next(b["issues"] for b in mapped if b["volume"] == body.volume)
     targets, notices = [], []
+    prepared = set()
     for n in positions:
         ref = refs[n]
         label = ref_label(ref)
@@ -415,13 +423,24 @@ async def prepare_issues(
             if not allowed:
                 raise ValueError("Already owned, queued, not released, or not eligible")
             series = await db.get(Series, issue.series_id)
-            targets.append(dict(issue_id=issue_id, number=issue.effective_issue_number_text,
-                                title=issue.title, series=series.title, review=pending))
+            if issue_id not in prepared:
+                targets.append(dict(issue_id=issue_id, number=issue.effective_issue_number_text,
+                                    title=issue.title, series=series.title, year=series.year_start,
+                                    review=pending, position=n))
+                prepared.add(issue_id)
         except Exception as exc:
             notices.append(f"{label}: {str(exc)[:180]}")
     # Hydrate only exact identities now present, with the normal version check.
     refreshed = await items_for(db, plan)
-    updated = hydrate_pending(plan.books, sid, refreshed)
+    updated = await reconcile_map(db, sid, plan.books, refreshed)
+    final = next(b["issues"] for b in updated if b["volume"] == body.volume)
+    confirmed = []
+    for target in targets:
+        if final[target.pop("position")]["issue_id"] == target["issue_id"]:
+            confirmed.append(target)
+        else:
+            notices.append("Ambiguous or overlapping catalogue match. Check the boundaries.")
+    targets = confirmed
     if updated != plan.books:
         plan.books = updated
     await commit(db, request)

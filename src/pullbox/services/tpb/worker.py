@@ -34,11 +34,11 @@ from .maps import (
     edition_key,
     effective_book,
     eligible,
-    hydrate_pending,
     isbn_key,
     matches,
     preferences,
     put,
+    reconcile_map,
     state,
 )
 from .ownership import identity, recovered_source, valid_manifest
@@ -378,14 +378,24 @@ async def cycle(
             # Include links to exact copies from older transfer journals.
             await db.commit()
             changed = False
+            # Include missing row IDs after a catalogue refresh, but do not
+            # reload every series and all of its library files on every tick.
+            known_ids = {r["issue_id"] for plan, _ in plans for book in plan.books
+                         for r in book["issues"] if r.get("issue_id") and r.get("comicvine_id")}
+            existing_ids = set()
+            ids = list(known_ids)
+            for offset in range(0, len(ids), 500):
+                existing_ids.update(await db.scalars(
+                    select(Issue.id).where(Issue.id.in_(ids[offset:offset + 500]))
+                ))
             for plan, _ in plans:
                 refs = [r for b in plan.books for r in b["issues"]]
-                if not any(r["issue_id"] is None for r in refs):
+                if not any(r["issue_id"] is None or (r.get("comicvine_id") and r["issue_id"] not in existing_ids) for r in refs):
                     continue
                 items = await catalog(
                     db, plan.series_id, [Ref(**r) for r in refs], data_dir=settings.data_dir
                 )
-                updated = hydrate_pending(plan.books, plan.series_id, items)
+                updated = await reconcile_map(db, plan.series_id, plan.books, items)
                 if updated != plan.books:
                     plan.books = updated
                     changed = True

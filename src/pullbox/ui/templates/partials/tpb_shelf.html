@@ -128,7 +128,7 @@
     </div>
   </dialog>
   <div class="tp-bar" x-show="selected.length || pendingSelected.length"><span x-text="(selected.length+pendingSelected.length)+' selected'"></span><button type="button" :disabled="searchBusy" @click="searchSelected()">Download selected missing issues</button><button @click="selected=[]; pendingSelected=[]">Clear selection</button></div>
-  <button x-show="manualTarget" @click="openIssueManualSearch({issueId:manualTarget.issue_id,issueNum:manualTarget.number,seriesTitle:manualTarget.series,seriesYear:''})">Review manual search results</button>
+  <button x-show="manualTarget" @click="openIssueManualSearch({issueId:manualTarget.issue_id,issueNum:manualTarget.number,seriesTitle:manualTarget.series,seriesYear:manualTarget.year || ''})">Review manual search results</button>
   <div x-show="!classic">
     <template x-for="g in groups" :key="g.volume">
       <article class="tp-card tp-volume-card">
@@ -233,7 +233,7 @@
           <span x-text="noticeKind==='progress' ? notice : toast?.text"></span>
           <button class="tp-text-button" x-show="toast && noticeKind!=='progress'" @click="dismissToast()" aria-label="Dismiss notification">×</button>
         </div>
-        <div class="tp-bar" x-show="manualTarget"><button @click="openIssueManualSearch({issueId:manualTarget.issue_id,issueNum:manualTarget.number,seriesTitle:manualTarget.series,seriesYear:''})">Review manual search results</button></div>
+        <div class="tp-bar" x-show="manualTarget"><button @click="openIssueManualSearch({issueId:manualTarget.issue_id,issueNum:manualTarget.number,seriesTitle:manualTarget.series,seriesYear:manualTarget.year || ''})">Review manual search results</button></div>
 
         <div x-ref="detailTabs" class="tp-detail-tabs" role="tablist" aria-label="TPB information"
           @keydown.arrow-left.prevent="moveDetailTab('ArrowLeft')" @keydown.arrow-right.prevent="moveDetailTab('ArrowRight')" @keydown.home.prevent="moveDetailTab('Home')" @keydown.end.prevent="moveDetailTab('End')">

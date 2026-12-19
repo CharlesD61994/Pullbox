@@ -11,10 +11,13 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pullbox.core.issue_numbers import format_issue_number, normalize_issue_number_text
 from pullbox.models.issue import Issue, IssueStatus, IssueType
 from pullbox.models.library import LibraryFile, LibraryRoot
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBState
+
+from .series_identity import child_kind, local_series, name_key, split_title
 
 type Record = dict[str, Any]
 Mode = Literal["legacy", "issues", "tpbs", "latest"]
@@ -128,33 +131,13 @@ INDIVIDUAL_KINDS = {IssueType.ISSUE, IssueType.ANNUAL, IssueType.SPECIAL, IssueT
 REF_FIELDS = ("comicvine_id", "issue_id", "series_id", "number")
 
 
-def name_key(value: str) -> str:
-    return " ".join(re.findall(r"\w+", value.casefold()))
-
-
-def external_name_parts(name: str) -> tuple[str, int | None]:
-    """Extract a publisher-supplied year from an annual/special title."""
-    name = name_key(name)
-    before = re.fullmatch(r"(.+) ((?:19|20)\d{2}) (annual|special|one shot)", name)
-    if before:
-        return f"{before[1]} {before[3]}", int(before[2])
-    after = re.fullmatch(r"(.+ (?:annual|special|one shot)) ((?:19|20)\d{2})", name)
-    if after:
-        return after[1], int(after[2])
-    return name, None
-
-
-def external_name_matches(expected: str, title: str, year: int | None) -> bool:
-    """Only exact titles, or exact special/annual titles with a verified year."""
-    name, actual = name_key(expected), name_key(title)
-    if name in {"annual", "special", "one shot"}:
-        return False  # Not a unique series title.
-    base, expected_year = external_name_parts(name)
-    if expected_year is None:
-        return name == actual
-    actual_base, actual_year = external_name_parts(actual)
-    return (base == actual_base and year == expected_year
-            and (actual_year is None or actual_year == expected_year))
+def number_key(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return normalize_issue_number_text(value)
+    except ValueError:
+        return value
 
 
 def dump_ref(ref: Ref) -> Record:
@@ -175,20 +158,22 @@ async def catalog(
     cvs = {r.comicvine_id for r in refs if r.comicvine_id}
     # Determine uniqueness across series, not just issues. Two same-title runs
     # must remain ambiguous even when only one has catalogued issue #1.
-    external = {name_key(r.series_name): r.series_name for r in refs if r.series_name}
-    external_ids = {}
-    if external:
-        series_rows = (await db.execute(select(Series.id, Series.title, Series.year_start))).all()
-        for key, name in external.items():
-            candidates = [i for i, title, year in series_rows
-                          if i != sid and external_name_matches(name, title, year)]
-            if len(candidates) == 1:
-                external_ids[key] = candidates[0]
+    names = list(dict.fromkeys(r.series_name for r in refs if r.series_name))
+    local = await local_series(db, sid, names)
+    external_ids = {name: ids[0] for name, ids in local.items() if len(ids) == 1}
+    parent = await db.get(Series, sid) if names else None
+    named = {}
+    for name, series_id in external_ids.items():
+        named.setdefault(series_id, []).append(name)
+    related = {r.series_id for r in refs if r.series_id and r.number and not r.issue_id}
     q = (
         select(
             Issue.id,
             Issue.comicvine_id,
             Issue.issue_number_text,
+            Issue.issue_number,
+            Issue.store_date,
+            Issue.release_date,
             Issue.issue_type,
             Issue.status,
             Issue.title,
@@ -201,19 +186,38 @@ async def catalog(
         .join(Series, Series.id == Issue.series_id)
         .outerjoin(LibraryFile, LibraryFile.issue_id == Issue.id)
         .outerjoin(LibraryRoot, LibraryRoot.id == LibraryFile.library_root_id)
-        .where(or_(Series.id == sid, Issue.id.in_(ids), Issue.comicvine_id.in_(cvs),
-                   Series.id.in_(set(external_ids.values()))))
+        .where(
+            or_(
+                Series.id == sid,
+                Issue.id.in_(ids),
+                Issue.comicvine_id.in_(cvs),
+                Series.id.in_(set(external_ids.values()) | related),
+            )
+        )
         .order_by(Issue.issue_number, Issue.id)
     )
     items = {}
-    for i, cv, n, kind, status, title, series, name, monitored, file, enabled in await db.execute(
-        q
-    ):
+    for (
+        i,
+        cv,
+        n,
+        numeric,
+        store_date,
+        released,
+        kind,
+        status,
+        title,
+        series,
+        name,
+        monitored,
+        file,
+        enabled,
+    ) in await db.execute(q):
         duplicate = i in items
         items[i] = dict(
             issue_id=i,
             comicvine_id=cv,
-            number=n,
+            number=n or format_issue_number(numeric),
             kind=kind.value,
             status=status.value,
             title=title,
@@ -229,12 +233,25 @@ async def catalog(
             root_enabled=bool(enabled),
             tpb_owned=False,
         )
-    for item in items.values():
-        names = [name for name, series in external_ids.items() if series == item["series_id"]]
-        if names:
-            item["external_names"] = names
+        if not names or kind not in INDIVIDUAL_KINDS:
+            continue
+        aliases = [
+            name_key(label)
+            for label in named.get(series, ())
+            if series != sid or kind == IssueType.ISSUE
+        ]
+        if series == sid and kind != IssueType.ISSUE and parent:
+            for label in names:
+                if local[label] or child_kind(label, parent) != kind.value:
+                    continue
+                year = split_title(label).year
+                if not year or ((store_date or released) and (store_date or released).year == year):
+                    aliases.append(name_key(label))
+        if aliases:
+            items[i]["external_names"] = aliases
     candidates = {
-        i for i, item in items.items()
+        i
+        for i, item in items.items()
         if not item["has_file"] and item["status"] in {"owned", "wanted", "skipped"}
     }
     if candidates:
@@ -243,12 +260,18 @@ async def catalog(
 
         from .ownership import verified_sources
 
-        for i, manifest in (await verified_sources(
-            db, data_dir if data_dir is not None else get_settings().data_dir, candidates
-        )).items():
+        for i, manifest in (
+            await verified_sources(
+                db, data_dir if data_dir is not None else get_settings().data_dir, candidates
+            )
+        ).items():
             items[i].update(
-                owned=True, status="owned", tpb_owned=True,
-                parked=manifest.get("parked", False), source_volume=manifest["volume"], source_series=manifest["series_id"],
+                owned=True,
+                status="owned",
+                tpb_owned=True,
+                parked=manifest.get("parked", False),
+                source_volume=manifest["volume"],
+                source_series=manifest["series_id"],
             )
     return items
 
@@ -260,7 +283,7 @@ def matches(ref: Record, item: Record | None) -> bool:
 def reference_indexes(sid: int, items: dict[int, Record]) -> tuple[dict, dict]:
     cvs = {x["comicvine_id"]: x for x in items.values() if x["comicvine_id"]}
     numbers = {
-        x["number"]: x
+        number_key(x["number"]): x
         for x in items.values()
         if x["series_id"] == sid and x["kind"] == IssueType.ISSUE
     }
@@ -281,21 +304,37 @@ def reference_identity(ref: Record) -> tuple:
     return ("number", ref["series_id"], ref["number"])
 
 
-def pending_match(ref: Record, sid: int, cvs: dict, numbers: dict,
-                  items: dict[int, Record] | None = None) -> Record | None:
+def pending_match(
+    ref: Record, sid: int, cvs: dict, numbers: dict, items: dict[int, Record] | None = None
+) -> Record | None:
     if ref.get("series_name"):
-        candidates = [item for item in (items or {}).values()
-                      if name_key(ref["series_name"]) in item.get("external_names", [])
-                      and item["number"] == ref["number"]
-                      and item["kind"] in INDIVIDUAL_KINDS]
+        candidates = [
+            item
+            for item in (items or {}).values()
+            if name_key(ref["series_name"]) in item.get("external_names", [])
+            and number_key(item["number"]) == number_key(ref["number"])
+            and item["kind"] in INDIVIDUAL_KINDS
+        ]
         return reference(candidates[0]) if len(candidates) == 1 else None
     if ref["comicvine_id"] is not None:
         item = cvs.get(ref["comicvine_id"])
     elif ref["series_id"] == sid and ref["number"] is not None:
-        item = numbers.get(ref["number"])
+        item = numbers.get(number_key(ref["number"]))
+    elif ref.get("series_id") and ref.get("number"):
+        possible = [
+            x
+            for x in (items or {}).values()
+            if x["series_id"] == ref["series_id"]
+            and x["kind"] == IssueType.ISSUE
+            and number_key(x["number"]) == number_key(ref["number"])
+        ]
+        item = possible[0] if len(possible) == 1 else None
     else:
         return None
-    return reference(item) if matches(ref, item) else None
+    normalized = {**ref, "number": number_key(ref.get("number"))}
+    if not item or item["kind"] not in INDIVIDUAL_KINDS:
+        return None
+    return reference(item) if matches(normalized, item) else None
 
 
 def hydrate_pending(books: list[Record], sid: int, items: dict[int, Record]) -> list[Record]:
@@ -308,11 +347,23 @@ def hydrate_pending(books: list[Record], sid: int, items: dict[int, Record]) -> 
         used = {r["issue_id"] for r in refs if r["issue_id"] is not None}
         updated = []
         for ref in refs:
-            found = (
-                pending_match(ref, sid, cvs, numbers, items) if ref["issue_id"] is None else None
-            )
-            if (found and found["issue_id"] not in used
-                    and (not ref.get("series_name") or found["issue_id"] not in assigned)):
+            found = None
+            if ref["issue_id"] is None:
+                found = pending_match(ref, sid, cvs, numbers, items)
+            elif (
+                ref.get("comicvine_id")
+                and ref["issue_id"] not in items
+                and ref.get("series_id")
+                and ref.get("number")
+            ):
+                # An orphaned row ID can be repaired only if CV ID, series
+                # and exact number independently agree. Never retarget a live ID.
+                found = pending_match({**ref, "issue_id": None}, sid, cvs, numbers, items)
+            if (
+                found
+                and found["issue_id"] not in used
+                and (not ref.get("series_name") or found["issue_id"] not in assigned)
+            ):
                 used.add(found["issue_id"])
                 assigned.add(found["issue_id"])
                 updated.append(found)
@@ -320,6 +371,29 @@ def hydrate_pending(books: list[Record], sid: int, items: dict[int, Record]) -> 
                 updated.append(ref)
         result.append({**book, "issues": updated})
     return result
+
+
+async def reconcile_map(
+    db, sid: int, books: list[Record], items: dict[int, Record]
+) -> list[Record]:
+    """Repair exact pending and orphan references without invalidating live archives."""
+    updated = hydrate_pending(books, sid, items)
+    if updated == books:
+        return books
+    from .scan_guard import active_transfers
+
+    protected = {
+        r["review"]["volume"]
+        for r in await active_transfers(db, sid)
+        if r["review"]["series_id"] == sid
+    }
+    for i, old in enumerate(books):
+        if updated[i] == old:
+            continue
+        build = await state(db, build_key(sid, old))
+        if old["volume"] in protected or build.get("file") or build.get("manifest"):
+            updated[i] = old
+    return updated
 
 
 def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
@@ -343,15 +417,21 @@ def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
             for num in range(lo, hi + 1):
                 found = numbers.get(str(num))
                 selected.append(
-                    reference(found)
-                    if found
-                    else dump_ref(Ref(series_id=sid, number=str(num)))
+                    reference(found) if found else dump_ref(Ref(series_id=sid, number=str(num)))
                 )
         for r in b.issues:
             ref = dump_ref(r)
             if r.series_name:
-                if r.issue_id or r.comicvine_id or r.series_id or not r.number or not re.fullmatch(r"\d+", r.number):
-                    raise ValueError("Named external references require a series title and issue number only.")
+                if (
+                    r.issue_id
+                    or r.comicvine_id
+                    or r.series_id
+                    or not r.number
+                    or not re.fullmatch(r"\d+", r.number)
+                ):
+                    raise ValueError(
+                        "Named external references require a series title and issue number only."
+                    )
                 selected.append(pending_match(ref, sid, cvs, numbers, items) or ref)
                 continue
             if r.issue_id is not None:
@@ -370,13 +450,12 @@ def resolve(draft: Draft, sid: int, items: dict[int, Record]) -> list[Record]:
                     not r.comicvine_id
                     and r.series_id == sid
                     and r.number
-                    and r.number not in numbers
+                    and number_key(r.number) not in numbers
                 ):
                     selected.append(ref)
                     continue
             raise ValueError(
-                f"Unknown or conflicting issue in TPB {b.volume}: "
-                f"{r.model_dump(exclude_none=True)}"
+                f"Unknown or conflicting issue in TPB {b.volume}: {r.model_dump(exclude_none=True)}"
             )
         if len({reference_identity(x) for x in selected}) != len(selected):
             raise ValueError(f"Repeated issue in TPB {b.volume}")

@@ -206,7 +206,7 @@ Redéployer l’ancienne image et ses variables. Ne pas mélanger un fichier SQL
 - Pullbox `ff8ebd5` utilise FastAPI, SQLAlchemy, Alembic, Jinja, Alpine et HTMX. Les routes `/api/v1/tpb` utilisent l’authentification opérateur interactive et le mécanisme CSRF existants. La vue séparée conserve les lignes `LibraryFile`. Sur place, le journal garde les associations originales et le registre de possession vérifie les contenus avant d’écarter un numéro des recherches.
 - La référence est répartie sur trois branches du fork Tankarr. `feature/portable-covers` à `132bb62` fournit les comportements de `assemble.py`, `cover_search.py`, `existing_cover.py`, `portable.py`, `publication.py` et les contrôles de publication. `feature/official-cbz-covers` à `e55271f` inclut les séries en cours et la grille des vignettes 48 × 69 px de `e4ea232`. `feature/clean-portable-books` à `a67e138` apporte l’export de `ChapterMapEditor.tsx`. Les améliorations de `feature/prologue-book-map` sont intégrées dans la branche des couvertures officielles.
 - Tankarr déclare GPL-3.0-only et Pullbox GPL-3.0-or-later. La version 3 est commune. La réalisation utilise les composants de Pullbox et une implémentation indépendante des comportements observés. Aucun fichier Tankarr ou élément graphique tiers n’est incorporé.
-- Les mappages doivent être fournis. Pas de preuve automatique du sommaire par Wikipédia, de devinette sur les numéros futurs, de recherche automatique de numéros non surveillés ou d’équivalence visuelle au pixel près. La page classique reste accessible. L’assemblage lit CBZ, CBR, CB7 et CBT selon les codecs installés, sans conversion PDF ou EPUB. La détection ne peut pas garantir l’absence d’une page jamais publiée dans les numéros sources.
+- Pullbox peut découvrir les limites ou utiliser un mappage fourni manuellement. Pas de preuve automatique du sommaire par Wikipédia, de devinette sur les numéros futurs, de recherche automatique de numéros non surveillés ou d’équivalence visuelle au pixel près. La page classique reste accessible. L’assemblage lit CBZ, CBR, CB7 et CBT selon les codecs installés, sans conversion PDF ou EPUB. La détection ne peut pas garantir l’absence d’une page jamais publiée dans les numéros sources.
 - La réécriture des couvertures se limite aux assemblages locaux. Le premier visuel d’un recueil identifié dans Pullbox peut être examiné. Les images candidates utilisent Comic Vine avec la configuration Pullbox, les URL éditeur, Open Library, Google Books et des liens distributeur PRH pour certains éditeurs. L’autovérification est volontairement stricte et dépend des données de reliure disponibles. Les URL sont limitées à des hôtes HTTPS connus dans `services/tpb/covers.py`. Pas de conversion automatique TIFF ou de récupération de contenu protégé. Les téléchargements sont plafonnés et les couvertures stockées par empreinte. Les échecs sont retentés quotidiennement au maximum trois fois si les deux options de recherche et de relance sont actives.
 - Les tests utilisent des images synthétiques et des réponses HTTP simulées. Les captures proviennent de Chromium, pas d’un iPhone physique. Les performances d’une grande bibliothèque sur le VPS, les services externes réels, les ACL de production, Komga et Komic réels doivent être validés dans votre environnement de préproduction.
 
@@ -276,38 +276,11 @@ Les ISBN du JSON sont validés et conservés. `Find official cover` cherche d’
 
 ## Découverte automatique des limites de TPB
 
-Dans **Settings → TPB Assembly**, activer **Automatically discover TPB boundaries**.
-La recherche prend en charge les séries de comics standard surveillées : une nouvelle
-série devient admissible au prochain passage (environ une minute en l'absence d'autres
-recherches), puis une nouvelle vérification est effectuée chaque jour. Le bouton
-**Discover TPBs now** dans la fiche de série force une recherche, même si l'option
-automatique est désactivée. La recherche s'exécute dans sa propre file d'arrière-plan :
-elle n'attend pas les téléchargements et ne bloque pas la consultation de la fiche.
+Dans **Settings → Media → TPB Assembly**, activer **Automatically discover TPB boundaries** pour les séries standard surveillées. Pour une recherche ponctuelle, ouvrir **Boundaries → Discover TPBs now** sur la fiche de la série. La découverte fonctionne sur une bibliothèque sans limites ni JSON. Une recherche manuelle peut retrouver les volumes supprimés volontairement. La recherche automatique respecte ces suppressions.
 
-Aucune clé d'IA ni nouvel abonnement n'est requis. Les ISBN issus de Wikipédia et
-Open Library, les ISBN déjà enregistrés, et les liens vers les éditions du catalogue
-Penguin Random House servent de pistes. Une fiche anglaise de l'édition brochée,
-avec l'éditeur et le contenu exact, est requise avant de créer un regroupement. Si le
-run de la série n'est pas identifié de manière indépendante, les limites restent
-estimées et demandent confirmation avant assemblage. Les crossovers nommés peuvent
-être rattachés à des issues exactes déjà cataloguées ; les références ambiguës ou des
-séries externes non cataloguées sont signalées pour révision. Les catalogues peuvent
-être incomplets, indisponibles ou changer avant la parution : la recherche n'invente
-ni ISBN ni issues et ne couvre pas tous les éditeurs.
+La fiche vérifie les références en attente dans le catalogue local. La découverte peut ajouter les métadonnées d’une issue identifiée avec certitude au catalogue local, sans lancer de téléchargement. Les loupes ciblent les issues individuelles manquantes. Les paramètres d’assemblage, de couverture et de publication s’appliquent séparément.
 
-Les issues futures d'un nouveau TPB restent en attente dans sa fiche jusqu'à ce que
-le catalogue local les identifie. La disponibilité réelle des fichiers est contrôlée
-par l'assembleur existant ; la découverte ne lance pas de téléchargements. Une fois
-les issues acquises, **Assemble** est disponible selon les règles habituelles. L'option
-séparée **Automatically assemble eligible TPBs** garde son fonctionnement. La
-publication en bibliothèque conserve également ses propres conditions et réglages.
-
-La découverte ne réécrit aucun regroupement existant, n'écrase pas les couvertures
-approuvées et ne retire aucun fichier. Si une nouvelle annonce contredit une carte
-existante, la fiche signale la divergence pour vérification manuelle. Un volume déjà
-vu puis volontairement supprimé n'est pas recréé silencieusement. Les erreurs et
-limites des fournisseurs sont visibles dans **TPB discovery review** ; les requêtes
-sont limitées et les échecs peuvent être relancés manuellement.
+Consulter le [guide de découverte et les vérifications bibliographiques](discovery.md) pour comprendre la progression, les reprises, les conflits entre sources et les limites de couverture. Cette fonctionnalité réutilise la base existante sans nouvelle migration, clé obligatoire ou volume Docker.
 
 ### Repair standalone issue metadata in Komga
 

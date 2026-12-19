@@ -257,11 +257,11 @@ class MetadataService:
         """Fetch a bounded live candidate set for an explicitly named TPB extra."""
         try:
             results, total = await self._provider.search_series_globally(
-                title, max_results=100, suppress_errors=False
+                title, max_results=1000, suppress_errors=False
             )
         except ComicVineError as exc:
             raise _provider_error_from_comicvine(exc) from exc
-        if total > len(results) or len(results) >= 100:
+        if total > len(results) or len(results) >= 1000:
             raise ValueError("Too many Comic Vine matches; assign the exact issue ID in Boundaries")
         return results
 

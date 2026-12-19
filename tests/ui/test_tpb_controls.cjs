@@ -151,7 +151,7 @@ test("compact cards retain actionable cover, mapping, file and publication warni
   ]);
   assert.deepEqual(Array.from(warnings({cover:{status:"Existing cover manually approved"},approved:true,
     build:{manifest:"same"},published:true,transfers:[{phase:"retired",manifest:"same"}]},{})),[]);
-  assert.ok(warnings({cover:{queued:true},build:{file:"local.cbz"}},{in_place:false}).includes(
+  assert.ok(!warnings({cover:{queued:true},build:{file:"local.cbz"}},{in_place:false}).includes(
     "Local CBZ only · original issues retained"));
 });
 
@@ -559,7 +559,9 @@ test("low resolution alone never triggers a TPB warning but invalid covers still
   const warnings=context.tpbCardWarnings;
   const group={cover:{status:"Low resolution",file:"cover.jpg"},approved:false,build:{}};
   assert.deepEqual(Array.from(warnings(group,{})),[]);
-  for(const status of ["Cover missing","Wrong edition","Provider unavailable"])
+  for(const status of ["Cover missing","Rate limited","Provider unavailable"])
+    assert.deepEqual(Array.from(warnings({...group,cover:{status}},{})),[]);
+  for(const status of ["Wrong edition","Manual review required"])
     assert.ok(warnings({...group,cover:{status}},{}).includes(status));
   assert.ok(warnings({...group,blockers:["Annual missing"]},{}).includes("Annual missing"));
 });
@@ -625,4 +627,28 @@ test("suggested corrections detect residual overlaps before save", () => {
   assert.match(c.discoveryDraftConflicts(books)[0],/TPB 3 and TPB 4/);
   books[0].issues[0].number="18";
   assert.equal(c.discoveryDraftConflicts(books).length,0);
+});
+
+test("only distinct confirmed series IDs earn the Multi-series label", () => {
+  const context=vm.createContext({});
+  vm.runInContext(source,context);
+  const main=[1,2,3,4,5].map(n=>({series_id:42,series:"Superman",number:n}));
+  assert.equal(context.tpbIssueRange(main,42).short,"#1–5");
+  assert.equal(context.tpbIssueRange([...main,{series_id:null,number:1}],42).short,"Pending catalogue");
+  assert.equal(context.tpbIssueRange([{series_id:90,series:"Annual",number:1}],42).short,"Annual");
+  assert.equal(context.tpbIssueRange([...main,{series_id:90,series:"Annual",number:1}],42).short,"Multi-series");
+});
+
+test("partial discovery shows progress and does not lock issue editing",()=>{
+  const context=vm.createContext({});
+  vm.runInContext(source,context);
+  const c=context.tpbShelf(42);
+  c.editorReady=true;
+  c.shelf.discovery={phase:"running",progress:{checked:26,isbns:51}};
+  assert.match(c.activeSummary,/26\/51/);
+  assert.equal(c.editorLocked,false);
+  c.shelf.discovery={phase:"partial",diagnostics:["Secondary source unavailable"]};
+  assert.equal(c.attentionSummary,"");
+  const future={rows:[{series_id:42,issue_id:null}],blockers:["Issue #45: not yet catalogued or mapping needs review."],cover:{},build:{}};
+  assert.deepEqual(Array.from(context.tpbCardWarnings(future,{})),[]);
 });

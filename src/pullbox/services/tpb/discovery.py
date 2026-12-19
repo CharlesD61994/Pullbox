@@ -1,4 +1,4 @@
-"""Discover new TPB maps without touching existing books or library files.
+"""Discover TPB maps and reconcile exact issue references without modifying files.
 
 A separate background lane uses the same strict resolver as manual imports.
 The standard build worker binds future references and owns assembly/publication.
@@ -23,7 +23,23 @@ from pullbox.models.series import Series, SeriesType
 from pullbox.models.tpb import TPBPlan, TPBState
 
 from . import discovery_sources as sources
-from .maps import Book, Draft, Ref, catalog, hydrate_pending, preferences, put, resolve, state
+from .catalog_scan import statement
+from .maps import (
+    Book,
+    Draft,
+    Ref,
+    build_key,
+    catalog,
+    digest,
+    hydrate_pending,
+    preferences,
+    put,
+    reconcile_map,
+    resolve,
+    state,
+)
+from .scan_guard import active_transfers
+from .series_identity import is_parent, split_title
 
 log = structlog.get_logger(__name__)
 PREFIX = "boundary-discovery:"
@@ -37,9 +53,11 @@ def key(sid: int) -> str:
 
 def known_isbns(books: list[dict], previous: dict) -> list[str]:
     """Keep exact paperback ISBN hints even when the operator clears the map."""
-    codes = [b.get("isbn", "") for b in reversed(books) if b.get("edition", "paperback") == "paperback"]
+    codes = [
+        b.get("isbn", "") for b in reversed(books) if b.get("edition", "paperback") == "paperback"
+    ]
     codes.extend(previous.get("known_isbns", []))
-    return list(dict.fromkeys(code for code in codes if code in sources.isbn_codes(code)))[:sources.MAX_HINTS]
+    return list(dict.fromkeys(code for code in codes if code in sources.isbn_codes(code)))
 
 
 async def remember_boundaries(db, sid: int, old_books: list[dict], new_books: list[dict]) -> None:
@@ -50,7 +68,29 @@ async def remember_boundaries(db, sid: int, old_books: list[dict], new_books: li
     old = await state(db, key(sid))
     seen = set(old.get("seen", [])) | {b["volume"] for b in old_books + new_books}
     history = known_isbns(new_books, {"known_isbns": known_isbns(old_books, old)})
-    await put(db, key(sid), {**old, "seen": sorted(seen), "known_isbns": history})
+    before = {b["volume"]: b for b in old_books}
+    managed = {
+        str(b["volume"]): old["managed"][str(b["volume"])]
+        for b in new_books
+        if b == before.get(b["volume"]) and str(b["volume"]) in old.get("managed", {})
+    }
+    removed = set(before) - {b["volume"] for b in new_books}
+    protected = (
+        set(old.get("during_scan", [])) | removed
+        if old.get("phase") in {"queued", "running"}
+        else set()
+    )
+    await put(
+        db,
+        key(sid),
+        {
+            **old,
+            "seen": sorted(seen),
+            "known_isbns": history,
+            "during_scan": sorted(protected),
+            "managed": managed,
+        },
+    )
 
 
 async def enqueue(db, sid: int) -> dict:
@@ -60,35 +100,60 @@ async def enqueue(db, sid: int) -> dict:
             old = {**old, "manual": True}
             await put(db, key(sid), old)
         return old
-    row = {**old, "phase": "queued", "manual": True, "status": "TPB discovery queued", "notices": [], "diagnostics": [], "proposals": []}
+    row = {
+        **old,
+        "phase": "queued",
+        "manual": True,
+        "during_scan": [],
+        "status": "TPB discovery queued",
+        "notices": [],
+        "diagnostics": [],
+        "proposals": [],
+    }
     await put(db, key(sid), row)
     return row
 
 
 def select_target(rows, records, automatic: bool, now: float) -> int | None:
     """Explicit requests first. Daily checks oldest first; new series are due immediately."""
-    for sid, monitored in rows:
+    for sid, _monitored in rows:
         record = records.get(sid, {})
-        if record.get("phase") in {"queued", "running"} and record.get("manual"):
+        if (
+            record.get("phase") in {"queued", "running"}
+            and record.get("manual")
+            and record.get("resume_at", 0) <= now
+        ):
             return sid
     for sid, monitored in rows:
         record = records.get(sid, {})
-        if record.get("phase") in {"queued", "running"} and automatic and monitored:
+        if (
+            record.get("phase") in {"queued", "running"}
+            and automatic
+            and monitored
+            and record.get("resume_at", 0) <= now
+        ):
             return sid
     if not automatic:
         return None
-    due = [sid for sid, monitored in rows if monitored and
-           records.get(sid, {}).get("next", 0) <= now]
+    due = [
+        sid
+        for sid, monitored in rows
+        if monitored
+        and records.get(sid, {}).get("next", 0) <= now
+        and records.get(sid, {}).get("resume_at", 0) <= now
+    ]
     return min(due, key=lambda sid: (records.get(sid, {}).get("next", 0), sid), default=None)
 
 
 def identity(ref: dict) -> tuple:
+    if ref.get("issue_id") is not None:
+        return ("id", ref["issue_id"])
+    if ref.get("comicvine_id") is not None:
+        return ("cv", ref["comicvine_id"])
     if ref.get("series_name"):
         return ("external", sources.norm(ref["series_name"]), str(ref["number"]))
     if ref.get("series_id") is not None and ref.get("number") is not None:
         return ("number", ref["series_id"], str(ref["number"]))
-    if ref.get("comicvine_id") is not None:
-        return ("cv", ref["comicvine_id"])
     return ("id", ref.get("issue_id"))
 
 
@@ -96,6 +161,8 @@ def ref_keys(book: dict) -> set[tuple]:
     keys = set()
     for ref in book["issues"]:
         keys.add(identity(ref))
+        if ref.get("series_id") and ref.get("number") is not None:
+            keys.add(("number", ref["series_id"], str(ref["number"])))
         if ref.get("comicvine_id") is not None:
             keys.add(("cv", ref["comicvine_id"]))
         if ref.get("issue_id") is not None:
@@ -113,9 +180,11 @@ def candidate_groups(products: list[sources.Product]):
 
 
 def compatible_existing(old: dict, new: dict) -> bool:
-    return (sources.norm(old["title"]) == sources.norm(new["title"])
-            and old.get("isbn", "") in {"", new["isbn"]}
-            and [identity(r) for r in old["issues"]] == [identity(r) for r in new["issues"]])
+    return (
+        sources.norm(old["title"]) == sources.norm(new["title"])
+        and old.get("isbn", "") in {"", new["isbn"]}
+        and [identity(r) for r in old["issues"]] == [identity(r) for r in new["issues"]]
+    )
 
 
 def overlap_details(book: dict, existing: list[dict]) -> list[str]:
@@ -128,19 +197,30 @@ def overlap_details(book: dict, existing: list[dict]) -> list[str]:
         labels = []
         for ref in book["issues"]:
             if keys & ref_keys({"issues": [ref]}):
-                labels.append(f"{ref.get('series_name') or 'Issue'} #{ref['number']}" if ref.get("number")
-                              else f"CV {ref.get('comicvine_id')}")
+                labels.append(
+                    f"{ref.get('series_name') or 'Issue'} #{ref['number']}"
+                    if ref.get("number")
+                    else f"CV {ref.get('comicvine_id')}"
+                )
         if labels:
             conflicts.append(f"TPB {other['volume']}: " + ", ".join(labels))
     return conflicts
 
 
 def informational(message: str) -> bool:
-    return (message.startswith(("Wikipedia ", "Open Library unavailable", "Publisher title search unavailable",
-                                "Catalog search time limit reached", "Catalog search limit reached",
-                                "Collected-edition table used", "DC publisher contents unavailable",
-                                "No matching ISBNs found", "No matching publisher paperback found"))
-            or bool(re.match(r"^[\w.-]+\.[a-z]+: ", message)))
+    return message.startswith(
+        (
+            "Wikipedia ",
+            "Open Library unavailable",
+            "Publisher title search unavailable",
+            "Catalog search time limit reached",
+            "Catalog search limit reached",
+            "Collected-edition table used",
+            "DC publisher contents unavailable",
+            "No matching ISBNs found",
+            "No matching publisher paperback found",
+        )
+    ) or bool(re.match(r"^[\w.-]+\.[a-z]+: ", message))
 
 
 def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dict:
@@ -158,11 +238,16 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
         old = by_volume.get(entry["book"]["volume"])
         candidate = hydrate_pending([entry["book"]], sid, items)[0]
         candidate_messages.add(entry["message"])
-        if (old and compatible_existing(old, candidate) and old.get("confidence") != "estimated"
-                and not overlap_details(old, books)):
+        if (
+            old
+            and compatible_existing(old, candidate)
+            and old.get("confidence") != "estimated"
+            and not overlap_details(old, books)
+        ):
             continue
-        proposals.append({**entry, "book": candidate,
-                          "conflicts": overlap_details(candidate, books)})
+        proposals.append(
+            {**entry, "book": candidate, "conflicts": overlap_details(candidate, books)}
+        )
         notices.append(entry["message"])
     for message in report.get("notices", []):
         if message in candidate_messages:
@@ -170,8 +255,12 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
         match = re.match(r"TPB (\d+): (.+) #(\d+) awaiting exact catalogue match;", message)
         if match:
             book = by_volume.get(int(match[1]))
-            if not book or not any(r.get("series_name") and sources.norm(r["series_name"]) == sources.norm(match[2])
-                                   and str(r.get("number")) == match[3] for r in book["issues"]):
+            if not book or not any(
+                r.get("series_name")
+                and sources.norm(r["series_name"]) == sources.norm(match[2])
+                and str(r.get("number")) == match[3]
+                for r in book["issues"]
+            ):
                 continue
         match = re.fullmatch(r"TPB (\d+): confirm the collected issues before assembly", message)
         if match:
@@ -183,6 +272,12 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
             book = by_volume.get(int(match[1]))
             if book and not overlap_details(book, books):
                 continue
+        legacy = re.match(
+            r"TPB (\d+): (?:publisher author differs|conflicting editions|official catalog differs|published edition differs)",
+            message,
+        )
+        if legacy and (old := by_volume.get(int(legacy[1]))) and old.get("confidence") == "manual":
+            continue
         if informational(message) and report.get("phase") != "failed":
             diagnostics.append(message)
         else:
@@ -192,16 +287,35 @@ def public_report(report: dict, sid: int, books: list[dict], items: dict) -> dic
     for book in books:
         for ref in book["issues"]:
             if ref.get("series_name") and ref.get("issue_id") is None:
-                notices.append(f"TPB {book['volume']}: {ref['series_name']} #{ref['number']} "
-                               "awaiting exact catalogue match; add the series or assign the issue in Boundaries")
+                notices.append(
+                    f"TPB {book['volume']}: {ref['series_name']} #{ref['number']} "
+                    "awaiting exact catalogue match; add the series or assign the issue in Boundaries"
+                )
     phase = report.get("phase")
-    if phase in {"completed", "attention"} and not report.get("status", "").startswith("Map changed"):
-        phase = "attention" if notices else "completed"
+    if phase in {"completed", "attention"} and not report.get("status", "").startswith(
+        "Map changed"
+    ):
+        phase = "attention" if notices else "partial" if report.get("incomplete") else "completed"
     status = report.get("status")
+    if phase == "completed" and any(
+        str(n).startswith("Catalog search") and "limit reached" in n for n in diagnostics
+    ):
+        phase = "partial"
+        status = "Earlier search reached a limit. Run discovery again to continue."
     if report.get("proposals") and not proposals and phase != "failed":
         status = "Suggested boundary corrections reviewed"
-    return {**report, "phase": phase, "status": status, "notices": list(dict.fromkeys(notices)),
-            "diagnostics": list(dict.fromkeys(diagnostics)), "proposals": proposals}
+    unmapped = [u for u in report.get("unmapped", []) if u["volume"] not in by_volume]
+    if phase == "partial" and notices:
+        phase = "attention"
+    return {
+        **report,
+        "phase": phase,
+        "status": status,
+        "unmapped": unmapped,
+        "notices": list(dict.fromkeys(notices)),
+        "diagnostics": list(dict.fromkeys(diagnostics)),
+        "proposals": proposals,
+    }
 
 
 async def references(db, sid: int, series: str, product: sources.Product) -> list[Ref]:
@@ -210,20 +324,94 @@ async def references(db, sid: int, series: str, product: sources.Product) -> lis
     The map resolver binds only a unique local series/issue; otherwise the
     named reference remains pending and cannot be assembled.
     """
+    parent = await db.get(Series, sid)
     result = []
+    primary = False
     for segment in product.segments:
-        if sources.norm(segment.series) == sources.norm(series):
+        if is_parent(segment.series, parent):
+            primary = True
             result.extend(Ref(series_id=sid, number=str(n)) for n in segment.numbers)
         else:
             result.extend(Ref(series_name=segment.series, number=str(n)) for n in segment.numbers)
-    if not result:
-        raise ValueError("Contents are not an explicit complete issue list")
+    if not result or not primary:
+        raise ValueError("Contents do not identify this series run")
     return result
 
 
-async def apply(db, sid: int, series, publisher: str, result: sources.SearchResult,
-                initial: set[int], previous: dict, data_dir) -> dict:
-    """Append only new authoritative candidates. Existing books are immutable here.
+async def match_local_snapshot(db, sid, books, items, data_dir):
+    """Only catalog exact, missing issues of confirmed books. No network or grabs."""
+    from pullbox.services.catalog.reader import get_catalog_reader
+
+    from .acquisition import resolve_pending
+
+    if not get_catalog_reader().available:
+        return books
+    changed = False
+    for book in books:
+        if book["confidence"] != "verified":
+            continue
+        for ref in book["issues"]:
+            if ref["issue_id"] is not None:
+                continue
+            try:
+                async with db.begin_nested():
+                    await resolve_pending(db, sid, ref, offline_only=True, items=items)
+                changed = True
+            except (ValueError, IntegrityError):
+                # Ambiguous, forthcoming or missing snapshot. A live lookup
+                # remains available from the user's issue action.
+                continue
+    if not changed:
+        return books
+    refreshed = await catalog(
+        db, sid, [Ref(**r) for b in books for r in b["issues"]], data_dir=data_dir
+    )
+    return await reconcile_map(db, sid, books, refreshed)
+
+
+def edition_fingerprint(book):
+    # Pending catalogue IDs can be filled by the worker between scans.
+    # Manual edits explicitly drop this ownership marker at save time.
+    return digest({**book, "issues": [r["number"] for r in book["issues"]]})
+
+
+def safe_correction(old, new, sid, product, items):
+    """Do not change contents. Only fix an incorrect *run* of an explicit number."""
+    if old["isbn"] != new["isbn"] or old["title"] != new["title"]:
+        return False
+    if len(old["issues"]) != len(new["issues"]):
+        return False
+    for a, b in zip(old["issues"], new["issues"], strict=True):
+        if a == b:
+            continue
+        if (
+            a.get("number") != b["number"]
+            or b.get("series_id") != sid
+            or not b.get("comicvine_id")
+            or not b.get("issue_id")
+            or a.get("series_id") in {None, sid}
+            or items.get(a.get("issue_id"), {}).get("kind") != IssueType.ISSUE
+        ):
+            return False
+        if not any(
+            split_title(segment.series).year and str(b["number"]) in map(str, segment.numbers)
+            for segment in product.segments
+        ):
+            return False
+    return True
+
+
+async def apply(
+    db,
+    sid: int,
+    series,
+    publisher: str,
+    result: sources.SearchResult,
+    initial: set[int],
+    previous: dict,
+    data_dir,
+) -> dict:
+    """Add new candidates and repair only independently confirmed issue identities.
 
     Background discovery respects previously removed volumes. A deliberate
     manual rescan may restore them, but must still respect deletions made
@@ -231,50 +419,176 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
     """
     plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
     existing = list(plan.books) if plan else []
+    protected = {
+        row["review"]["volume"]
+        for row in await active_transfers(db, sid)
+        if row["review"]["series_id"] == sid
+    }
+    managed = dict(previous.get("managed", {}))
+    products = [p for p in result.products if sources.publisher_match(p.publisher, publisher)]
+    # Resolve the entire candidate set against one catalogue snapshot. Never
+    # run a full series/file query for every candidate.
+    all_refs = [Ref(**r) for b in existing for r in b["issues"]]
+    related = {
+        seg.series for p in products for seg in p.segments if not is_parent(seg.series, series)
+    }
+    items = await catalog(
+        db,
+        sid,
+        all_refs + [Ref(series_name=name, number="1") for name in related if 0 < len(name) <= 230],
+        data_dir=data_dir,
+    )
+    repaired = await reconcile_map(db, sid, existing, items)
+    changed = repaired != existing
+    if changed:
+        existing = repaired
     by_volume = {b["volume"]: b for b in existing}
     seen = set(previous.get("seen", [])) | initial | set(by_volume)
-    suppressed = initial if previous.get("manual") else seen
-    notices = list(result.notices)
+    suppressed = (
+        (initial | set(previous.get("during_scan", []))) if previous.get("manual") else seen
+    )
+    notices = []
+    diagnostics = list(result.notices)
+    unmapped = []
     proposals = []
     additions = []
+    contested = set()
     occupied = set().union(*(ref_keys(b) for b in existing))
     total = sum(len(b["issues"]) for b in existing)
-    # An exact match with a previously verified/operator-curated edition anchors
-    # the series run even if there is no matching Wikipedia article.
-    anchored = result.run_identified or any(
-        b.get("confidence") in {"manual", "verified"}
-        and b.get("isbn") and b["isbn"] == p.isbn
-        and b["volume"] == p.volume and sources.norm(b["title"]) == sources.norm(p.title)
-        for b in existing for p in result.products
+    # Legacy search providers may only expose an exact-run flag. For the
+    # paginated provider, evidence must belong to the candidate ISBN.
+    anchored = result.evidence is None and (
+        result.run_identified
+        or any(
+            b.get("confidence") in {"manual", "verified"}
+            and b.get("isbn")
+            and b["isbn"] == p.isbn
+            and b["volume"] == p.volume
+            and sources.norm(b["title"]) == sources.norm(p.title)
+            for b in existing
+            for p in result.products
+        )
     )
-    products = sources.apply_printed_errata(result.products, series.title, publisher, series.year_start)
-    eligible = [p for p in products if
-                (not series.year_start or p.published.year >= series.year_start) and
-                (not series.year_end or p.published.year <= series.year_end + 3)]
+
+    # Numbering may continue across dozens of creative teams (e.g. a
+    # four-digit first issue in a new paperback line). Check credits of the
+    # cited issues, not just the series debut. Require a matching writer,
+    # exact regular number, known date and plausible first-print window.
+    credits = {}
+    if any(p.author and p.official for p in products):
+        rows = await db.execute(
+            select(Issue.issue_number_text, Issue.store_date, Issue.release_date, Creator.name)
+            .join(IssueCreator, IssueCreator.issue_id == Issue.id)
+            .join(Creator, Creator.id == IssueCreator.creator_id)
+            .where(
+                Issue.series_id == sid,
+                Issue.issue_type == IssueType.ISSUE,
+                func.lower(IssueCreator.role).in_(["writer", "script", "story"]),
+            )
+        )
+        for number, store, released, writer in rows:
+            if store or released:
+                credits.setdefault(number, []).append((store or released, writer))
+
+    def credit_tied(p):
+        return any(
+            0 <= (p.published - issued).days <= 3 * 366
+            and sources.author_matches(p.author, (writer,))
+            for segment in p.segments
+            if is_parent(segment.series, series)
+            for n in segment.numbers
+            for issued, writer in credits.get(str(n), ())
+        )
+
+    def year_tied(p):
+        return bool(
+            series.year_start
+            and any(
+                is_parent(seg.series, series) and split_title(seg.series).year == series.year_start
+                for seg in p.segments
+            )
+        )
+
+    def contradicts(p):
+        return any(
+            sources.primary_segment(series.title, seg.series)
+            and split_title(seg.series).year
+            and series.year_start
+            and split_title(seg.series).year != series.year_start
+            for seg in p.segments
+        )
+
+    eligible = [
+        p
+        for p in products
+        if not contradicts(p)
+        and (not series.year_start or p.published.year >= series.year_start)
+        and (not series.year_end or p.published.year <= series.year_end + 3)
+    ]
     # The author and an early first volume explicitly collecting issue #1
     # establish a run; a recent reprint alone is not enough.
-    author_anchor = bool(series.year_start and any(
-        p.official and p.volume == 1 and p.published.year <= series.year_start + 2
-        and sources.author_matches(p.author, result.writers)
-        and any(sources.norm(seg.series) == sources.norm(series.title) and 1 in seg.numbers
-                for seg in p.segments)
-        for p in eligible
-    ))
+    author_anchor = bool(
+        series.year_start
+        and any(
+            p.official
+            and p.volume == 1
+            and p.published.year <= series.year_start + 2
+            and sources.author_matches(p.author, result.writers)
+            and any(is_parent(seg.series, series) and 1 in seg.numbers for seg in p.segments)
+            for p in eligible
+        )
+    )
     for volume, options in sorted(candidate_groups(eligible).items()):
-        # The first-issue writer discriminates same-title runs. An author match
-        # is stronger than a generic ISBN hit; mismatched authors are never
-        # automatically verified just because another TPB matched.
-        if result.writers:
-            matched = [p for p in options if p.official and sources.author_matches(p.author, result.writers)]
-            if matched:
-                options = matched
-            elif any(p.official and p.author for p in options):
-                notices.append(f"TPB {volume}: publisher author differs from this series; review required")
-                continue
-        # Multiple distinct editions/contents of the same volume are ambiguous.
-        distinct = {(p.isbn, sources.norm(p.title),
-                     tuple((sources.norm(seg.series), seg.numbers) for seg in p.segments),
-                     p.published) for p in options}
+        if volume in suppressed and volume not in by_volume:
+            continue
+
+        # A writer can change mid-run. An exact run/edition beats a writer
+        # heuristic; an unrelated author alone does not erase a volume.
+        def tied(p, volume=volume):
+            origins = (result.evidence or {}).get("hints", {}).get(p.isbn, [])
+            return bool(
+                year_tied(p)
+                or credit_tied(p)
+                or p.run_confirmed
+                or "Run table" in origins
+                or any(
+                    b.get("isbn") == p.isbn
+                    and b["volume"] == volume
+                    and b.get("confidence") != "estimated"
+                    for b in existing
+                )
+            )
+
+        strong = [p for p in options if tied(p)]
+        author_options = [p for p in options if sources.author_matches(p.author, result.writers)]
+        if not strong and not author_options and result.writers and all(p.author for p in options):
+            # No run evidence and all credited creators disagree. Do not
+            # silently import a later reprint of a different run.
+            diagnostics.append(f"TPB {volume}: no matching author or run evidence")
+            continue
+        # Rank editions, not individual descriptions. A matching author on
+        # one mirror must not hide a conflicting statement for the same ISBN.
+        preferred = {p.isbn for p in strong or author_options or options}
+        options = [p for p in options if p.isbn in preferred]
+        options = sorted(
+            options,
+            key=lambda p: (
+                not p.official,
+                not p.run_confirmed,
+                -int(bool(p.segments)),
+                p.isbn,
+                p.source,
+            ),
+        )
+        distinct = {
+            (
+                p.isbn,
+                sources.norm(p.title),
+                statement(p, series.title, series.year_start),
+                p.published,
+            )
+            for p in options
+        }
         if len(distinct) != 1:
             notices.append(f"TPB {volume}: conflicting editions; manual review required")
             continue
@@ -284,31 +598,99 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
         if series.year_end and p.published.year > series.year_end + 3:
             # Reprints of older runs cannot establish the numbering of this run.
             continue
+        if not p.segments:
+            if p.official and volume not in by_volume:
+                unmapped.append(
+                    {
+                        "volume": volume,
+                        "title": p.title,
+                        "isbn": p.isbn,
+                        "published": p.published.isoformat(),
+                        "source": p.source,
+                    }
+                )
+            diagnostics.append(f"TPB {volume}: awaiting explicit contents for ISBN {p.isbn}")
+            continue
         try:
             refs = await references(db, sid, series.title, p)
             author_tied = author_anchor and sources.author_matches(p.author, result.writers)
-            verified = (p.official or p.printed_index) and (author_tied or anchored or p.run_confirmed)
-            source_type = ("Published edition index (ISBN-checked)" if p.printed_index else
-                           "Publisher/distributor paperback catalog" if p.official else "Community collected-edition table")
-            b = Book(volume=volume, title=p.title, isbn=p.isbn, publisher=publisher,
-                     published=p.published, publisher_cover=p.cover,
-                     confidence="verified" if verified else "estimated",
-                     evidence=(f"{source_type}: {p.source}; "
-                               f"contents: {p.content}. " + ("Series run matched." if verified else
-                               "Review before assembly; official edition or series run not confirmed.")),
-                     issues=refs)
-            items = await catalog(db, sid, refs, data_dir=data_dir)
+            verified = (p.official or p.printed_index) and (
+                tied(p)
+                or author_tied
+                or (
+                    anchored
+                    and (
+                        not result.writers
+                        or not p.author
+                        or sources.author_matches(p.author, result.writers)
+                    )
+                )
+            )
+            source_type = (
+                "Published edition index (ISBN-checked)"
+                if p.printed_index
+                else "Publisher/distributor paperback catalog"
+                if p.official
+                else "Secondary edition record"
+            )
+            b = Book(
+                volume=volume,
+                title=p.title,
+                isbn=p.isbn,
+                publisher=publisher,
+                published=p.published,
+                publisher_cover=p.cover,
+                confidence="verified" if verified else "estimated",
+                evidence=(
+                    f"{source_type}: {p.source}; "
+                    f"contents: {p.content}. "
+                    + (
+                        "Series run matched."
+                        if verified
+                        else "Review before assembly; official edition or series run not confirmed."
+                    )
+                ),
+                issues=refs,
+            )
             book = resolve(Draft(books=[b]), sid, items)[0]
         except (ValueError, TypeError) as exc:
-            notices.append(f"TPB {volume} {p.title}: {str(exc)[:180]}; {p.content[:200]} ({p.source})")
+            (notices if tied(p) or author_options else diagnostics).append(
+                f"TPB {volume} {p.title}: {str(exc)[:180]}; {p.content[:200]} ({p.source})"
+            )
             continue
         if volume in by_volume:
             old = by_volume[volume]
-            if not compatible_existing(old, book) or (p.printed_index and old.get("confidence") == "estimated"):
-                message = (f"TPB {volume}: {'published edition' if p.printed_index else 'official catalog'} "
-                           f"differs from existing boundaries ({p.content[:160]}). Review suggested boundaries.")
+            if (
+                old != book
+                and verified
+                and not p.printed_index
+                and volume not in protected
+                and managed.get(str(volume)) == edition_fingerprint(old)
+                and (old["confidence"] == "estimated" or old["issues"] != book["issues"])
+                and safe_correction(old, book, sid, p, items)
+                and not overlap_details(book, existing + additions)
+            ):
+                build = await state(db, build_key(sid, old))
+                if not (build.get("file") or build.get("manifest") or build.get("queued")):
+                    existing[existing.index(old)] = book
+                    by_volume[volume] = book
+                    occupied = set().union(*(ref_keys(b) for b in existing + additions))
+                    managed[str(volume)] = edition_fingerprint(book)
+                    changed = True
+                    continue
+            if not compatible_existing(old, book) or (
+                p.printed_index and old.get("confidence") == "estimated"
+            ):
+                message = (
+                    f"TPB {volume}: {'published edition' if p.printed_index else 'official catalog'} "
+                    f"differs from existing boundaries ({p.content[:160]}). Review suggested boundaries."
+                )
                 notices.append(message)
-                if p.printed_index and old.get("isbn", "") in {"", book["isbn"]} and old.get("edition") == "paperback":
+                if (
+                    (p.printed_index or verified)
+                    and old.get("isbn", "") in {"", book["isbn"]}
+                    and old.get("edition") == "paperback"
+                ):
                     proposals.append({"book": book, "message": message})
             continue
         if volume in suppressed:
@@ -317,50 +699,138 @@ async def apply(db, sid: int, series, publisher: str, result: sources.SearchResu
             notices.append("Series map limit reached")
             break
         if occupied & ref_keys(book):
+            # A conflicting new pair has no trusted "first" volume. Keep both
+            # out of the assembly lane, independent of processing order.
+            if verified:
+                for other in additions:
+                    if ref_keys(other) & ref_keys(book):
+                        contested.add(other["volume"])
             conflicts = overlap_details(book, existing + additions)
             message = f"TPB {volume}: overlaps an existing TPB ({'; '.join(conflicts)}); manual review required"
             notices.append(message)
-            if p.printed_index:
+            if p.printed_index or verified:
                 proposals.append({"book": book, "message": message})
+                occupied.update(ref_keys(book))
             continue
         if p.printed_index:
             # The actual printed edition has known catalog errata. Require
             # explicit review even if no overlapping issues remain.
-            message = f"TPB {volume}: published edition correction available; review suggested boundaries"
+            message = (
+                f"TPB {volume}: published edition correction available; review suggested boundaries"
+            )
             notices.append(message)
             proposals.append({"book": book, "message": message})
             continue
         additions.append(book)
+        managed[str(volume)] = edition_fingerprint(book)
         occupied.update(ref_keys(book))
         seen.add(volume)
         total += len(book["issues"])
         for ref in book["issues"]:
             if ref.get("series_name"):
-                notices.append(f"TPB {volume}: {ref['series_name']} #{ref['number']} "
-                               "awaiting exact catalogue match; add the series or assign the issue in Boundaries")
+                notices.append(
+                    f"TPB {volume}: {ref['series_name']} #{ref['number']} "
+                    "awaiting exact catalogue match; add the series or assign the issue in Boundaries"
+                )
         if book["confidence"] == "estimated":
             notices.append(f"TPB {volume}: confirm the collected issues before assembly")
-    if additions:
+    if contested:
+        for candidate in additions:
+            volume = candidate["volume"]
+            if volume in contested:
+                message = f"TPB {volume}: conflicting collection contents; review both volumes"
+                proposals.append({"book": candidate, "message": message})
+                notices.append(message)
+                managed.pop(str(volume), None)
+                seen.discard(volume)
+        additions = [b for b in additions if b["volume"] not in contested]
+    mapped = sorted(existing + additions, key=lambda b: b["volume"])
+    if any(r["issue_id"] is None for b in mapped for r in b["issues"]):
+        refreshed = await match_local_snapshot(db, sid, mapped, items, data_dir)
+        changed |= refreshed != mapped
+        mapped = refreshed
+    if additions or changed:
         if plan is None:
             plan = TPBPlan(series_id=sid, revision=0, mode=None, books=[])
-        plan.books = sorted(existing + additions, key=lambda b: b["volume"])
+        plan.books = mapped
         db.add(plan)
     now = time.time()
-    phase = "attention" if notices else "completed"
-    if not result.succeeded:
-        phase = "failed"
-    message = (f"{len(additions)} new TPB(s) discovered" if additions else
-               f"{len(proposals)} suggested boundary correction(s) to review" if proposals else
-               "No new verified TPB editions found" if result.succeeded else
-               "Catalog discovery unavailable; will retry")
-    return dict(phase=phase, status=message, notices=list(dict.fromkeys(notices))[:50], proposals=proposals,
-                added=len(additions), seen=sorted(seen),
-                known_isbns=known_isbns(sorted(existing + additions, key=lambda b: b["volume"]), previous),
-                checked=now,
-                next=now + (DAY if result.succeeded else RETRY))
+    phase = "attention" if notices else "partial" if result.incomplete else "completed"
+    if not result.succeeded and not notices:
+        phase = "partial" if result.incomplete else "failed"
+    message = (
+        f"{len(additions)} new TPB(s) discovered"
+        if additions
+        else f"{len(proposals)} suggested boundary correction(s) to review"
+        if proposals
+        else "No new verified TPB editions found"
+        if result.succeeded
+        else "Catalog discovery unavailable; will retry"
+    )
+    if result.incomplete:
+        message = f"Partial scan · {len(additions)} new TPB(s) · some sources unavailable"
+    return dict(
+        phase=phase,
+        status=message,
+        notices=list(dict.fromkeys(notices)),
+        proposals=proposals,
+        diagnostics=list(dict.fromkeys(diagnostics))[:60],
+        progress=result.progress,
+        incomplete=result.incomplete,
+        managed=managed,
+        unmapped=unmapped,
+        repaired=changed,
+        added=len(additions),
+        seen=sorted(seen),
+        known_isbns=known_isbns(sorted(existing + additions, key=lambda b: b["volume"]), previous),
+        checked=now,
+        next=now + (DAY if result.succeeded and not result.incomplete else RETRY),
+    )
+
+
+def run_identity(series):
+    return digest(
+        [
+            series.title,
+            series.year_start,
+            series.year_end,
+            series.publisher_id,
+            series.comicvine_id,
+            series.series_type,
+            series.alternate_names,
+        ]
+    )
+
+
+async def local_hints(db, series):
+    """Comic Vine data already held by Pullbox is an ISBN lead, not edition proof."""
+    hints = []
+    for code in sources.isbn_codes(series.description or ""):
+        hints.append({"isbn": code, "source": f"Local series {series.id}"})
+    rows = await db.execute(
+        select(Issue.comicvine_id, Issue.description, Issue.title)
+        .join(Series, Series.id == Issue.series_id)
+        .where(
+            (Series.id == series.id) | (Series.parent_series_id == series.id),
+            (Issue.issue_type == IssueType.TPB) | (Series.series_type == SeriesType.TPB),
+        )
+    )
+    for cv, description, title in rows:
+        for code in sources.isbn_codes(f"{title or ''} {description or ''}"):
+            hints.append({"isbn": code, "source": f"Comic Vine issue {cv}" if cv else "Local TPB"})
+    return hints
+
+
+def progress_status(progress):
+    return (
+        f"Discovering TPBs · {progress['checked']}/{progress['isbns']} ISBNs checked"
+        f" · {progress['editions']} editions · {progress['pending']} lookups pending"
+    )
 
 
 async def one(factory, settings, sid: int, signals) -> None:
+    cursor_key = f"discovery-cursor:{sid}"
+    cache_key = f"discovery-evidence:{sid}"
     async with factory() as db:
         prefs = await preferences(db)
         series = await db.get(Series, sid)
@@ -370,60 +840,198 @@ async def one(factory, settings, sid: int, signals) -> None:
         requested = bool(old.get("manual") and old.get("phase") in {"queued", "running"})
         if not requested and not (prefs.discover_boundaries and series.monitored):
             return
-        publisher = await db.scalar(select(Publisher.name).where(Publisher.id == series.publisher_id))
+        publisher = await db.scalar(
+            select(Publisher.name).where(Publisher.id == series.publisher_id)
+        )
         plan = await db.scalar(select(TPBPlan).where(TPBPlan.series_id == sid))
         books = list(plan.books) if plan else []
-        initial = {b["volume"] for b in books}
-        identity_before = (series.title, series.year_start, series.publisher_id, series.series_type)
-        known = known_isbns(books, old) if requested else known_isbns(books, {})
-        # Match the writer of the first issue (or earliest catalogued issue)
-        # using already stored metadata, with no external credentials.
-        writer_rows = (await db.execute(select(Creator.name, Issue.issue_number)
-            .join(IssueCreator, IssueCreator.creator_id == Creator.id)
-            .join(Issue, Issue.id == IssueCreator.issue_id)
-            .where(Issue.series_id == sid, Issue.issue_type == IssueType.ISSUE,
-                   Issue.issue_number >= 1, Issue.issue_number <= 3,
-                   func.lower(IssueCreator.role).in_(["writer", "script", "story"]))
-            .order_by(Issue.issue_number, Creator.name))).all()
-        writers = tuple(dict.fromkeys(name for name, number in writer_rows
-                                      if number == writer_rows[0][1])) if writer_rows else ()
-        await put(db, key(sid), {**old, "phase": "running", "manual": requested,
-                                  "status": "Searching official TPB catalogs", "notices": [], "diagnostics": [], "proposals": []})
+        identity_before = run_identity(series)
+        run = await state(db, cursor_key)
+        if run.get("identity") != identity_before or old.get("phase") != "running":
+            run = {}
+        initial = set(run.get("initial", [b["volume"] for b in books]))
+        previous = await state(db, cache_key)
+        cache = (
+            previous.get("facts", {})
+            if (
+                previous.get("identity") == identity_before
+                and previous.get("checked", 0) > time.time() - DAY * 7
+            )
+            else {}
+        )
+        known = known_isbns(books, old if requested else {})
+        hints = await local_hints(db, series) if not run else []
+        writer_rows = (
+            await db.execute(
+                select(Creator.name, Issue.issue_number)
+                .join(IssueCreator, IssueCreator.creator_id == Creator.id)
+                .join(Issue, Issue.id == IssueCreator.issue_id)
+                .where(
+                    Issue.series_id == sid,
+                    Issue.issue_type == IssueType.ISSUE,
+                    Issue.issue_number >= 1,
+                    Issue.issue_number <= 3,
+                    func.lower(IssueCreator.role).in_(["writer", "script", "story"]),
+                )
+                .order_by(Issue.issue_number, Creator.name)
+            )
+        ).all()
+        writers = (
+            tuple(run.get("writers", ()))
+            if run
+            else tuple(
+                dict.fromkeys(name for name, number in writer_rows if number == writer_rows[0][1])
+            )
+        )
+        title = re.sub(
+            r"\s*\(\d{4}(?:\s*[-–—]\s*(?:present|ongoing|\d{4})?)?\)\s*$",
+            "",
+            series.title,
+            flags=re.I,
+        )
+        title = re.sub(r"\s+vol(?:ume)?\.?\s*\d{1,3}$", "", title, flags=re.I)
+        year = series.year_start or split_title(series.title).year
+        await put(
+            db,
+            key(sid),
+            {
+                **old,
+                "phase": "running",
+                "manual": requested,
+                "status": old.get("status") if run else "Searching official TPB catalogs",
+                "notices": [],
+                "diagnostics": [],
+                "proposals": [],
+            },
+        )
         await db.commit()
+
+    # No database transaction or library lock remains open across provider I/O.
+    async def checkpoint(cursor, progress):
+        async with factory() as db:
+            current = await state(db, key(sid))
+            if current.get("phase") != "running":
+                return
+            await put(
+                db,
+                cursor_key,
+                {
+                    "identity": identity_before,
+                    "initial": sorted(initial),
+                    "writers": list(writers),
+                    "cursor": cursor,
+                },
+            )
+            await put(
+                db,
+                key(sid),
+                {
+                    **current,
+                    "status": progress_status(progress),
+                    "progress": progress,
+                    "incomplete": True,
+                },
+            )
+            await db.commit()
+
     if publisher:
-        try:
-            result = await asyncio.wait_for(sources.search(identity_before[0], publisher,
-                                                          identity_before[1], known, writers), timeout=180)
-        except (TimeoutError, ValueError, OSError):
-            result = sources.SearchResult([], False, ["Catalog search timed out or failed"], False)
+        result = await sources.search(
+            title,
+            publisher,
+            year,
+            known,
+            writers,
+            continuation=run.get("cursor"),
+            local=hints,
+            cache=cache,
+            checkpoint=checkpoint,
+        )
     else:
-        result = sources.SearchResult([], False, ["Series publisher is unknown; review metadata"], False)
+        result = sources.SearchResult(
+            [], False, ["Series publisher is unknown; review metadata"], False
+        )
     async with factory() as db:
         series = await db.get(Series, sid)
         prefs = await preferences(db)
         if not series:
             return
         current = await state(db, key(sid))
-        if (not prefs.enabled or (not current.get("manual") and (not prefs.discover_boundaries or not series.monitored))
-                or identity_before != (series.title, series.year_start, series.publisher_id, series.series_type)):
-            await put(db, key(sid), {**current, "phase": "paused", "status": "Discovery paused; settings or series changed"})
+        if (
+            not prefs.enabled
+            or (
+                not current.get("manual")
+                and (not prefs.discover_boundaries or not series.monitored)
+            )
+            or identity_before != run_identity(series)
+        ):
+            await put(
+                db,
+                key(sid),
+                {
+                    **current,
+                    "phase": "paused",
+                    "status": "Discovery paused; settings or series changed",
+                },
+            )
+            await db.commit()
+            return
+        if result.continuation:
+            cursor = result.continuation
+            await put(
+                db,
+                cursor_key,
+                {
+                    "identity": identity_before,
+                    "initial": sorted(initial),
+                    "writers": list(writers),
+                    "cursor": cursor,
+                },
+            )
+            await put(
+                db,
+                key(sid),
+                {
+                    **current,
+                    "phase": "running",
+                    "incomplete": True,
+                    "resume_at": max(time.time() + 3, cursor.get("resume_at", 0)),
+                    "progress": result.progress,
+                    "status": progress_status(result.progress),
+                    "diagnostics": result.notices[:60],
+                },
+            )
             await db.commit()
             return
         try:
-            report = await apply(db, sid, series, publisher or "", result, initial, current,
-                                 settings.data_dir)
+            report = await apply(
+                db, sid, series, publisher or "", result, initial, current, settings.data_dir
+            )
+            if result.evidence and result.succeeded:
+                await put(
+                    db,
+                    cache_key,
+                    {"identity": identity_before, "checked": time.time(), "facts": result.evidence},
+                )
+            await put(db, cursor_key, {})
             await put(db, key(sid), report)
             await db.commit()
         except (IntegrityError, StaleDataError):
             await db.rollback()
-            # A concurrent manual edit wins; retry using the new map later.
+            # A concurrent operator change wins. Reconcile against the newest plan.
             current = await state(db, key(sid))
-            await put(db, key(sid), {**current, "phase": "attention",
-                                     "status": "Map changed during discovery; retrying later",
-                                     "next": time.time() + 60})
+            await put(
+                db,
+                key(sid),
+                {
+                    **current,
+                    "phase": "running",
+                    "status": "Map changed during discovery; retrying later",
+                    "resume_at": time.time() + 60,
+                },
+            )
             await db.commit()
             return
-    if report["added"]:
+    if report["added"] or report["repaired"]:
         for signal in signals:
             signal.set()
 
@@ -433,16 +1041,30 @@ async def next_target(factory) -> int | None:
         prefs = await preferences(db)
         if not prefs.enabled:
             return None
-        rows = (await db.execute(select(Series.id, Series.monitored).where(
-            Series.series_type == SeriesType.STANDARD).order_by(Series.id))).all()
-        records = {int(k.removeprefix(PREFIX)): value for k, value in (await db.execute(
-            select(TPBState.key, TPBState.value).where(TPBState.key.startswith(PREFIX)))).all()
-            if k.removeprefix(PREFIX).isdigit()}
+        rows = (
+            await db.execute(
+                select(Series.id, Series.monitored)
+                .where(Series.series_type == SeriesType.STANDARD)
+                .order_by(Series.id)
+            )
+        ).all()
+        records = {
+            int(k.removeprefix(PREFIX)): value
+            for k, value in (
+                await db.execute(
+                    select(TPBState.key, TPBState.value).where(TPBState.key.startswith(PREFIX))
+                )
+            ).all()
+            if k.removeprefix(PREFIX).isdigit()
+        }
         paused = False
         for sid, monitored in rows:
             old = records.get(sid, {})
-            if (old.get("phase") in {"queued", "running"} and not old.get("manual")
-                    and not (prefs.discover_boundaries and monitored)):
+            if (
+                old.get("phase") in {"queued", "running"}
+                and not old.get("manual")
+                and not (prefs.discover_boundaries and monitored)
+            ):
                 records[sid] = {**old, "phase": "paused", "status": "Automatic discovery paused"}
                 await put(db, key(sid), records[sid])
                 paused = True
@@ -469,8 +1091,16 @@ async def run(factory, settings, wakeup: asyncio.Event, signals) -> None:
                 try:
                     async with factory() as db:
                         old = await state(db, key(sid))
-                        await put(db, key(sid), {**old, "phase": "failed", "status": "Discovery failed; will retry",
-                                                 "next": time.time() + RETRY})
+                        await put(
+                            db,
+                            key(sid),
+                            {
+                                **old,
+                                "phase": "failed",
+                                "status": "Discovery failed; will retry",
+                                "next": time.time() + RETRY,
+                            },
+                        )
                         await db.commit()
                 except Exception:
                     log.exception("tpb_boundary_discovery_status_failed", series_id=sid)
