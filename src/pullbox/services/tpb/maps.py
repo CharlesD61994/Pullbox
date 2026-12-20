@@ -12,6 +12,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pullbox.core.issue_numbers import format_issue_number, normalize_issue_number_text
+from pullbox.models.direct_acquisition import DirectAcquisitionAttempt, DirectAcquisitionState
 from pullbox.models.download import DownloadHistory, DownloadState
 from pullbox.models.pending_match import PendingMatch, PendingMatchStatus
 from pullbox.models.issue import Issue, IssueStatus, IssueType
@@ -251,6 +252,26 @@ async def acquisition_labels(db: AsyncSession, ids: set[int]) -> dict[int, str]:
             .order_by(DownloadHistory.id.desc())
         ):
             result.setdefault(i, labels.get(status, "Queued"))
+        # The durable direct record can still be active when history is absent.
+        direct_labels = {
+            DirectAcquisitionState.PLANNED: "Direct transfer planned",
+            DirectAcquisitionState.QUEUED: "Direct transfer queued",
+            DirectAcquisitionState.RESOLVING: "Direct transfer resolving",
+            DirectAcquisitionState.DOWNLOADING: "Direct transfer active",
+            DirectAcquisitionState.VALIDATING: "Direct transfer validating",
+            DirectAcquisitionState.POST_PROCESSING: "Waiting for import",
+            DirectAcquisitionState.RETRY_PENDING: "Waiting for retry",
+            DirectAcquisitionState.PAUSED: "Paused",
+        }
+        unmatched = [i for i in batch if i not in result]
+        if unmatched:
+            for i, status in await db.execute(
+                select(DirectAcquisitionAttempt.issue_id, DirectAcquisitionAttempt.state)
+                .where(DirectAcquisitionAttempt.issue_id.in_(unmatched),
+                       DirectAcquisitionAttempt.state.in_(list(direct_labels)))
+                .order_by(DirectAcquisitionAttempt.id.desc())
+            ):
+                result.setdefault(i, direct_labels[status])
         for i in await db.scalars(select(PendingMatch.issue_id).where(
             PendingMatch.issue_id.in_(batch), PendingMatch.status == PendingMatchStatus.PENDING,
         )):

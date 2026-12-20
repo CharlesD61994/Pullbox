@@ -4474,3 +4474,47 @@ async def test_orphan_recovery_preserves_import_and_manual_skip(library, monkeyp
         await download_recovery._recover_orphaned_downloads(db)
         assert (await db.get(Issue, 3)).status == IssueStatus.SKIPPED
         assert (await db.get(Issue, 4)).status == IssueStatus.DOWNLOADING
+
+
+async def test_direct_only_monitor_repairs_orphans_without_external_clients(library, monkeypatch):
+    from pullbox.models.direct_acquisition import DirectAcquisitionAttempt, DirectAcquisitionState
+    from pullbox.tasks import download_recovery, download_task
+
+    factory, _ = library
+
+    async def no_registry(_session):
+        return None
+
+    async def no_direct_retries():
+        return 0
+
+    async def no_stalls(_session):
+        return 0
+
+    monkeypatch.setattr(download_task, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(download_task, "_build_download_registry", no_registry)
+    monkeypatch.setattr(download_task, "_process_direct_retry_pending", no_direct_retries)
+    monkeypatch.setattr(download_task, "_last_recovery_check", -1000.0)
+    monkeypatch.setattr(download_recovery, "_recover_stalled_downloads", no_stalls)
+    async with factory() as db:
+        for i in (3, 4, 5):
+            (await db.get(Issue, i)).status = IssueStatus.DOWNLOADING
+        for i in (4, 5):
+            file = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+            await db.delete(file)
+        db.add(DirectAcquisitionAttempt(
+            issue_id=5, request_key="synthetic-active",
+            provider_identity="fixture", provider_candidate_id="fixture-1",
+            state=DirectAcquisitionState.DOWNLOADING,
+        ))
+        await db.commit()
+
+    await download_task.monitor_downloads()
+
+    async with factory() as db:
+        assert (await db.get(Issue, 3)).status == IssueStatus.OWNED
+        assert (await db.get(Issue, 4)).status == IssueStatus.WANTED
+        # A genuine direct attempt may remain active without a history row.
+        assert (await db.get(Issue, 5)).status == IssueStatus.DOWNLOADING
+        from pullbox.services.tpb.maps import acquisition_labels
+        assert (await acquisition_labels(db, {5}))[5] == "Direct transfer active"

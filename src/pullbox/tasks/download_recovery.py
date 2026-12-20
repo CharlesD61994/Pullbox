@@ -9,6 +9,7 @@ import structlog
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import selectinload
 
+from pullbox.models.direct_acquisition import DirectAcquisitionAttempt, DirectAcquisitionState
 from pullbox.models.download import DownloadClientType, DownloadHistory, DownloadState
 from pullbox.models.issue import Issue, IssueStatus
 from pullbox.tasks.direct_acquisition_task import get_direct_acquisition_runner
@@ -122,6 +123,22 @@ async def _recover_orphaned_downloads(
             .limit(1)
         )
         has_active = active_result.scalar_one_or_none() is not None
+
+        if not has_active:
+            # The direct attempt is durable independently of its projected
+            # history row; never reset a genuinely active transfer if history
+            # was cleared or temporarily has not been projected.
+            has_active = await session.scalar(
+                select(DirectAcquisitionAttempt.id).where(
+                    DirectAcquisitionAttempt.issue_id == orphan_issue.id,
+                    DirectAcquisitionAttempt.state.in_({
+                        DirectAcquisitionState.PLANNED, DirectAcquisitionState.QUEUED,
+                        DirectAcquisitionState.RESOLVING, DirectAcquisitionState.DOWNLOADING,
+                        DirectAcquisitionState.VALIDATING, DirectAcquisitionState.POST_PROCESSING,
+                        DirectAcquisitionState.RETRY_PENDING, DirectAcquisitionState.PAUSED,
+                    }),
+                ).limit(1)
+            ) is not None
 
         if not has_active:
             logger.warning(

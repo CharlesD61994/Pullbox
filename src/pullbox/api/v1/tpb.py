@@ -588,6 +588,9 @@ async def prepare_issues(
                 raise ValueError("Explicitly skipped; remove the manual skip first")
             if await acquisition_blocker(db, issue_id):
                 raise ValueError("Already collected or acquisition blocked")
+            activity = (await acquisition_labels(db, {issue_id})).get(issue_id)
+            if activity:
+                raise ValueError(activity + " — see Downloads or Interventions")
             allowed = await db.scalar(select(Issue.id).where(
                 Issue.id == issue_id, arc_issue_acquisition_filter()
             ))
@@ -599,9 +602,6 @@ async def prepare_issues(
                     LibraryFile.issue_id == issue_id
                 ).limit(1)):
                     raise ValueError("Library file already associated; check ownership or mapping")
-                activity = (await acquisition_labels(db, {issue_id})).get(issue_id)
-                if activity:
-                    raise ValueError(activity + " — see Downloads or Interventions")
                 if issue.status == IssueStatus.DOWNLOADING:
                     raise ValueError("No active download record — status needs recovery")
                 raise ValueError("Already owned, not released, or not eligible")

@@ -299,16 +299,29 @@ async def monitor_downloads() -> None:
                 build_download_registry=_build_download_registry,
             )
             if read_result is None:
+                # Direct-only installations have no external client registry.
+                # Local state recovery must still run; it needs no client.
+                await session.commit()
+                recovered = 0
                 if recovery_due:
+                    async def recover_without_clients() -> int:
+                        return await _recover_orphaned_downloads(session)
+
+                    recovered = await run_sqlite_transaction_with_retry(
+                        session,
+                        recover_without_clients,
+                        event_name="download_orphan_recovery",
+                        logger=logger,
+                    )
                     _last_recovery_check = recovery_checked_at
-                if direct_retried:
+                if direct_retried or recovered:
                     logger.info(
                         "monitor_downloads_complete",
                         checked=0,
                         completed=0,
                         failed=0,
                         retried=direct_retried,
-                        recovered=0,
+                        recovered=recovered,
                         duration_ms=round((time.monotonic() - start) * 1000, 1),
                     )
                 return
