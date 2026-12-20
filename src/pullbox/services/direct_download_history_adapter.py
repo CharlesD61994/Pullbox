@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 
 from pullbox.core.acquisition import AcquisitionProtocol
 from pullbox.models.blocklist import BlocklistEntry
@@ -15,6 +15,7 @@ from pullbox.models.direct_acquisition import (
 )
 from pullbox.models.download import DownloadClientType, DownloadHistory, DownloadState
 from pullbox.models.issue import Issue, IssueStatus
+from pullbox.models.library import LibraryFile
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -38,6 +39,7 @@ _FAILED_ISSUE_STATES = frozenset(
     {
         DirectAcquisitionState.CANCELLED,
         DirectAcquisitionState.FAILED,
+        DirectAcquisitionState.INTERVENTION,
     }
 )
 
@@ -129,7 +131,7 @@ async def sync_direct_download_history(
         history.error_message = "Cancelled by user"
     elif attempt.state is DirectAcquisitionState.FAILED:
         history.completed_at = at
-    await _sync_issue_status(session, attempt)
+    await _sync_issue_status(session, attempt, history_id=history.id)
     from pullbox.services.download_operation_progress import (
         project_download_operation_progress,
     )
@@ -229,6 +231,7 @@ def _direct_source_label(provider_identity: str, host_kind: str) -> str:
 async def _sync_issue_status(
     session: AsyncSession,
     attempt: DirectAcquisitionAttempt,
+    *, history_id: int,
 ) -> None:
     """Keep direct acquisitions aligned with the shared issue-status contract."""
     issue = await session.get(Issue, attempt.issue_id)
@@ -239,7 +242,29 @@ async def _sync_issue_status(
     if state in _ACTIVE_ISSUE_STATES:
         issue.status = IssueStatus.DOWNLOADING
     elif state in _FAILED_ISSUE_STATES and issue.status is IssueStatus.DOWNLOADING:
-        issue.status = IssueStatus.WANTED
+        # An intervention is not an active transfer. Do not reset another
+        # live download, or lose ownership of a file during a failed replacement.
+        active = await session.scalar(select(DownloadHistory.id).where(
+            DownloadHistory.issue_id == issue.id,
+            DownloadHistory.id != history_id,
+            or_(
+                DownloadHistory.state.in_({
+                    DownloadState.QUEUED, DownloadState.SENT, DownloadState.DOWNLOADING,
+                    DownloadState.FINALIZING, DownloadState.PAUSED,
+                    DownloadState.RETRY_PENDING, DownloadState.POST_PROCESSING,
+                }),
+                and_(DownloadHistory.state == DownloadState.COMPLETED,
+                     DownloadHistory.imported_at.is_(None)),
+            ),
+        ).limit(1))
+        if active is None:
+            has_file = await session.scalar(select(LibraryFile.id).where(
+                LibraryFile.issue_id == issue.id,
+            ).limit(1))
+            issue.status = (
+                IssueStatus.OWNED if has_file is not None
+                else IssueStatus.SKIPPED if issue.manual_skip else IssueStatus.WANTED
+            )
 
 
 def _download_state(state: DirectAcquisitionState) -> DownloadState:

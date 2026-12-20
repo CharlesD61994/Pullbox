@@ -9,7 +9,7 @@
       <strong x-text="(r.series_id===sid ? '' : (r.series || 'Unknown')+' ')+'#'+r.number+'  '+(r.title || '')"></strong>
       <small x-text="(r.kind || 'issue').replace('_',' ') + ' · ' + (r.monitored ? 'Monitored series' : 'Unmonitored') + (r.comicvine_id ? ' · CV '+r.comicvine_id : '')"></small>
     </div>
-    <span class="tp-state" :class="{ok:r.owned,warn:r.status==='wanted'}" x-text="r.parked || (r.tpb_owned && !r.source_volume && !r.source_book_id) ? 'Owned · stored privately' : r.tpb_owned ? (r.source_volume ? 'Owned · in TPB '+r.source_volume : 'Owned · in TPB') : (r.ambiguous ? 'Multiple files' : (r.status==='owned' && !r.owned ? 'Check file' : r.status))"></span>
+    <span class="tp-state" :class="{ok:r.owned,warn:r.status==='wanted'}" x-text="r.parked || (r.tpb_owned && !r.source_volume && !r.source_book_id) ? 'Owned · stored privately' : r.tpb_owned ? (r.source_volume ? 'Owned · in TPB '+r.source_volume : 'Owned · in TPB') : (r.ambiguous ? 'Multiple files' : (r.status==='owned' && !r.owned ? 'Check file' : (r.acquisition_status || r.status)))"></span>
     {% if list == 'g.rows' %}
     <button type="button" class="tp-icon" :disabled="searchBusy || r.owned || !['issue','annual','special','one_shot'].includes(r.kind)" aria-label="Search missing issue" @click="searchIssues(g,[i])">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0') }}</button>
     {% else %}
@@ -257,7 +257,7 @@
                 <div class="tp-detail-issue-info">
                   <small x-text="(row.series_id===sid ? '' : (row.series || 'Series '+row.series_id)+' · ')+'#'+row.number+(row.kind && row.kind!=='issue' ? ' · '+row.kind.replace('_',' ') : '')"></small>
                   <strong x-text="row.title || 'Untitled'"></strong>
-                  <small class="warn" x-show="!row.owned" x-text="row.ambiguous ? 'Multiple files' : row.status==='owned' ? 'Check file' : row.status || 'Missing'"></small>
+                  <small class="warn" x-show="!row.owned" x-text="row.ambiguous ? 'Multiple files' : row.status==='owned' ? 'Check file' : row.acquisition_status || row.status || 'Missing'"></small>
                 </div>
                 <span class="ok tp-detail-issue-owned" x-show="row.owned" aria-label="Owned" title="Owned">{{ icon('M22 11.1V12a10 10 0 1 1-5.9-9.1M22 4 12 14l-3-3') }}</span>
                 <button class="tp-icon" x-show="!row.owned && !group.published" :disabled="searchBusy || !['issue','annual','special','one_shot'].includes(row.kind)" :aria-label="'Search issue '+row.number" @click="searchIssues(group,[i])">{{ icon('M20 20l-5-5M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0') }}</button>

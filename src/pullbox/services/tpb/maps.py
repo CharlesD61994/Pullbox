@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pullbox.core.issue_numbers import format_issue_number, normalize_issue_number_text
+from pullbox.models.download import DownloadHistory, DownloadState
+from pullbox.models.pending_match import PendingMatch, PendingMatchStatus
 from pullbox.models.issue import Issue, IssueStatus, IssueType
 from pullbox.models.library import LibraryFile, LibraryRoot
 from pullbox.models.series import Series
@@ -200,6 +202,62 @@ def ref_label(ref: Record) -> str:
     return f"#{ref['number']}" if ref.get("number") else f"CV {ref.get('comicvine_id')}"
 
 
+# Share the same active-history definition as the native issue acquisition gate.
+def active_download_filter():
+    return or_(
+        DownloadHistory.state.in_({
+            DownloadState.QUEUED, DownloadState.SENT, DownloadState.DOWNLOADING,
+            DownloadState.FINALIZING, DownloadState.PAUSED, DownloadState.RETRY_PENDING,
+            DownloadState.POST_PROCESSING,
+        }),
+        and_(DownloadHistory.state == DownloadState.COMPLETED,
+             DownloadHistory.imported_at.is_(None)),
+    )
+
+
+def valid_individual_file(path: str | None, base: str | None) -> bool:
+    """Validate a stale association locally, without discovering or moving files."""
+    if not path or not base:
+        return False
+    try:
+        from .publication import source_path
+
+        source = source_path(path, base).resolve(strict=True)
+        root = Path(base).resolve(strict=True)
+        return source.is_relative_to(root) and source.is_file() and source.stat().st_size > 0
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+async def acquisition_labels(db: AsyncSession, ids: set[int]) -> dict[int, str]:
+    """Explain existing queue/review records without dispatching another request."""
+    result = {}
+    keys = sorted(ids)
+    labels = {
+        DownloadState.QUEUED: "Queued",
+        DownloadState.SENT: "Waiting for client",
+        DownloadState.DOWNLOADING: "Downloading",
+        DownloadState.FINALIZING: "Finalizing",
+        DownloadState.PAUSED: "Paused",
+        DownloadState.RETRY_PENDING: "Waiting for retry",
+        DownloadState.COMPLETED: "Waiting for import",
+        DownloadState.POST_PROCESSING: "Waiting for import",
+    }
+    for offset in range(0, len(keys), 500):
+        batch = keys[offset:offset + 500]
+        for i, status in await db.execute(
+            select(DownloadHistory.issue_id, DownloadHistory.state)
+            .where(DownloadHistory.issue_id.in_(batch), active_download_filter())
+            .order_by(DownloadHistory.id.desc())
+        ):
+            result.setdefault(i, labels.get(status, "Queued"))
+        for i in await db.scalars(select(PendingMatch.issue_id).where(
+            PendingMatch.issue_id.in_(batch), PendingMatch.status == PendingMatchStatus.PENDING,
+        )):
+            result.setdefault(i, "Waiting for approval")
+    return result
+
+
 async def catalog(
     db: AsyncSession, sid: int, refs: list[Ref], *, data_dir: Path | None = None
 ) -> dict[int, Record]:
@@ -296,6 +354,9 @@ async def catalog(
             Series.monitored,
             LibraryFile.id,
             LibraryRoot.enabled,
+            LibraryFile.file_path,
+            LibraryRoot.path,
+            Issue.manual_skip,
         )
         .join(Series, Series.id == Issue.series_id)
         .outerjoin(LibraryFile, LibraryFile.issue_id == Issue.id)
@@ -312,6 +373,7 @@ async def catalog(
         .order_by(Issue.issue_number, Issue.id)
     )
     items = {}
+    stale_files = {}
     for (
         i,
         cv,
@@ -328,6 +390,9 @@ async def catalog(
         monitored,
         file,
         enabled,
+        file_path,
+        root_path,
+        manual_skip,
     ) in await db.execute(q):
         duplicate = i in items
         items[i] = dict(
@@ -351,6 +416,12 @@ async def catalog(
             root_enabled=bool(enabled),
             tpb_owned=False,
         )
+        if duplicate:
+            stale_files.pop(i, None)
+        elif (kind in INDIVIDUAL_KINDS and not manual_skip and file is not None
+              and enabled and status in {IssueStatus.SKIPPED, IssueStatus.WANTED, IssueStatus.UNKNOWN}
+              and valid_individual_file(file_path, root_path)):
+            stale_files[i] = status.value
         if not names or kind not in INDIVIDUAL_KINDS:
             continue
         aliases = [
@@ -375,6 +446,17 @@ async def catalog(
             items[i]["external_names"] = list(dict.fromkeys(aliases))
         if aliases or candidates:
             items[i]["external_candidates"] = list(dict.fromkeys(aliases + candidates))
+    # Do not display or repair stale ownership while an actual acquisition is active.
+    activity = await acquisition_labels(db, {i for i, item in items.items() if not item["owned"]})
+    for i, item in items.items():
+        if (i in stale_files and activity.get(i) in {None, "Waiting for approval"}
+            and not item["ambiguous"]):
+            item.update(owned=True, status="owned", native_status=stale_files[i])
+        elif not item["owned"]:
+            if i in activity:
+                item["acquisition_status"] = activity[i]
+            elif item["status"] == "downloading":
+                item["acquisition_status"] = "No active download — status needs recovery"
     candidates = {
         i
         for i, item in items.items()

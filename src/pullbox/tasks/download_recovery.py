@@ -110,6 +110,7 @@ async def _recover_orphaned_downloads(
                             DownloadState.FINALIZING,
                             DownloadState.PAUSED,
                             DownloadState.RETRY_PENDING,
+                            DownloadState.POST_PROCESSING,
                         ]
                     ),
                     and_(
@@ -129,7 +130,8 @@ async def _recover_orphaned_downloads(
                 hint="Issue stuck in DOWNLOADING with no active download records.",
             )
             orphan_issue.status = (
-                IssueStatus.OWNED if orphan_issue.library_file is not None else IssueStatus.WANTED
+                IssueStatus.OWNED if orphan_issue.library_file is not None
+                else IssueStatus.SKIPPED if orphan_issue.manual_skip else IssueStatus.WANTED
             )
             recovered += 1
 

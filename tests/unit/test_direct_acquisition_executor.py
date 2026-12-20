@@ -1842,6 +1842,7 @@ async def test_post_processing_failure_keeps_valid_artifact_for_intervention(
 
     assert result.state is DirectAcquisitionState.INTERVENTION
     assert artifact.state is DirectArtifactState.INTERVENTION
+    assert (await session.get(Issue, attempt.issue_id)).status == IssueStatus.WANTED
     assert attempt.failure_class is DirectArtifactFailureClass.POST_PROCESS
     assert artifact.quarantine_path is not None
     assert Path(artifact.quarantine_path).exists()

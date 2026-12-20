@@ -14,12 +14,13 @@ from typing import TYPE_CHECKING
 from sqlalchemy import select, update
 
 from pullbox.models.issue import Issue, IssueStatus
-from pullbox.models.library import LibraryFile
+from pullbox.models.library import LibraryFile, LibraryRoot
+from pullbox.models.download import DownloadHistory
 from pullbox.models.series import Series
 from pullbox.models.tpb import TPBState
 
 from .archive import CollectedIssue, checksum, recover_issue, safe, verified_archive
-from .maps import Record, matches, put, state
+from .maps import INDIVIDUAL_KINDS, Record, active_download_filter, matches, put, state, valid_individual_file
 from .scan_guard import active_transfers
 
 if TYPE_CHECKING:
@@ -248,6 +249,58 @@ async def _legacy_backups(db: AsyncSession) -> dict[int, tuple[Record, Record]]:
             if backup and backup.get("sha256") == item["sha256"]:
                 result[item["ref"]["issue_id"]] = (review, backup)
     return result
+
+
+async def reconcile_individual_sources(db: AsyncSession, refs: list[Record]) -> int:
+    """Repair stale native statuses only for exact referenced individual files.
+
+    A registered, unique, enabled and present source is required. Never infer
+    an issue from a filename, change a manual skip, replace a file, or interfere
+    with an active acquisition. This runs for saved maps, not arbitrary proposals.
+    """
+    by_id = {}
+    for ref in refs:
+        if ref.get("issue_id") is not None:
+            by_id.setdefault(ref["issue_id"], []).append(ref)
+    ids = sorted(by_id)
+    changed = 0
+    for offset in range(0, len(ids), 500):
+        batch = ids[offset:offset + 500]
+        rows = await db.execute(
+            select(Issue, LibraryFile, LibraryRoot)
+            .join(LibraryFile, LibraryFile.issue_id == Issue.id)
+            .join(LibraryRoot, LibraryRoot.id == LibraryFile.library_root_id)
+            .where(Issue.id.in_(batch), Issue.issue_type.in_(INDIVIDUAL_KINDS),
+                   Issue.manual_skip.is_(False),
+                   Issue.status.in_({IssueStatus.SKIPPED, IssueStatus.WANTED, IssueStatus.UNKNOWN}))
+        )
+        candidates = {}
+        duplicates = set()
+        for issue, file, root in rows:
+            if issue.id in candidates:
+                duplicates.add(issue.id)
+            candidates[issue.id] = (issue, file, root)
+        for i, (issue, file, root) in candidates.items():
+            if (i in duplicates or not root.enabled
+                or not any(matches(ref, identity(issue)) for ref in by_id[i])
+                or not valid_individual_file(file.file_path, root.path)):
+                continue
+            result = await db.execute(
+                update(Issue).where(
+                    Issue.id == i, Issue.status == issue.status, Issue.manual_skip.is_(False),
+                    select(LibraryFile.id).where(LibraryFile.id == file.id,
+                        LibraryFile.issue_id == Issue.id,
+                        LibraryFile.file_path == file.file_path).exists(),
+                    ~select(LibraryFile.id).where(LibraryFile.issue_id == Issue.id,
+                        LibraryFile.id != file.id).exists(),
+                    select(LibraryRoot.id).where(LibraryRoot.id == root.id,
+                        LibraryRoot.enabled.is_(True)).exists(),
+                    ~select(DownloadHistory.id).where(DownloadHistory.issue_id == Issue.id,
+                        active_download_filter()).exists(),
+                ).values(status=IssueStatus.OWNED).returning(Issue.id)
+            )
+            changed += int(result.scalar_one_or_none() is not None)
+    return changed
 
 
 async def reconcile(db: AsyncSession, data_dir: Path) -> int:

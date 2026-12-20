@@ -41,7 +41,7 @@ from .maps import (
     reconcile_map,
     state,
 )
-from .ownership import identity, recovered_source, valid_manifest
+from .ownership import identity, reconcile_individual_sources, recovered_source, valid_manifest
 from .ownership import reconcile as reconcile_ownership
 from .publication import source_path, sync_reader
 
@@ -53,6 +53,7 @@ async def snapshot(
     db: AsyncSession, book: Record, data_dir: Path | None = None
 ) -> tuple[list[Path | CollectedIssue], list[str]]:
     refs = book["issues"]
+    await reconcile_individual_sources(db, refs)
     rows = await db.execute(
         select(Issue, Series.title, LibraryFile, LibraryRoot.path)
         .select_from(Issue)
@@ -375,6 +376,9 @@ async def cycle(
         plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
         if lane == "build":
             await reconcile_ownership(db, settings.data_dir)
+            await reconcile_individual_sources(
+                db, [r for plan, _ in plans for book in plan.books for r in book["issues"]]
+            )
             # Include links to exact copies from older transfer journals.
             await db.commit()
             changed = False
@@ -400,6 +404,9 @@ async def cycle(
                     plan.books = updated
                     changed = True
             if changed:
+                await reconcile_individual_sources(
+                    db, [r for plan, _ in plans for book in plan.books for r in book["issues"]]
+                )
                 await db.commit()
                 plans = (await db.execute(select(TPBPlan, Series.title).join(Series))).all()
         # Batch preflight. Idle/manual volumes should not open a session each.

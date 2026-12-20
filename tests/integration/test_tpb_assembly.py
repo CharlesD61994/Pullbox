@@ -678,6 +678,7 @@ async def test_explicit_tpb_ownership_reconciliation(library):
 async def test_import_rechecks_skips_and_missing(library):
     factory, settings = library
     async with factory() as db:
+        (await db.get(Issue, 5)).manual_skip = True
         b = await save(db, settings, book(101, 105, missing_extras="Afterword"))
         with pytest.raises(HTTPException):
             await actions(1, Action(action="assemble", volume=1, revision=1), None, db, REQUEST)
@@ -688,6 +689,7 @@ async def test_import_rechecks_skips_and_missing(library):
     await worker.cycle(factory, settings, "build")
     async with factory() as db:
         assert not (await state(db, build_key(1, b))).get("file")
+        (await db.get(Issue, 5)).manual_skip = False
         (await db.get(Issue, 5)).status = IssueStatus.OWNED
         await db.commit()
     await worker.cycle(factory, settings, "build")
@@ -4346,3 +4348,129 @@ async def test_unqualified_cross_series_range_matches_only_with_complete_ended_r
         items = await catalog(db,1,[explicit],data_dir=settings.data_dir)
         row = resolve(Draft(books=[Book(volume=None,title="Event",issues=[explicit])]),1,items)[0]
         assert row["issues"][0]["issue_id"] == 90
+
+
+async def test_multiseries_stale_skip_with_registered_file_is_owned(library):
+    from pullbox.api.v1.tpb import SearchSelection, prepare_issues
+
+    factory, settings = library
+    async with factory() as db:
+        (await db.get(Series, 2)).monitored = False
+        (await db.get(Issue, 4)).status = IssueStatus.SKIPPED
+        b = await save(db, settings, book(101, 104, 105))
+        data = await shelf(1, None, db)
+        assert data["items"][4]["owned"] and data["items"][5]["owned"]
+        assert data["details"][1]["eligible"]
+        assert (await db.get(Issue, 4)).status == IssueStatus.SKIPPED  # GET is read-only
+        result = await prepare_issues(1, SearchSelection(revision=1, volume=1), None, db, REQUEST)
+        assert result["targets"] == []
+        assert result["notices"] == []
+        assert (await db.get(Issue, 4)).status == IssueStatus.OWNED
+        assert (await db.get(Issue, 5)).status == IssueStatus.OWNED
+        paths, _ = await worker.snapshot(db, b, settings.data_dir)
+        assert [p.name for p in paths] == ["1.cbz", "4.cbz", "5.cbz"]
+
+
+async def test_stale_skip_does_not_claim_missing_disabled_or_manual_file(library):
+    from pullbox.services.tpb.maps import Ref, catalog
+    from pullbox.services.tpb.ownership import reconcile_individual_sources
+
+    factory, settings = library
+    async with factory() as db:
+        (await db.get(Issue, 3)).status = IssueStatus.SKIPPED
+        (await db.get(Issue, 3)).manual_skip = True
+        (await db.get(Issue, 4)).status = IssueStatus.SKIPPED
+        (settings.library_root / "4.cbz").unlink()
+        refs = [Ref(issue_id=i, comicvine_id=100+i, series_id=2, number=str(i-2)) for i in (3,4,5)]
+        items = await catalog(db, 1, refs, data_dir=settings.data_dir)
+        assert not items[3]["owned"] and not items[4]["owned"]
+        assert items[5]["owned"]
+        (await db.get(LibraryRoot, 1)).enabled = False
+        await db.flush()
+        assert await reconcile_individual_sources(db, [r.model_dump() for r in refs]) == 0
+        assert not (await catalog(db, 1, refs, data_dir=settings.data_dir))[5]["owned"]
+        assert (await db.get(Issue, 5)).status == IssueStatus.SKIPPED
+
+
+async def test_tpb_waiting_for_import_does_not_report_missing_or_repair_status(library):
+    from pullbox.api.v1.tpb import SearchSelection, prepare_issues
+    from pullbox.models.download import DownloadClientType, DownloadHistory, DownloadState
+
+    factory, settings = library
+    async with factory() as db:
+        await save(db, settings, book(104))
+        issue = await db.get(Issue, 4)
+        issue.status = IssueStatus.DOWNLOADING
+        f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == issue.id))
+        await db.delete(f)
+        db.add(DownloadHistory(
+            issue_id=issue.id, title="Synthetic transfer", download_url="https://example.test/file",
+            download_client=DownloadClientType.SABNZBD,
+            state=DownloadState.COMPLETED, imported_at=None,
+        ))
+        await db.commit()
+        data = await shelf(1, None, db)
+        assert data["items"][4]["acquisition_status"] == "Waiting for import"
+        result = await prepare_issues(1, SearchSelection(revision=1, volume=1), None, db, REQUEST)
+        assert not result["targets"] and "Waiting for import" in result["notices"][0]
+        assert issue.status == IssueStatus.DOWNLOADING
+
+
+async def test_direct_intervention_is_not_an_active_download(library):
+    from pullbox.models.direct_acquisition import DirectAcquisitionState
+    from pullbox.models.download import DownloadClientType, DownloadHistory, DownloadState
+    from pullbox.services.direct_download_history_adapter import _sync_issue_status
+
+    factory, _ = library
+    async with factory() as db:
+        issue = await db.get(Issue, 4)
+        issue.status = IssueStatus.DOWNLOADING
+        current = DownloadHistory(
+            issue_id=issue.id, title="Synthetic transfer", download_url="pullbox-direct://attempt/99",
+            download_client=DownloadClientType.DIRECT, state=DownloadState.FAILED,
+        )
+        db.add(current)
+        await db.flush()
+        attempt = SimpleNamespace(issue_id=issue.id, state=DirectAcquisitionState.INTERVENTION)
+        await _sync_issue_status(db, attempt, history_id=current.id)
+        assert issue.status == IssueStatus.OWNED  # original file was retained
+        source = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == issue.id))
+        await db.delete(source)
+        issue.status = IssueStatus.DOWNLOADING
+        await db.flush()
+        await _sync_issue_status(db, attempt, history_id=current.id)
+        assert issue.status == IssueStatus.WANTED
+        issue.status = IssueStatus.DOWNLOADING
+        db.add(DownloadHistory(
+            issue_id=issue.id, title="Active transfer", download_url="https://example.test/other",
+            download_client=DownloadClientType.SABNZBD, state=DownloadState.DOWNLOADING,
+        ))
+        await db.flush()
+        await _sync_issue_status(db, attempt, history_id=current.id)
+        assert issue.status == IssueStatus.DOWNLOADING
+
+
+async def test_orphan_recovery_preserves_import_and_manual_skip(library, monkeypatch):
+    from pullbox.models.download import DownloadClientType, DownloadHistory, DownloadState
+    from pullbox.tasks import download_recovery
+
+    async def no_stalls(_session):
+        return 0
+
+    monkeypatch.setattr(download_recovery, "_recover_stalled_downloads", no_stalls)
+    factory, _ = library
+    async with factory() as db:
+        for i in (3, 4):
+            issue = await db.get(Issue, i)
+            issue.status = IssueStatus.DOWNLOADING
+            f = await db.scalar(select(LibraryFile).where(LibraryFile.issue_id == i))
+            await db.delete(f)
+        (await db.get(Issue, 3)).manual_skip = True
+        db.add(DownloadHistory(
+            issue_id=4, title="Import", download_url="https://example.test/import",
+            download_client=DownloadClientType.SABNZBD, state=DownloadState.POST_PROCESSING,
+        ))
+        await db.commit()
+        await download_recovery._recover_orphaned_downloads(db)
+        assert (await db.get(Issue, 3)).status == IssueStatus.SKIPPED
+        assert (await db.get(Issue, 4)).status == IssueStatus.DOWNLOADING

@@ -27,6 +27,7 @@ from pullbox.services.tpb.maps import (
     Ref,
     Strict,
     addressed,
+    acquisition_labels,
     assembly_blockers,
     book_key,
     build_key,
@@ -540,6 +541,7 @@ async def prepare_issues(
     """Resolve reviewed boundary references and return missing native targets only."""
     from pullbox.models.issue import Issue
     from pullbox.services.search_targets import arc_issue_acquisition_filter
+    from pullbox.services.tpb.ownership import reconcile_individual_sources
     from pullbox.services.tpb.acquisition import (
         INDIVIDUAL_TYPES,
         acquisition_blocker,
@@ -560,6 +562,7 @@ async def prepare_issues(
     items = await items_for(db, plan)
     mapped = await reconcile_map(db, sid, plan.books, items)
     refs = next(b["issues"] for b in mapped if addressed(b, body.volume))
+    await reconcile_individual_sources(db, refs)
     targets, notices = [], []
     prepared = set()
     for n in positions:
@@ -567,7 +570,7 @@ async def prepare_issues(
         label = ref_label(ref)
         item = items.get(ref["issue_id"])
         pending = ref["issue_id"] is None
-        if item and item["owned"]:
+        if item and item["owned"] and matches(ref, item):
             continue
         try:
             if pending:
@@ -589,7 +592,19 @@ async def prepare_issues(
                 Issue.id == issue_id, arc_issue_acquisition_filter()
             ))
             if not allowed:
-                raise ValueError("Already owned, queued, not released, or not eligible")
+                from pullbox.models.library import LibraryFile
+                from pullbox.models.issue import IssueStatus
+
+                if await db.scalar(select(LibraryFile.id).where(
+                    LibraryFile.issue_id == issue_id
+                ).limit(1)):
+                    raise ValueError("Library file already associated; check ownership or mapping")
+                activity = (await acquisition_labels(db, {issue_id})).get(issue_id)
+                if activity:
+                    raise ValueError(activity + " — see Downloads or Interventions")
+                if issue.status == IssueStatus.DOWNLOADING:
+                    raise ValueError("No active download record — status needs recovery")
+                raise ValueError("Already owned, not released, or not eligible")
             series = await db.get(Series, issue.series_id)
             if issue_id not in prepared:
                 targets.append(dict(issue_id=issue_id, number=issue.effective_issue_number_text,
